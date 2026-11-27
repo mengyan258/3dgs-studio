@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Rust / Tauri build output
+src-tauri/target/
+
+# Local runtime workspace (envs, datasets, outputs, exports, tools)
+workspace/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
