@@ -1,11 +1,10 @@
-import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   Box,
   Camera,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -25,8 +24,6 @@ import {
   Scissors,
   Terminal,
   Trash2,
-  X,
-  ZoomIn,
 } from "lucide-react";
 import {
   AssetBatch,
@@ -44,6 +41,7 @@ import {
 } from "../types";
 import { HelpTip } from "./HelpTip";
 import { LossChart } from "./LossChart";
+import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
 import { ProcessTab } from "../utils/hashRouter";
 
 const SceneViewport = lazy(() =>
@@ -171,6 +169,14 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     }
   }, [project.modelVersions, exportVersionPath]);
 
+  const selectedBatch = useMemo(
+    () => project.batches.find((b) => b.id === selectedBatchId) ?? null,
+    [project.batches, selectedBatchId]
+  );
+  const selectedBatchSyncKey = selectedBatch
+    ? `${selectedBatch.id}:${selectedBatch.itemCount}:${selectedBatch.extractedDir ?? ""}`
+    : "";
+
   const loadBatchMedia = useCallback(
     async (batchId: string) => {
       if (!batchId) {
@@ -192,7 +198,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
 
   useEffect(() => {
     loadBatchMedia(selectedBatchId);
-  }, [selectedBatchId, project.batches, loadBatchMedia]);
+  }, [selectedBatchId, selectedBatchSyncKey, loadBatchMedia]);
+
+  useEffect(() => {
+    if (
+      lastProcessStatus?.stage === "extract-frames" &&
+      lastProcessStatus.status === "completed" &&
+      selectedBatchId
+    ) {
+      loadBatchMedia(selectedBatchId);
+    }
+  }, [lastProcessStatus, selectedBatchId, loadBatchMedia]);
 
   const handlePickImportSource = async () => {
     if (importType === "video") {
@@ -245,57 +261,117 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     }
   };
 
-  const handleToggleMediaStatus = async (item: MediaItem) => {
-    const nextStatus = item.status === "keep" ? "excluded" : "keep";
-    try {
-      await invoke("update_media_status_cmd", {
-        projectDir: project.summary.projectDir,
-        mediaId: item.id,
-        status: nextStatus,
-      });
-      setBatchMedia((prev) =>
-        prev.map((m) => (m.id === item.id ? { ...m, status: nextStatus } : m))
-      );
-      onRefreshProject();
-    } catch (err) {
-      onSystemLog(`[Assets] 更新状态失败: ${String(err)}`);
-    }
-  };
+  const handleToggleMediaStatus = useCallback(
+    async (item: MediaItem) => {
+      const nextStatus = item.status === "keep" ? "excluded" : "keep";
+      try {
+        await invoke("update_media_status_cmd", {
+          projectDir: project.summary.projectDir,
+          mediaId: item.id,
+          status: nextStatus,
+        });
+        setBatchMedia((prev) =>
+          prev.map((m) => (m.id === item.id ? { ...m, status: nextStatus } : m))
+        );
+        onRefreshProject();
+      } catch (err) {
+        onSystemLog(`[Assets] 更新状态失败: ${String(err)}`);
+      }
+    },
+    [project.summary.projectDir, onRefreshProject, onSystemLog]
+  );
 
-  const handleBatchStatus = async (ids: number[], status: "keep" | "excluded") => {
-    if (ids.length === 0) return;
-    try {
-      await invoke("batch_update_media_status_cmd", {
-        projectDir: project.summary.projectDir,
-        mediaIds: ids,
-        status,
-      });
-      const idSet = new Set(ids);
-      setBatchMedia((prev) =>
-        prev.map((m) => (idSet.has(m.id) ? { ...m, status } : m))
-      );
-      onRefreshProject();
-    } catch (err) {
-      onSystemLog(`[Assets] 批量更新失败: ${String(err)}`);
-    }
-  };
+  const handleBatchStatus = useCallback(
+    async (ids: number[], status: "keep" | "excluded") => {
+      if (ids.length === 0) return;
+      try {
+        await invoke("batch_update_media_status_cmd", {
+          projectDir: project.summary.projectDir,
+          mediaIds: ids,
+          status,
+        });
+        const idSet = new Set(ids);
+        setBatchMedia((prev) =>
+          prev.map((m) => (idSet.has(m.id) ? { ...m, status } : m))
+        );
+        onRefreshProject();
+      } catch (err) {
+        onSystemLog(`[Assets] 批量更新失败: ${String(err)}`);
+      }
+    },
+    [project.summary.projectDir, onRefreshProject, onSystemLog]
+  );
 
   const handleThinHalf = async () => {
-    const keepIds: number[] = [];
-    const exclIds: number[] = [];
+    const toKeep: number[] = [];
+    const toExclude: number[] = [];
     batchMedia.forEach((m, idx) => {
-      if (idx % 2 === 0) keepIds.push(m.id);
-      else exclIds.push(m.id);
+      if (idx % 2 === 0) {
+        if (m.status !== "keep") toKeep.push(m.id);
+      } else if (m.status !== "excluded") {
+        toExclude.push(m.id);
+      }
     });
-    await handleBatchStatus(keepIds, "keep");
-    await handleBatchStatus(exclIds, "excluded");
+    if (toKeep.length === 0 && toExclude.length === 0) return;
+    try {
+      if (toKeep.length > 0) {
+        await invoke("batch_update_media_status_cmd", {
+          projectDir: project.summary.projectDir,
+          mediaIds: toKeep,
+          status: "keep",
+        });
+      }
+      if (toExclude.length > 0) {
+        await invoke("batch_update_media_status_cmd", {
+          projectDir: project.summary.projectDir,
+          mediaIds: toExclude,
+          status: "excluded",
+        });
+      }
+      const keepSet = new Set(toKeep);
+      const exclSet = new Set(toExclude);
+      setBatchMedia((prev) =>
+        prev.map((m) =>
+          keepSet.has(m.id)
+            ? { ...m, status: "keep" }
+            : exclSet.has(m.id)
+            ? { ...m, status: "excluded" }
+            : m
+        )
+      );
+      onRefreshProject();
+    } catch (err) {
+      onSystemLog(`[Assets] 隔帧保留更新失败: ${String(err)}`);
+    }
   };
 
-  const filteredMedia = batchMedia.filter((m) => {
-    if (mediaFilter === "keep") return m.status === "keep";
-    if (mediaFilter === "excluded") return m.status !== "keep";
-    return true;
-  });
+  const { keepCount, excludedCount } = useMemo(() => {
+    let keep = 0;
+    for (const m of batchMedia) {
+      if (m.status === "keep") keep += 1;
+    }
+    return { keepCount: keep, excludedCount: batchMedia.length - keep };
+  }, [batchMedia]);
+
+  const filteredMedia = useMemo(() => {
+    if (mediaFilter === "keep") return batchMedia.filter((m) => m.status === "keep");
+    if (mediaFilter === "excluded") return batchMedia.filter((m) => m.status !== "keep");
+    return batchMedia;
+  }, [batchMedia, mediaFilter]);
+
+  // Preload adjacent full-res images when lightbox is open
+  useEffect(() => {
+    if (lightboxIndex === null || !staticPort) return;
+    for (const offset of [-1, 1]) {
+      const neighbor = filteredMedia[lightboxIndex + offset];
+      if (neighbor) {
+        const img = new Image();
+        img.src = `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
+          neighbor.filePath
+        )}`;
+      }
+    }
+  }, [lightboxIndex, filteredMedia, staticPort]);
 
   // Lightbox keyboard navigation
   useEffect(() => {
@@ -416,8 +492,6 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
       onSystemLog(`[Export Error] ${String(err)}`);
     }
   };
-
-  const selectedBatch = project.batches.find((b) => b.id === selectedBatchId) ?? null;
 
   return (
     <div className="ws-shell">
@@ -746,13 +820,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             className={mediaFilter === "keep" ? "active" : ""}
                             onClick={() => setMediaFilter("keep")}
                           >
-                            已保留 ({batchMedia.filter((m) => m.status === "keep").length})
+                            已保留 ({keepCount})
                           </button>
                           <button
                             className={mediaFilter === "excluded" ? "active" : ""}
                             onClick={() => setMediaFilter("excluded")}
                           >
-                            已排除 ({batchMedia.filter((m) => m.status !== "keep").length})
+                            已排除 ({excludedCount})
                           </button>
                         </div>
 
@@ -761,7 +835,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             className="mini-btn"
                             onClick={() =>
                               handleBatchStatus(
-                                batchMedia.map((m) => m.id),
+                                batchMedia.filter((m) => m.status !== "keep").map((m) => m.id),
                                 "keep"
                               )
                             }
@@ -772,7 +846,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             className="mini-btn"
                             onClick={() =>
                               handleBatchStatus(
-                                batchMedia.map((m) => m.id),
+                                batchMedia.filter((m) => m.status !== "excluded").map((m) => m.id),
                                 "excluded"
                               )
                             }
@@ -821,46 +895,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           : "该批次下暂无图片记录。"}
                       </div>
                     ) : (
-                      <div className={`media-grid size-${thumbSize}`}>
-                        {filteredMedia.map((item, idx) => {
-                          const imgUrl = staticPort
-                            ? `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
-                                item.filePath
-                              )}`
-                            : "";
-                          const isKeep = item.status === "keep";
-                          return (
-                            <div
-                              key={item.id}
-                              className={`media-card ${isKeep ? "keep" : "excluded"}`}
-                              onClick={() => handleToggleMediaStatus(item)}
-                              title="点击切换「保留 / 排除」，点击右上角放大镜查看大图"
-                            >
-                              <div className="media-thumb-wrap">
-                                {imgUrl && <img src={imgUrl} alt={item.fileName} loading="lazy" />}
-                                <button
-                                  type="button"
-                                  className="media-zoom-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setLightboxIndex(idx);
-                                  }}
-                                  title="查看大图"
-                                >
-                                  <ZoomIn size={14} />
-                                </button>
-                                <span className={`media-status-pill ${isKeep ? "ok" : "off"}`}>
-                                  {isKeep ? <Check size={11} /> : <X size={11} />}
-                                  {isKeep ? "保留" : "排除"}
-                                </span>
-                              </div>
-                              <div className="media-card-footer">
-                                <span className="media-name">{item.fileName}</span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
+                      <VirtualizedMediaGrid
+                        items={filteredMedia}
+                        staticPort={staticPort}
+                        thumbSize={thumbSize}
+                        onToggleStatus={handleToggleMediaStatus}
+                        onZoom={setLightboxIndex}
+                      />
                     )}
 
                     {/* Lightbox Modal */}
@@ -894,6 +935,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                                   filteredMedia[lightboxIndex].filePath
                                 )}`}
                                 alt={filteredMedia[lightboxIndex].fileName}
+                                decoding="async"
                               />
                             )}
                           </div>

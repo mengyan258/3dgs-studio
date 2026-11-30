@@ -1019,17 +1019,32 @@ async fn execute_extract_frames(
         format!("[Studio] 正在使用 FFmpeg 抽帧 (fps={fps:.2}) -> {}", extracted_dir.display()),
     );
 
+    let thumbs_dir = extracted_dir.join("thumbs");
+    std::fs::create_dir_all(&thumbs_dir)
+        .map_err(|e| format!("创建缩略图目录失败: {e}"))?;
+
     let pattern = extracted_dir.join("frame_%05d.jpg");
+    let thumb_pattern = thumbs_dir.join("frame_%05d.jpg");
+    let filter_complex = format!(
+        "[0:v]fps={fps:.4},split=2[full][small];[small]scale='trunc(min(400,iw)/2)*2':-2[thumb]"
+    );
     let args = vec![
         "-nostdin".to_string(),
         "-y".to_string(),
         "-i".to_string(),
         req.video_path.clone(),
-        "-vf".to_string(),
-        format!("fps={fps:.4}"),
+        "-filter_complex".to_string(),
+        filter_complex,
+        "-map".to_string(),
+        "[full]".to_string(),
         "-q:v".to_string(),
         "2".to_string(),
         pattern.to_string_lossy().to_string(),
+        "-map".to_string(),
+        "[thumb]".to_string(),
+        "-q:v".to_string(),
+        "6".to_string(),
+        thumb_pattern.to_string_lossy().to_string(),
     ];
 
     if !run_step_command(manager, app, "extract-frames", ffmpeg, &args, cancel_rx).await? {

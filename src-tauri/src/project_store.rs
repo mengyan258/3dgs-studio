@@ -644,7 +644,14 @@ pub fn register_extracted_frames(
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_file() {
-                files.push(p);
+                let is_img = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
+                    .unwrap_or(false);
+                if is_img {
+                    files.push(p);
+                }
             }
         }
     }
