@@ -1,0 +1,93 @@
+import { WorkspaceModule } from "../types";
+
+export type ProcessTab = "crop" | "filter" | "transform" | "stats";
+
+export interface HubRoute {
+  page: "hub";
+}
+
+export interface WorkspaceRoute {
+  page: "workspace";
+  dir: string;
+  module: WorkspaceModule;
+  model?: string;
+  batch?: string;
+  sub?: ProcessTab;
+}
+
+export type AppRoute = HubRoute | WorkspaceRoute;
+
+const VALID_MODULES = new Set<WorkspaceModule>([
+  "overview",
+  "assets",
+  "colmap",
+  "train",
+  "scene",
+  "process",
+  "export",
+]);
+
+const VALID_PROCESS_TABS = new Set<ProcessTab>([
+  "crop",
+  "filter",
+  "transform",
+  "stats",
+]);
+
+export function parseHashRoute(rawHash: string = window.location.hash): AppRoute {
+  const cleaned = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+  if (!cleaned || cleaned === "/" || !cleaned.startsWith("/workspace")) {
+    return { page: "hub" };
+  }
+
+  const qIdx = cleaned.indexOf("?");
+  const queryStr = qIdx >= 0 ? cleaned.slice(qIdx + 1) : "";
+  const params = new URLSearchParams(queryStr);
+  const dir = params.get("dir")?.trim() ?? "";
+  if (!dir) {
+    return { page: "hub" };
+  }
+
+  const modParam = params.get("module") as WorkspaceModule | null;
+  const module: WorkspaceModule =
+    modParam && VALID_MODULES.has(modParam) ? modParam : "overview";
+
+  const subParam = params.get("sub") as ProcessTab | null;
+  const sub: ProcessTab | undefined =
+    subParam && VALID_PROCESS_TABS.has(subParam) ? subParam : undefined;
+
+  const model = params.get("model")?.trim() || undefined;
+  const batch = params.get("batch")?.trim() || undefined;
+
+  return {
+    page: "workspace",
+    dir,
+    module,
+    model,
+    batch,
+    sub,
+  };
+}
+
+export function buildHashFromRoute(route: AppRoute): string {
+  if (route.page === "hub") {
+    return "#/";
+  }
+  const params = new URLSearchParams();
+  params.set("dir", route.dir);
+  params.set("module", route.module);
+  if (route.model) params.set("model", route.model);
+  if (route.batch) params.set("batch", route.batch);
+  if (route.sub && route.module === "process") params.set("sub", route.sub);
+  return `#/workspace?${params.toString()}`;
+}
+
+export function navigateHash(route: AppRoute, replace = false) {
+  const nextHash = buildHashFromRoute(route);
+  if (window.location.hash === nextHash) return;
+  if (replace) {
+    window.history.replaceState(null, "", nextHash);
+  } else {
+    window.location.hash = nextHash;
+  }
+}

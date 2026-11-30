@@ -1,92 +1,75 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   Cpu,
-  Download,
   FolderOpen,
-  Play,
-  RefreshCw,
   Settings,
   Square,
-  Terminal,
-  Trash2,
-  Video,
 } from "lucide-react";
 import {
-  EnvInfo,
+  AppPaths,
+  ColmapProgressPayload,
+  ColmapSparseSnapshot,
   MetricPoint,
   ProcessLogPayload,
   ProcessStatusPayload,
+  ProjectDetail,
+  StudioProjectSummary,
+  ToolchainInfo,
+  ToolsProgressPayload,
   TrainProgressPayload,
-  WorkspacePaths,
+  TrainSnapshotPayload,
+  WorkspaceModule,
 } from "./types";
-import { validateColmapPath } from "./utils/pathCheck";
-import { LossChart } from "./components/LossChart";
-
-const SplatViewport = lazy(() =>
-  import("./components/SplatViewport").then((m) => ({ default: m.SplatViewport }))
-);
-
-const STORAGE_ENV_KEY = "3dgs_studio_env_path";
+import { ProjectHub } from "./components/ProjectHub";
+import { ProjectWorkspace } from "./components/ProjectWorkspace";
+import { ToolsModal } from "./components/ToolsModal";
+import { navigateHash, parseHashRoute, ProcessTab } from "./utils/hashRouter";
 
 export function App() {
-  // Environment state
-  const [envPath, setEnvPath] = useState<string>(
-    () => localStorage.getItem(STORAGE_ENV_KEY) || ""
+  const initialRouteRef = useRef(parseHashRoute());
+  const initialRoute = initialRouteRef.current;
+
+  const [toolchain, setToolchain] = useState<ToolchainInfo | null>(null);
+  const [appPaths, setAppPaths] = useState<AppPaths | null>(null);
+  const [projects, setProjects] = useState<StudioProjectSummary[]>([]);
+  const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
+  const [restoringProject, setRestoringProject] = useState(initialRoute.page === "workspace");
+  const [showToolsModal, setShowToolsModal] = useState(false);
+
+  const [staticPort, setStaticPort] = useState<number | null>(null);
+  const [activeModelPath, setActiveModelPath] = useState(
+    initialRoute.page === "workspace" ? initialRoute.model ?? "" : ""
   );
-  const [envInfo, setEnvInfo] = useState<EnvInfo | null>(null);
-  const [detectedEnvs, setDetectedEnvs] = useState<EnvInfo[]>([]);
-  const [showEnvModal, setShowEnvModal] = useState(false);
-  const [setupPreset, setSetupPreset] = useState("ns-py310-cu121");
-  const [setupEnvName, setSetupEnvName] = useState("ns-py310-cu121");
-  const [setupUseMirror, setSetupUseMirror] = useState(true);
+  const [activeModule, setActiveModule] = useState<WorkspaceModule>(
+    initialRoute.page === "workspace" ? initialRoute.module : "overview"
+  );
+  const [selectedBatchId, setSelectedBatchId] = useState<string>(
+    initialRoute.page === "workspace" ? initialRoute.batch ?? "" : ""
+  );
+  const [processTab, setProcessTab] = useState<ProcessTab>(
+    initialRoute.page === "workspace" ? initialRoute.sub ?? "crop" : "crop"
+  );
 
-  // Pipeline configuration
-  const [workspacePaths, setWorkspacePaths] = useState<WorkspacePaths | null>(null);
-  const [dataType, setDataType] = useState<"video" | "images">("video");
-  const [inputPath, setInputPath] = useState("workspace\\datasets\\scene.mp4");
-  const [processedDir, setProcessedDir] = useState("workspace\\datasets\\scene_colmap");
-  const [numFramesTarget, setNumFramesTarget] = useState(200);
-  const [cameraType, setCameraType] = useState("perspective");
-  const [skipColmap, setSkipColmap] = useState(false);
-
-  const [method, setMethod] = useState("splatfacto");
-  const [outputDir, setOutputDir] = useState("workspace\\outputs");
-  const [experimentName, setExperimentName] = useState("scene");
-  const [timestamp, setTimestamp] = useState("fixed_run");
-  const [maxIterations, setMaxIterations] = useState(30000);
-  const [viewerPort, setViewerPort] = useState(7007);
-  const [extraArgs, setExtraArgs] = useState("");
-
-  const [exportDir, setExportDir] = useState("workspace\\exports\\scene");
+  const activeProjectRef = useRef<ProjectDetail | null>(null);
+  activeProjectRef.current = activeProject;
 
   // Runtime state
   const [runningStage, setRunningStage] = useState<string | null>(null);
   const [statusText, setStatusText] = useState("就绪");
   const [logs, setLogs] = useState<ProcessLogPayload[]>([]);
   const [progress, setProgress] = useState<TrainProgressPayload | null>(null);
+  const [colmapProgress, setColmapProgress] = useState<ColmapProgressPayload | null>(null);
+  const [colmapSnapshot, setColmapSnapshot] = useState<ColmapSparseSnapshot | null>(null);
+  const [lastProcessStatus, setLastProcessStatus] = useState<ProcessStatusPayload | null>(null);
+  const [toolsProgress, setToolsProgress] = useState<ToolsProgressPayload | null>(null);
+  const [trainSnapshot, setTrainSnapshot] = useState<TrainSnapshotPayload | null>(null);
   const [metrics, setMetrics] = useState<MetricPoint[]>([]);
-
-  // 3D Viewport state
-  const [viewportMode, setViewportMode] = useState<"viser" | "preview">("viser");
-  const [staticPort, setStaticPort] = useState<number | null>(null);
-  const [activeModelPath, setActiveModelPath] = useState("");
-  const [isDragging, setIsDragging] = useState(false);
-
-  const logEndRef = useRef<HTMLDivElement | null>(null);
-
-  const expectedConfigYml = useMemo(() => {
-    const cleanOut = outputDir.replace(/[\\/]+$/, "");
-    return `${cleanOut}\\${experimentName || "scene"}\\${method}\\${
-      timestamp || "fixed_run"
-    }\\config.yml`;
-  }, [outputDir, experimentName, method, timestamp]);
 
   const appendLog = useCallback((entry: ProcessLogPayload) => {
     setLogs((prev) => {
@@ -102,63 +85,101 @@ export function App() {
     [appendLog]
   );
 
-  // Path validations (COLMAP ASCII + no spaces)
-  const pathWarnings = useMemo(() => {
-    const errs: string[] = [];
-    for (const [label, val] of [
-      ["输入数据", inputPath],
-      ["建图目录", processedDir],
-      ["训练输出", outputDir],
-      ["导出目录", exportDir],
-    ] as const) {
-      const err = validateColmapPath(val);
-      if (err) errs.push(`${label}: ${err}`);
-    }
-    return errs;
-  }, [inputPath, processedDir, outputDir, exportDir]);
+  const refreshToolchain = useCallback(() => {
+    invoke<ToolchainInfo>("get_toolchain_info")
+      .then(setToolchain)
+      .catch((e) => appendSystemLog(`[Toolchain] 检测失败: ${String(e)}`));
+  }, [appendSystemLog]);
 
-  // Initial workspace paths, environment detection & static server port
-  useEffect(() => {
-    invoke<WorkspacePaths>("get_workspace_paths")
-      .then((ws) => {
-        setWorkspacePaths(ws);
-        setInputPath(`${ws.datasetsDir}\\scene.mp4`);
-        setProcessedDir(`${ws.datasetsDir}\\scene_colmap`);
-        setOutputDir(ws.outputsDir);
-        setExportDir(`${ws.exportsDir}\\scene`);
+  const refreshProjects = useCallback(() => {
+    invoke<StudioProjectSummary[]>("list_projects_cmd")
+      .then(setProjects)
+      .catch((e) => appendSystemLog(`[Project] 加载项目列表失败: ${String(e)}`));
+  }, [appendSystemLog]);
+
+  const refreshActiveProject = useCallback(() => {
+    if (!activeProject) return;
+    invoke<ProjectDetail>("get_project_detail_cmd", {
+      projectDir: activeProject.summary.projectDir,
+    })
+      .then((detail) => {
+        setActiveProject(detail);
+        if (!activeModelPath && detail.summary.latestPly) {
+          setActiveModelPath(detail.summary.latestPly);
+        }
       })
-      .catch((e) => appendSystemLog(`[Workspace] 初始化工作目录失败: ${String(e)}`));
+      .catch((e) => appendSystemLog(`[Project] 刷新项目详情失败: ${String(e)}`));
+  }, [activeProject, activeModelPath, appendSystemLog]);
 
+  useEffect(() => {
+    invoke<AppPaths>("get_app_paths")
+      .then(setAppPaths)
+      .catch((e) => appendSystemLog(`[AppPaths] 初始化失败: ${String(e)}`));
     invoke<number>("get_static_server_port")
       .then(setStaticPort)
       .catch((e) => appendSystemLog(`[StaticServer] 初始化失败: ${String(e)}`));
+    refreshToolchain();
+    refreshProjects();
 
-    invoke<EnvInfo[]>("detect_python_envs")
-      .then((envs) => {
-        setDetectedEnvs(envs);
-        if (!envPath && envs.length > 0) {
-          const best = envs[0];
-          setEnvPath(best.path);
-          setEnvInfo(best);
-          localStorage.setItem(STORAGE_ENV_KEY, best.path);
-        }
-      })
-      .catch(() => {});
+    if (initialRoute.page === "workspace") {
+      invoke<ProjectDetail>("open_project_cmd", { projectDir: initialRoute.dir })
+        .then((detail) => {
+          applyOpenedProject(
+            detail,
+            initialRoute.module,
+            initialRoute.model || detail.summary.latestPly || "",
+            initialRoute.batch || "",
+            initialRoute.sub || "crop",
+            false
+          );
+        })
+        .catch((e) => {
+          appendSystemLog(`[Route] 恢复项目工作台失败: ${String(e)}`);
+          navigateHash({ page: "hub" }, true);
+        })
+        .finally(() => setRestoringProject(false));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Listen to browser/WebView hashchange for Back/Forward navigation
   useEffect(() => {
-    if (!envPath.trim()) {
-      setEnvInfo(null);
-      return;
-    }
-    localStorage.setItem(STORAGE_ENV_KEY, envPath);
-    invoke<EnvInfo>("validate_python_env", { envPath })
-      .then(setEnvInfo)
-      .catch(() => setEnvInfo(null));
-  }, [envPath]);
+    const onHashChange = () => {
+      const route = parseHashRoute();
+      if (route.page === "hub") {
+        setActiveProject(null);
+        return;
+      }
+      setActiveModule(route.module);
+      setProcessTab(route.sub ?? "crop");
+      setSelectedBatchId(route.batch ?? "");
+      if (route.model !== undefined) {
+        setActiveModelPath(route.model);
+      }
+      if (activeProjectRef.current?.summary.projectDir !== route.dir) {
+        setRestoringProject(true);
+        invoke<ProjectDetail>("open_project_cmd", { projectDir: route.dir })
+          .then((detail) => {
+            applyOpenedProject(
+              detail,
+              route.module,
+              route.model || detail.summary.latestPly || "",
+              route.batch || "",
+              route.sub || "crop",
+              false
+            );
+          })
+          .catch(() => {
+            navigateHash({ page: "hub" }, true);
+          })
+          .finally(() => setRestoringProject(false));
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Subscribe to Rust events
   useEffect(() => {
     const unlistenLog = listen<ProcessLogPayload>("process-log", (ev) => {
       appendLog(ev.payload);
@@ -178,20 +199,46 @@ export function App() {
       }
     });
 
+    const unlistenToolsProgress = listen<ToolsProgressPayload>("tools-progress", (ev) => {
+      setToolsProgress(ev.payload);
+    });
+
+    const unlistenColmapProgress = listen<ColmapProgressPayload>("colmap-progress", (ev) => {
+      setColmapProgress(ev.payload);
+    });
+
+    const unlistenColmapSnapshot = listen<ColmapSparseSnapshot>("colmap-snapshot", (ev) => {
+      setColmapSnapshot(ev.payload);
+    });
+
+    const unlistenTrainSnapshot = listen<TrainSnapshotPayload>("train-snapshot", (ev) => {
+      setTrainSnapshot(ev.payload);
+      setActiveModelPath(ev.payload.plyPath);
+    });
+
     const unlistenStatus = listen<ProcessStatusPayload>("process-status", (ev) => {
       const s = ev.payload;
+      setLastProcessStatus(s);
       setStatusText(s.message);
       if (s.status === "running") {
         setRunningStage(s.stage);
       } else {
         setRunningStage(null);
-        if (s.status === "completed" && s.stage === "export" && s.outputArtifact) {
+        if (s.stage === "env-setup") {
+          setToolsProgress(null);
+        }
+        refreshProjects();
+        if (s.status === "completed" && s.stage === "env-setup") {
+          refreshToolchain();
+        }
+        if (s.status === "completed" && s.stage === "train" && s.outputArtifact) {
           setActiveModelPath(s.outputArtifact);
-          setViewportMode("preview");
-        } else if (s.status === "completed" && s.stage === "env-setup" && s.outputArtifact) {
-          setEnvPath(s.outputArtifact);
-          invoke<EnvInfo[]>("detect_python_envs")
-            .then(setDetectedEnvs)
+        }
+        if (activeProject) {
+          invoke<ProjectDetail>("get_project_detail_cmd", {
+            projectDir: activeProject.summary.projectDir,
+          })
+            .then(setActiveProject)
             .catch(() => {});
         }
       }
@@ -200,125 +247,130 @@ export function App() {
     return () => {
       unlistenLog.then((f) => f());
       unlistenProgress.then((f) => f());
+      unlistenToolsProgress.then((f) => f());
+      unlistenColmapProgress.then((f) => f());
+      unlistenColmapSnapshot.then((f) => f());
+      unlistenTrainSnapshot.then((f) => f());
       unlistenStatus.then((f) => f());
     };
-  }, [appendLog]);
+  }, [appendLog, refreshProjects, refreshToolchain, activeProject]);
 
-  // Tauri native file drag & drop
-  useEffect(() => {
-    const webview = getCurrentWebview();
-    const unlisten = webview.onDragDropEvent((event) => {
-      if (event.payload.type === "over") {
-        setIsDragging(true);
-      } else if (event.payload.type === "drop") {
-        setIsDragging(false);
-        const paths = event.payload.paths;
-        if (paths && paths.length > 0) {
-          const first = paths[0];
-          const lower = first.toLowerCase();
-          if (lower.endsWith(".ply") || lower.endsWith(".splat") || lower.endsWith(".ksplat")) {
-            setActiveModelPath(first);
-            setViewportMode("preview");
-            appendSystemLog(`[Drop] 已载入 3D 模型: ${first}`);
-          } else if (
-            lower.endsWith(".mp4") ||
-            lower.endsWith(".mov") ||
-            lower.endsWith(".avi") ||
-            lower.endsWith(".mkv")
-          ) {
-            setDataType("video");
-            setInputPath(first);
-            appendSystemLog(`[Drop] 已设置输入视频: ${first}`);
-          } else {
-            setDataType("images");
-            setInputPath(first);
-            appendSystemLog(`[Drop] 已设置输入图片目录: ${first}`);
-          }
-        }
-      } else {
-        setIsDragging(false);
-      }
-    });
-
-    return () => {
-      unlisten.then((f) => f());
-    };
-  }, [appendSystemLog]);
-
-  // Auto-scroll logs
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [logs]);
-
-  const pickDirectory = async (setter: (val: string) => void) => {
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string") setter(selected);
-  };
-
-  const pickInput = async () => {
-    if (dataType === "video") {
-      const selected = await open({
-        multiple: false,
-        filters: [{ name: "Video", extensions: ["mp4", "mov", "avi", "mkv"] }],
-      });
-      if (typeof selected === "string") setInputPath(selected);
-    } else {
-      await pickDirectory(setInputPath);
-    }
-  };
-
-  const handleRunProcessData = async () => {
-    try {
-      await invoke("start_process_data", {
-        req: {
-          envPath,
-          dataType,
-          inputPath,
-          outputDir: processedDir,
-          numFramesTarget: dataType === "video" ? numFramesTarget : null,
-          cameraType,
-          skipColmap,
-        },
-      });
-    } catch (err) {
-      appendSystemLog(`[Error] ${String(err)}`);
-    }
-  };
-
-  const handleRunTrain = async () => {
+  const applyOpenedProject = (
+    detail: ProjectDetail,
+    mod: WorkspaceModule = "overview",
+    modelPath: string = detail.summary.latestPly || "",
+    batchId: string = "",
+    subTab: ProcessTab = "crop",
+    pushHash = true
+  ) => {
+    setActiveProject(detail);
+    setActiveModule(mod);
+    setActiveModelPath(modelPath);
+    setSelectedBatchId(batchId);
+    setProcessTab(subTab);
+    setLogs([]);
     setMetrics([]);
     setProgress(null);
-    setViewportMode("viser");
-    try {
-      await invoke("start_train", {
-        req: {
-          envPath,
-          method,
-          dataDir: processedDir,
-          outputDir,
-          experimentName,
-          timestamp,
-          maxIterations,
-          viewerPort,
-          extraArgs: extraArgs.trim() ? extraArgs : null,
+    setColmapProgress(null);
+    setColmapSnapshot(null);
+    setTrainSnapshot(null);
+    setLastProcessStatus(null);
+    if (pushHash) {
+      navigateHash(
+        {
+          page: "workspace",
+          dir: detail.summary.projectDir,
+          module: mod,
+          model: modelPath || undefined,
+          batch: batchId || undefined,
+          sub: mod === "process" ? subTab : undefined,
         },
-      });
-    } catch (err) {
-      appendSystemLog(`[Error] ${String(err)}`);
+        false
+      );
+    }
+    if (detail.summary.hasColmap) {
+      invoke<ColmapSparseSnapshot>("get_colmap_sparse_data", {
+        projectDir: detail.summary.projectDir,
+      })
+        .then(setColmapSnapshot)
+        .catch(() => {});
     }
   };
 
-  const handleRunExport = async () => {
-    try {
-      await invoke("start_export", {
-        req: {
-          envPath,
-          configYml: expectedConfigYml,
-          outputDir: exportDir,
+  const handleOpenProject = (detail: ProjectDetail) => {
+    applyOpenedProject(detail, "overview", detail.summary.latestPly || "", "", "crop", true);
+  };
+
+  const handleBackToHub = () => {
+    setActiveProject(null);
+    navigateHash({ page: "hub" }, false);
+  };
+
+  const handleModuleChange = (mod: WorkspaceModule) => {
+    setActiveModule(mod);
+    if (activeProject) {
+      navigateHash(
+        {
+          page: "workspace",
+          dir: activeProject.summary.projectDir,
+          module: mod,
+          model: activeModelPath || undefined,
+          batch: selectedBatchId || undefined,
+          sub: mod === "process" ? processTab : undefined,
         },
-      });
-    } catch (err) {
-      appendSystemLog(`[Error] ${String(err)}`);
+        false
+      );
+    }
+  };
+
+  const handleModelPathChange = (path: string) => {
+    setActiveModelPath(path);
+    if (activeProject) {
+      navigateHash(
+        {
+          page: "workspace",
+          dir: activeProject.summary.projectDir,
+          module: activeModule,
+          model: path || undefined,
+          batch: selectedBatchId || undefined,
+          sub: activeModule === "process" ? processTab : undefined,
+        },
+        true
+      );
+    }
+  };
+
+  const handleBatchChange = (batchId: string) => {
+    setSelectedBatchId(batchId);
+    if (activeProject) {
+      navigateHash(
+        {
+          page: "workspace",
+          dir: activeProject.summary.projectDir,
+          module: activeModule,
+          model: activeModelPath || undefined,
+          batch: batchId || undefined,
+          sub: activeModule === "process" ? processTab : undefined,
+        },
+        true
+      );
+    }
+  };
+
+  const handleProcessTabChange = (tab: ProcessTab) => {
+    setProcessTab(tab);
+    if (activeProject) {
+      navigateHash(
+        {
+          page: "workspace",
+          dir: activeProject.summary.projectDir,
+          module: activeModule,
+          model: activeModelPath || undefined,
+          batch: selectedBatchId || undefined,
+          sub: tab,
+        },
+        true
+      );
     }
   };
 
@@ -330,71 +382,63 @@ export function App() {
     }
   };
 
-  const handlePresetChange = (preset: string) => {
-    setSetupPreset(preset);
-    setSetupEnvName(preset);
-  };
-
-  const handleStartEnvSetup = async () => {
-    const isPy311 = setupPreset.includes("py311");
-    const cudaTag = setupPreset.includes("cu124")
-      ? "cu124"
-      : setupPreset.includes("cu118")
-      ? "cu118"
-      : "cu121";
-    setShowEnvModal(false);
-    try {
-      await invoke("start_env_setup", {
-        req: {
-          envName: setupEnvName.trim() || setupPreset,
-          pythonVersion: isPy311 ? "3.11" : "3.10",
-          cudaTag,
-          useMirror: setupUseMirror,
-        },
-      });
-    } catch (err) {
-      appendSystemLog(`[EnvSetup Error] ${String(err)}`);
-    }
-  };
+  const allToolsReady = Boolean(toolchain?.valid && toolchain?.canProcessData);
 
   return (
-    <div className={`studio-root ${isDragging ? "dragging" : ""}`}>
+    <div className="studio-root">
       {/* Header */}
       <header className="studio-header">
         <div className="brand">
+          {activeProject && (
+            <button
+              className="icon-btn"
+              onClick={handleBackToHub}
+              title="返回项目管理首页"
+            >
+              <ArrowLeft size={15} /> 项目首页
+            </button>
+          )}
           <Cpu size={20} className="brand-icon" />
           <div>
             <h1>3DGS Studio</h1>
-            <span className="subtitle">Nerfstudio + gsplat 桌面工作台</span>
+            <span className="subtitle">
+              {activeProject
+                ? `当前项目: ${activeProject.summary.name}`
+                : "Brush (Rust + WebGPU) 三维重建生产工作台"}
+            </span>
           </div>
         </div>
 
         <div className="header-right">
           <div
-            className={`env-pill ${envInfo?.valid ? "ok" : "warn"}`}
-            onClick={() => setShowEnvModal(true)}
-            title="点击配置 Python 虚拟环境路径"
+            className={`env-pill ${allToolsReady ? "ok" : "warn"}`}
+            onClick={() => setShowToolsModal(true)}
+            title="点击查看或自动下载 Brush / FFmpeg / COLMAP 工具链"
           >
-            {envInfo?.valid ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+            {allToolsReady ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
             <span>
-              {envInfo?.valid
-                ? `环境就绪: ${envInfo.path}`
-                : "未配置有效 Nerfstudio 环境 (点击设置)"}
+              {runningStage === "env-setup" && toolsProgress
+                ? `正在${toolsProgress.phase === "extracting" ? "解压" : "下载"} ${toolsProgress.tool} (${toolsProgress.percent.toFixed(0)}%)`
+                : allToolsReady
+                ? "工具链就绪 (Brush + FFmpeg + COLMAP)"
+                : toolchain?.valid
+                ? "Brush 已就绪 (缺少 FFmpeg/COLMAP)"
+                : "未检测到 Brush 工具链 (点击下载)"}
             </span>
           </div>
 
-          {workspacePaths && (
+          {appPaths && (
             <button
               className="icon-btn"
-              onClick={() => openPath(workspacePaths.workspaceDir)}
-              title={workspacePaths.workspaceDir}
+              onClick={() => openPath(appPaths.installDir)}
+              title={appPaths.installDir}
             >
-              <FolderOpen size={15} /> 工作目录
+              <FolderOpen size={15} /> 安装目录
             </button>
           )}
 
-          <button className="icon-btn" onClick={() => setShowEnvModal(true)}>
-            <Settings size={15} /> 环境设置
+          <button className="icon-btn" onClick={() => setShowToolsModal(true)}>
+            <Settings size={15} /> 工具链设置
           </button>
 
           {runningStage && (
@@ -405,427 +449,70 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Split Body */}
-      <div className="studio-body">
-        {/* Left Sidebar: Task Configurator */}
-        <aside className="sidebar">
-          <div className="drop-zone">
-            <Video size={18} />
-            <span>支持直接拖拽 视频 / 图片目录 / .ply 模型 到窗口</span>
-          </div>
-
-          {pathWarnings.length > 0 && (
-            <div className="warning-box">
-              <AlertTriangle size={14} />
-              <div>
-                <strong>COLMAP 路径校验警告：</strong>
-                {pathWarnings.map((w, i) => (
-                  <div key={i}>{w}</div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <section className="config-card">
-            <h2>1. 抽帧建图 (ns-process-data)</h2>
-            <div className="field-row">
-              <label>输入类型</label>
-              <div className="segmented">
-                <button
-                  className={dataType === "video" ? "active" : ""}
-                  onClick={() => setDataType("video")}
-                >
-                  视频
-                </button>
-                <button
-                  className={dataType === "images" ? "active" : ""}
-                  onClick={() => setDataType("images")}
-                >
-                  图片目录
-                </button>
-              </div>
-            </div>
-
-            <div className="field">
-              <label>输入路径</label>
-              <div className="input-with-btn">
-                <input
-                  value={inputPath}
-                  onChange={(e) => setInputPath(e.target.value)}
-                  placeholder="D:\cxkf\datasets\scene.mp4"
-                />
-                <button onClick={pickInput} title="浏览">
-                  <FolderOpen size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div className="field">
-              <label>建图输出目录 (--output-dir)</label>
-              <div className="input-with-btn">
-                <input
-                  value={processedDir}
-                  onChange={(e) => setProcessedDir(e.target.value)}
-                />
-                <button onClick={() => pickDirectory(setProcessedDir)} title="浏览">
-                  <FolderOpen size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div className="two-col">
-              {dataType === "video" && (
-                <div className="field">
-                  <label>目标抽帧数</label>
-                  <input
-                    type="number"
-                    value={numFramesTarget}
-                    onChange={(e) => setNumFramesTarget(Number(e.target.value))}
-                  />
-                </div>
-              )}
-              <div className="field">
-                <label>相机模型</label>
-                <select
-                  value={cameraType}
-                  onChange={(e) => setCameraType(e.target.value)}
-                >
-                  <option value="perspective">perspective</option>
-                  <option value="fisheye">fisheye</option>
-                  <option value="equirectangular">equirectangular</option>
-                </select>
-              </div>
-            </div>
-
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={skipColmap}
-                onChange={(e) => setSkipColmap(e.target.checked)}
-              />
-              跳过 COLMAP (--skip-colmap)
-            </label>
-
-            <button
-              className="primary-btn full-width"
-              disabled={!!runningStage || !envInfo?.hasProcessData || pathWarnings.length > 0}
-              onClick={handleRunProcessData}
-            >
-              <Play size={14} /> 1. 抽帧建图
-            </button>
-          </section>
-
-          <section className="config-card">
-            <h2>2. 模型训练 (ns-train)</h2>
-            <div className="two-col">
-              <div className="field">
-                <label>算法模型</label>
-                <select value={method} onChange={(e) => setMethod(e.target.value)}>
-                  <option value="splatfacto">splatfacto</option>
-                  <option value="splatfacto-big">splatfacto-big</option>
-                  <option value="splatfacto-mcmc">splatfacto-mcmc</option>
-                  <option value="2dgs">2dgs</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>最大步数</label>
-                <input
-                  type="number"
-                  value={maxIterations}
-                  onChange={(e) => setMaxIterations(Number(e.target.value))}
-                />
-              </div>
-            </div>
-
-            <div className="field">
-              <label>训练输出根目录 (--output-dir)</label>
-              <div className="input-with-btn">
-                <input value={outputDir} onChange={(e) => setOutputDir(e.target.value)} />
-                <button onClick={() => pickDirectory(setOutputDir)} title="浏览">
-                  <FolderOpen size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div className="two-col">
-              <div className="field">
-                <label>项目名</label>
-                <input
-                  value={experimentName}
-                  onChange={(e) => setExperimentName(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label>固定目录 (--timestamp)</label>
-                <input value={timestamp} onChange={(e) => setTimestamp(e.target.value)} />
-              </div>
-            </div>
-
-            <div className="two-col">
-              <div className="field">
-                <label>Viser 端口</label>
-                <input
-                  type="number"
-                  value={viewerPort}
-                  onChange={(e) => setViewerPort(Number(e.target.value))}
-                />
-              </div>
-              <div className="field">
-                <label>附加 CLI 参数</label>
-                <input
-                  value={extraArgs}
-                  onChange={(e) => setExtraArgs(e.target.value)}
-                  placeholder="可选"
-                />
-              </div>
-            </div>
-
-            <button
-              className="primary-btn full-width"
-              disabled={!!runningStage || !envInfo?.hasTrain || pathWarnings.length > 0}
-              onClick={handleRunTrain}
-            >
-              <Play size={14} /> 2. 开始训练
-            </button>
-          </section>
-
-          <section className="config-card">
-            <h2>3. 导出模型 (ns-export)</h2>
-            <div className="field">
-              <label>自动定位 config.yml</label>
-              <input value={expectedConfigYml} readOnly className="readonly-input" />
-            </div>
-            <div className="field">
-              <label>导出目录 (--output-dir)</label>
-              <div className="input-with-btn">
-                <input value={exportDir} onChange={(e) => setExportDir(e.target.value)} />
-                <button onClick={() => pickDirectory(setExportDir)} title="浏览">
-                  <FolderOpen size={14} />
-                </button>
-              </div>
-            </div>
-            <button
-              className="primary-btn full-width"
-              disabled={!!runningStage || !envInfo?.hasExport || pathWarnings.length > 0}
-              onClick={handleRunExport}
-            >
-              <Download size={14} /> 3. 导出模型 (.ply)
-            </button>
-          </section>
-        </aside>
-
-        {/* Right Workspace: 3D Viewport + Live Console */}
-        <main className="workspace">
-          <div className="viewport-area">
-            <Suspense
-              fallback={
-                <div className="empty-overlay">
-                  <span>正在加载 3D 视口组件...</span>
-                </div>
-              }
-            >
-              <SplatViewport
-                mode={viewportMode}
-                onModeChange={setViewportMode}
-                viewerPort={viewerPort}
-                isTraining={runningStage === "train"}
-                staticPort={staticPort}
-                activeModelPath={activeModelPath}
-                onModelPathChange={setActiveModelPath}
-                onSystemLog={appendSystemLog}
-              />
-            </Suspense>
-          </div>
-
-          <div className="console-area">
-            <div className="console-status-bar">
-              <div className="status-left">
-                <Terminal size={14} />
-                <span className="status-label">{statusText}</span>
-              </div>
-
-              {progress && (
-                <div className="metrics-strip">
-                  <span>
-                    Step: <strong>{progress.step}</strong> / {progress.totalSteps} (
-                    {progress.percent.toFixed(1)}%)
-                  </span>
-                  {progress.loss !== null && (
-                    <span>
-                      Loss: <strong>{progress.loss.toFixed(4)}</strong>
-                    </span>
-                  )}
-                  {progress.psnr !== null && (
-                    <span>
-                      PSNR: <strong>{progress.psnr.toFixed(2)}</strong>
-                    </span>
-                  )}
-                  {progress.speed && <span>{progress.speed}</span>}
-                  {progress.eta && <span>ETA: {progress.eta}</span>}
-                </div>
-              )}
-
-              <button
-                className="mini-btn"
-                onClick={() => setLogs([])}
-                title="清空日志"
-              >
-                <Trash2 size={13} /> 清空
-              </button>
-            </div>
-
-            {progress ? (
-              <div className="progress-track">
-                <div
-                  className="progress-fill"
-                  style={{ width: `${progress.percent}%` }}
-                />
-              </div>
-            ) : runningStage ? (
-              <div className="progress-track">
-                <div className="progress-fill indeterminate" />
-              </div>
-            ) : null}
-
-            <div className="console-split">
-              <div className="log-stream">
-                {logs.length === 0 ? (
-                  <div className="log-empty">
-                    等待任务启动...（已强制启用 PYTHONUNBUFFERED=1 无缓冲流式输出）
-                  </div>
-                ) : (
-                  logs.map((l, idx) => (
-                    <div key={idx} className={`log-line stream-${l.stream}`}>
-                      <span className="log-tag">[{l.stage}]</span>
-                      <span>{l.line}</span>
-                    </div>
-                  ))
-                )}
-                <div ref={logEndRef} />
-              </div>
-
-              <div className="chart-panel">
-                <LossChart points={metrics} />
-              </div>
-            </div>
-          </div>
-        </main>
-      </div>
-
-      {/* Environment Settings Modal */}
-      {showEnvModal && (
-        <div className="modal-backdrop" onClick={() => setShowEnvModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>Python 虚拟环境配置 (Nerfstudio + gsplat)</h3>
-              <button className="mini-btn" onClick={() => setShowEnvModal(false)}>
-                关闭
-              </button>
-            </div>
-            <p className="modal-desc">
-              请指定包含 <code>ns-process-data.exe</code>、<code>ns-train.exe</code>、
-              <code>ns-export.exe</code> 的虚拟环境根目录或 <code>Scripts</code> 目录
-              （例如 <code>D:\cxkf\envs\nerfstudio\Scripts</code>）。
-            </p>
-
-            <div className="input-with-btn">
-              <input
-                value={envPath}
-                onChange={(e) => setEnvPath(e.target.value)}
-                placeholder="D:\cxkf\envs\nerfstudio\Scripts"
-              />
-              <button onClick={() => pickDirectory(setEnvPath)}>浏览目录</button>
-            </div>
-
-            {envInfo && (
-              <div className="env-check-grid">
-                <span className={envInfo.hasProcessData ? "ok" : "miss"}>
-                  ns-process-data: {envInfo.hasProcessData ? "已找到" : "缺失"}
-                </span>
-                <span className={envInfo.hasTrain ? "ok" : "miss"}>
-                  ns-train: {envInfo.hasTrain ? "已找到" : "缺失"}
-                </span>
-                <span className={envInfo.hasExport ? "ok" : "miss"}>
-                  ns-export: {envInfo.hasExport ? "已找到" : "缺失"}
-                </span>
-              </div>
-            )}
-
-            <div className="detected-section">
-              <div className="detected-header">
-                <span>自动探测到的本机环境（按版本/目录区分）</span>
-                <button
-                  className="mini-btn"
-                  onClick={() =>
-                    invoke<EnvInfo[]>("detect_python_envs").then(setDetectedEnvs)
-                  }
-                >
-                  <RefreshCw size={12} /> 重新扫描
-                </button>
-              </div>
-              {detectedEnvs.length === 0 ? (
-                <div className="detected-empty">未自动扫描到 Nerfstudio 环境，可使用下方「一键初始化环境」</div>
-              ) : (
-                <div className="detected-list">
-                  {detectedEnvs.map((env) => (
-                    <button
-                      key={env.path}
-                      className={`detected-item ${envPath === env.path ? "selected" : ""}`}
-                      onClick={() => setEnvPath(env.path)}
-                    >
-                      <span>
-                        <strong>[{env.name}]</strong> {env.path}
-                      </span>
-                      <span className="badge">{env.valid ? "完整可用" : "部分缺失"}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="setup-section">
-              <div className="detected-header">
-                <span>一键初始化环境到 workspace/envs/</span>
-              </div>
-              <div className="two-col">
-                <div className="field">
-                  <label>版本预设</label>
-                  <select
-                    value={setupPreset}
-                    onChange={(e) => handlePresetChange(e.target.value)}
-                  >
-                    <option value="ns-py310-cu121">Python 3.10 + CUDA 12.1 (推荐)</option>
-                    <option value="ns-py311-cu124">Python 3.11 + CUDA 12.4</option>
-                    <option value="ns-py310-cu118">Python 3.10 + CUDA 11.8</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>环境目录名（按版本隔离）</label>
-                  <input
-                    value={setupEnvName}
-                    onChange={(e) => setSetupEnvName(e.target.value)}
-                    placeholder="ns-py310-cu121"
-                  />
-                </div>
-              </div>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={setupUseMirror}
-                  onChange={(e) => setSetupUseMirror(e.target.checked)}
-                />
-                使用 PyPI 阿里云镜像加速安装 nerfstudio
-              </label>
-              <button
-                className="primary-btn full-width"
-                disabled={!!runningStage}
-                onClick={handleStartEnvSetup}
-              >
-                <Download size={14} /> 一键下载并初始化到 workspace/envs/{setupEnvName || setupPreset}
-              </button>
-            </div>
-          </div>
+      {/* Body: Restoring / Project Hub / 7-Module Project Workspace */}
+      {restoringProject ? (
+        <div className="hub-container" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <div style={{ color: "#94a3b8", fontSize: 13 }}>正在恢复项目工作台与当前模块...</div>
         </div>
+      ) : !activeProject ? (
+        <ProjectHub
+          projects={projects}
+          appPaths={appPaths}
+          toolchain={toolchain}
+          onRefreshProjects={refreshProjects}
+          onOpenProject={handleOpenProject}
+          onOpenToolsModal={() => setShowToolsModal(true)}
+          onLog={appendSystemLog}
+        />
+      ) : (
+        <ProjectWorkspace
+          project={activeProject}
+          toolchain={toolchain}
+          staticPort={staticPort}
+          runningStage={runningStage}
+          statusText={statusText}
+          logs={logs}
+          progress={progress}
+          colmapProgress={colmapProgress}
+          colmapSnapshot={colmapSnapshot}
+          trainSnapshot={trainSnapshot}
+          lastProcessStatus={lastProcessStatus}
+          metrics={metrics}
+          activeModule={activeModule}
+          onModuleChange={handleModuleChange}
+          selectedBatchId={selectedBatchId}
+          onSelectedBatchChange={handleBatchChange}
+          processTab={processTab}
+          onProcessTabChange={handleProcessTabChange}
+          activeModelPath={activeModelPath}
+          onModelPathChange={handleModelPathChange}
+          onRefreshProject={refreshActiveProject}
+          onClearLogs={() => setLogs([])}
+          onSystemLog={appendSystemLog}
+          onResetMetrics={() => {
+            setMetrics([]);
+            setProgress(null);
+            setTrainSnapshot(null);
+          }}
+          onResetColmap={() => {
+            setColmapSnapshot(null);
+            setColmapProgress(null);
+          }}
+        />
+      )}
+
+      {showToolsModal && (
+        <ToolsModal
+          toolchain={toolchain}
+          runningStage={runningStage}
+          toolsProgress={toolsProgress}
+          statusText={statusText}
+          setupLogs={logs.filter((l) => l.stage === "env-setup")}
+          onRefresh={refreshToolchain}
+          onStop={handleStop}
+          onClose={() => setShowToolsModal(false)}
+          onLog={appendSystemLog}
+        />
       )}
     </div>
   );

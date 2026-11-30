@@ -15,12 +15,19 @@ struct FileQuery {
     path: String,
 }
 
-const ALLOWED_EXTENSIONS: &[&str] = &["ply", "splat", "ksplat", "spz", "yml", "yaml", "json"];
+const ALLOWED_EXTENSIONS: &[&str] = &[
+    "ply", "splat", "ksplat", "spz", "yml", "yaml", "json", "jpg", "jpeg", "png", "webp", "tif",
+    "tiff",
+];
 
 fn mime_for_ext(ext: &str) -> &'static str {
     match ext {
         "json" => "application/json",
         "yml" | "yaml" => "text/yaml; charset=utf-8",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "tif" | "tiff" => "image/tiff",
         _ => "application/octet-stream",
     }
 }

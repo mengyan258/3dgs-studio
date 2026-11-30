@@ -15,11 +15,19 @@ declare module "@mkkellogg/gaussian-splats-3d" {
     [key: string]: unknown;
   }
 
+  export const SceneFormat: {
+    readonly Splat: 0;
+    readonly KSplat: 1;
+    readonly Ply: 2;
+    readonly Spz: 3;
+  };
+
   export class Viewer {
     constructor(options?: ViewerOptions);
     addSplatScene(
       path: string,
       options?: {
+        format?: number;
         splatAlphaRemovalThreshold?: number;
         showLoadingUI?: boolean;
         [key: string]: unknown;

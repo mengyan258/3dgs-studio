@@ -1,0 +1,1470 @@
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { openPath } from "@tauri-apps/plugin-opener";
+import {
+  Box,
+  Camera,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Cpu,
+  Download,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  Layers,
+  LayoutDashboard,
+  Play,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Terminal,
+  Trash2,
+  X,
+  ZoomIn,
+} from "lucide-react";
+import {
+  AssetBatch,
+  ColmapProgressPayload,
+  ColmapSparseSnapshot,
+  MediaItem,
+  MetricPoint,
+  ProcessLogPayload,
+  ProcessStatusPayload,
+  ProjectDetail,
+  ToolchainInfo,
+  TrainProgressPayload,
+  TrainSnapshotPayload,
+  WorkspaceModule,
+} from "../types";
+import { HelpTip } from "./HelpTip";
+import { LossChart } from "./LossChart";
+import { ProcessTab } from "../utils/hashRouter";
+
+const SceneViewport = lazy(() =>
+  import("./SceneViewport").then((m) => ({ default: m.SceneViewport }))
+);
+const ModelProcessViewport = lazy(() =>
+  import("./ModelProcessViewport").then((m) => ({ default: m.ModelProcessViewport }))
+);
+const ColmapViewport = lazy(() =>
+  import("./ColmapViewport").then((m) => ({ default: m.ColmapViewport }))
+);
+const TrainLiveViewport = lazy(() =>
+  import("./TrainLiveViewport").then((m) => ({ default: m.TrainLiveViewport }))
+);
+
+interface ProjectWorkspaceProps {
+  project: ProjectDetail;
+  toolchain: ToolchainInfo | null;
+  staticPort: number | null;
+  runningStage: string | null;
+  statusText: string;
+  logs: ProcessLogPayload[];
+  progress: TrainProgressPayload | null;
+  colmapProgress: ColmapProgressPayload | null;
+  colmapSnapshot: ColmapSparseSnapshot | null;
+  trainSnapshot: TrainSnapshotPayload | null;
+  lastProcessStatus: ProcessStatusPayload | null;
+  metrics: MetricPoint[];
+  activeModule: WorkspaceModule;
+  onModuleChange: (mod: WorkspaceModule) => void;
+  selectedBatchId: string;
+  onSelectedBatchChange: (batchId: string) => void;
+  processTab: ProcessTab;
+  onProcessTabChange: (tab: ProcessTab) => void;
+  activeModelPath: string;
+  onModelPathChange: (path: string) => void;
+  onRefreshProject: () => void;
+  onClearLogs: () => void;
+  onSystemLog: (msg: string) => void;
+  onResetMetrics: () => void;
+  onResetColmap: () => void;
+}
+
+const MODULES: { id: WorkspaceModule; code: string; label: string; icon: React.ReactNode }[] = [
+  { id: "overview", code: "01", label: "项目概览", icon: <LayoutDashboard size={16} /> },
+  { id: "assets", code: "02", label: "素材管理", icon: <ImageIcon size={16} /> },
+  { id: "colmap", code: "03", label: "相机位姿重建", icon: <Camera size={16} /> },
+  { id: "train", code: "04", label: "3DGS 模型训练", icon: <Cpu size={16} /> },
+  { id: "scene", code: "05", label: "三维场景", icon: <Box size={16} /> },
+  { id: "process", code: "06", label: "模型处理", icon: <Scissors size={16} /> },
+  { id: "export", code: "07", label: "导出与发布", icon: <Download size={16} /> },
+];
+
+export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
+  project,
+  toolchain,
+  staticPort,
+  runningStage,
+  statusText,
+  logs,
+  progress,
+  colmapProgress,
+  colmapSnapshot,
+  trainSnapshot,
+  lastProcessStatus,
+  metrics,
+  activeModule,
+  onModuleChange: setActiveModule,
+  selectedBatchId,
+  onSelectedBatchChange: setSelectedBatchId,
+  processTab,
+  onProcessTabChange,
+  activeModelPath,
+  onModelPathChange,
+  onRefreshProject,
+  onClearLogs,
+  onSystemLog,
+  onResetMetrics,
+  onResetColmap,
+}) => {
+  // Asset import state
+  const [importType, setImportType] = useState<"video" | "images">("video");
+  const [importMode, setImportMode] = useState<"copy" | "move" | "reference">("copy");
+  const [importSourcePath, setImportSourcePath] = useState("");
+  const [importBatchName, setImportBatchName] = useState("");
+  const [batchMedia, setBatchMedia] = useState<MediaItem[]>([]);
+  const [numFramesTarget, setNumFramesTarget] = useState(150);
+  const [mediaFilter, setMediaFilter] = useState<"all" | "keep" | "excluded">("all");
+  const [thumbSize, setThumbSize] = useState<"sm" | "md" | "lg">("md");
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  // COLMAP config
+  const [cameraType, setCameraType] = useState("perspective");
+  const [matcherType, setMatcherType] = useState("sequential");
+  const [useGpuColmap, setUseGpuColmap] = useState(true);
+
+  // Brush training config
+  const [maxIterations, setMaxIterations] = useState(30000);
+  const [exportEvery, setExportEvery] = useState(1000);
+  const [maxResolution, setMaxResolution] = useState(1920);
+  const [maxSplats, setMaxSplats] = useState(10000000);
+  const [withViewer, setWithViewer] = useState(false);
+  const [extraArgs, setExtraArgs] = useState("");
+
+  // Export state
+  const [exportVersionPath, setExportVersionPath] = useState("");
+
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [logs]);
+
+  // Select first batch automatically if none selected
+  useEffect(() => {
+    if (project.batches.length > 0 && !project.batches.some((b) => b.id === selectedBatchId)) {
+      setSelectedBatchId(project.batches[0].id);
+    }
+  }, [project.batches, selectedBatchId]);
+
+  // Sync export default path
+  useEffect(() => {
+    if (!exportVersionPath && project.modelVersions.length > 0) {
+      setExportVersionPath(project.modelVersions[0].plyPath);
+    }
+  }, [project.modelVersions, exportVersionPath]);
+
+  const loadBatchMedia = useCallback(
+    async (batchId: string) => {
+      if (!batchId) {
+        setBatchMedia([]);
+        return;
+      }
+      try {
+        const items = await invoke<MediaItem[]>("list_batch_media_cmd", {
+          projectDir: project.summary.projectDir,
+          batchId,
+        });
+        setBatchMedia(items);
+      } catch (err) {
+        onSystemLog(`[Assets] 读取批次素材失败: ${String(err)}`);
+      }
+    },
+    [project.summary.projectDir, onSystemLog]
+  );
+
+  useEffect(() => {
+    loadBatchMedia(selectedBatchId);
+  }, [selectedBatchId, project.batches, loadBatchMedia]);
+
+  const handlePickImportSource = async () => {
+    if (importType === "video") {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "Video", extensions: ["mp4", "mov", "avi", "mkv"] }],
+      });
+      if (typeof selected === "string") setImportSourcePath(selected);
+    } else {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected === "string") setImportSourcePath(selected);
+    }
+  };
+
+  const handleImportAssets = async () => {
+    if (!importSourcePath.trim()) return;
+    try {
+      const batch = await invoke<AssetBatch>("import_assets_cmd", {
+        req: {
+          projectDir: project.summary.projectDir,
+          sourceType: importType,
+          importMode,
+          sourcePath: importSourcePath.trim(),
+          batchName: importBatchName.trim() || null,
+        },
+      });
+      setImportSourcePath("");
+      setImportBatchName("");
+      setSelectedBatchId(batch.id);
+      onRefreshProject();
+      onSystemLog(`[Assets] 已导入素材批次 ${batch.name} (${batch.id})`);
+    } catch (err) {
+      onSystemLog(`[Assets Error] ${String(err)}`);
+    }
+  };
+
+  const handleExtractFrames = async (batch: AssetBatch) => {
+    try {
+      await invoke("start_extract_frames", {
+        req: {
+          projectDir: project.summary.projectDir,
+          batchId: batch.id,
+          videoPath: batch.localPath,
+          numFramesTarget,
+          intervalSecs: null,
+        },
+      });
+    } catch (err) {
+      onSystemLog(`[Extract Error] ${String(err)}`);
+    }
+  };
+
+  const handleToggleMediaStatus = async (item: MediaItem) => {
+    const nextStatus = item.status === "keep" ? "excluded" : "keep";
+    try {
+      await invoke("update_media_status_cmd", {
+        projectDir: project.summary.projectDir,
+        mediaId: item.id,
+        status: nextStatus,
+      });
+      setBatchMedia((prev) =>
+        prev.map((m) => (m.id === item.id ? { ...m, status: nextStatus } : m))
+      );
+      onRefreshProject();
+    } catch (err) {
+      onSystemLog(`[Assets] 更新状态失败: ${String(err)}`);
+    }
+  };
+
+  const handleBatchStatus = async (ids: number[], status: "keep" | "excluded") => {
+    if (ids.length === 0) return;
+    try {
+      await invoke("batch_update_media_status_cmd", {
+        projectDir: project.summary.projectDir,
+        mediaIds: ids,
+        status,
+      });
+      const idSet = new Set(ids);
+      setBatchMedia((prev) =>
+        prev.map((m) => (idSet.has(m.id) ? { ...m, status } : m))
+      );
+      onRefreshProject();
+    } catch (err) {
+      onSystemLog(`[Assets] 批量更新失败: ${String(err)}`);
+    }
+  };
+
+  const handleThinHalf = async () => {
+    const keepIds: number[] = [];
+    const exclIds: number[] = [];
+    batchMedia.forEach((m, idx) => {
+      if (idx % 2 === 0) keepIds.push(m.id);
+      else exclIds.push(m.id);
+    });
+    await handleBatchStatus(keepIds, "keep");
+    await handleBatchStatus(exclIds, "excluded");
+  };
+
+  const filteredMedia = batchMedia.filter((m) => {
+    if (mediaFilter === "keep") return m.status === "keep";
+    if (mediaFilter === "excluded") return m.status !== "keep";
+    return true;
+  });
+
+  // Lightbox keyboard navigation
+  useEffect(() => {
+    if (lightboxIndex === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxIndex(null);
+      else if (e.key === "ArrowLeft")
+        setLightboxIndex((i) => (i !== null && i > 0 ? i - 1 : i));
+      else if (e.key === "ArrowRight")
+        setLightboxIndex((i) =>
+          i !== null && i < filteredMedia.length - 1 ? i + 1 : i
+        );
+      else if (e.key === " ") {
+        e.preventDefault();
+        const item = filteredMedia[lightboxIndex];
+        if (item) handleToggleMediaStatus(item);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lightboxIndex, filteredMedia]);
+
+  // IDE console collapse & resize
+  const [consoleCollapsed, setConsoleCollapsed] = useState(false);
+  const [autoCollapseLogs, setAutoCollapseLogs] = useState(false);
+  const [consoleHeight, setConsoleHeight] = useState(210);
+  const draggingConsoleRef = useRef(false);
+  const dragStartYRef = useRef(0);
+  const dragStartHRef = useRef(210);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!draggingConsoleRef.current) return;
+      const dy = dragStartYRef.current - e.clientY;
+      const next = Math.max(110, Math.min(480, dragStartHRef.current + dy));
+      setConsoleHeight(next);
+    };
+    const onUp = () => {
+      draggingConsoleRef.current = false;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lastProcessStatus) return;
+    if (lastProcessStatus.status === "failed") {
+      setConsoleCollapsed(false);
+    } else if (
+      autoCollapseLogs &&
+      lastProcessStatus.stage === "colmap" &&
+      lastProcessStatus.status === "completed"
+    ) {
+      setConsoleCollapsed(true);
+    }
+  }, [lastProcessStatus, autoCollapseLogs]);
+
+  const handleRunColmap = async () => {
+    onResetColmap();
+    setConsoleCollapsed(false);
+    try {
+      await invoke("start_colmap_sfm", {
+        req: {
+          projectDir: project.summary.projectDir,
+          cameraType,
+          matcherType,
+          useGpuColmap,
+        },
+      });
+    } catch (err) {
+      onSystemLog(`[COLMAP Error] ${String(err)}`);
+    }
+  };
+
+  const handleRunTrain = async () => {
+    onResetMetrics();
+    try {
+      await invoke("start_train", {
+        req: {
+          projectDir: project.summary.projectDir,
+          engine: "brush",
+          maxIterations,
+          maxResolution: maxResolution > 0 ? maxResolution : null,
+          maxSplats: maxSplats > 0 ? maxSplats : null,
+          exportEvery: exportEvery > 0 ? exportEvery : null,
+          withViewer,
+          extraArgs: extraArgs.trim() ? extraArgs : null,
+        },
+      });
+    } catch (err) {
+      onSystemLog(`[Train Error] ${String(err)}`);
+    }
+  };
+
+  const handleExportPly = async () => {
+    const src = exportVersionPath || activeModelPath;
+    if (!src) {
+      onSystemLog("[Export] 请先选择要导出的模型版本");
+      return;
+    }
+    const target = await save({
+      defaultPath: `${project.exportsDir}\\ply\\${project.summary.name}_scene.ply`,
+      filters: [{ name: "PLY Point Cloud", extensions: ["ply"] }],
+    });
+    if (!target) return;
+    try {
+      const saved = await invoke<string>("export_ply_file_cmd", {
+        srcPath: src,
+        destPath: target,
+      });
+      onSystemLog(`[Export] 已导出模型文件: ${saved}`);
+    } catch (err) {
+      onSystemLog(`[Export Error] ${String(err)}`);
+    }
+  };
+
+  const selectedBatch = project.batches.find((b) => b.id === selectedBatchId) ?? null;
+
+  return (
+    <div className="ws-shell">
+      {/* Left 6-Module Navigation Rail */}
+      <nav className="ws-nav">
+        <div className="ws-nav-project">
+          <div className="ws-nav-title">{project.summary.name}</div>
+          <button
+            className="mini-btn"
+            onClick={() => openPath(project.summary.projectDir)}
+            title={project.summary.projectDir}
+          >
+            打开目录
+          </button>
+        </div>
+
+        <div className="ws-nav-list">
+          {MODULES.map((m) => (
+            <button
+              key={m.id}
+              className={`ws-nav-item ${activeModule === m.id ? "active" : ""}`}
+              onClick={() => setActiveModule(m.id)}
+            >
+              <span className="ws-nav-code">{m.code}</span>
+              {m.icon}
+              <span>{m.label}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="ws-nav-summary">
+          <div>素材批次: {project.summary.batchCount}</div>
+          <div>保留图片: {project.summary.keepImageCount}</div>
+          <div>COLMAP: {project.summary.hasColmap ? "已完成" : "未建图"}</div>
+          <div>模型版本: {project.summary.modelCount}</div>
+        </div>
+      </nav>
+
+      {/* Main Content Area */}
+      <div className="ws-main">
+        {/* 01 Overview */}
+        {activeModule === "overview" && (
+          <div className="ws-page">
+            <div className="ws-page-header">
+              <h2>01 项目概览 — {project.summary.name}</h2>
+              <button className="icon-btn" onClick={onRefreshProject}>
+                <RefreshCw size={14} /> 刷新状态
+              </button>
+            </div>
+
+            <div className="overview-stats">
+              <div className="stat-card">
+                <span className="stat-label">采集批次</span>
+                <strong className="stat-val">{project.summary.batchCount}</strong>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">可用训练图片</span>
+                <strong className="stat-val">{project.summary.keepImageCount}</strong>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">COLMAP 位姿资产</span>
+                <strong className="stat-val">
+                  {project.summary.hasColmap ? "已就绪" : "待重建"}
+                </strong>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">Brush 模型版本</span>
+                <strong className="stat-val">{project.summary.modelCount}</strong>
+              </div>
+            </div>
+
+            <div className="overview-grid">
+              <section className="config-card">
+                <h3>生产流水线快捷入口</h3>
+                <div className="pipeline-steps">
+                  <button className="step-btn" onClick={() => setActiveModule("assets")}>
+                    <span>2. 素材管理</span>
+                    <small>导入视频/照片、抽帧与筛选</small>
+                  </button>
+                  <button className="step-btn" onClick={() => setActiveModule("colmap")}>
+                    <span>3. 相机位姿重建</span>
+                    <small>COLMAP 稀疏建图与实时点云生长</small>
+                  </button>
+                  <button className="step-btn" onClick={() => setActiveModule("train")}>
+                    <span>4. 3DGS 模型训练</span>
+                    <small>Brush 训练与实时 3DGS 预览</small>
+                  </button>
+                  <button className="step-btn" onClick={() => setActiveModule("scene")}>
+                    <span>5. 三维场景预览</span>
+                    <small>沉浸漫游、叠加相机视锥与空间测距</small>
+                  </button>
+                  <button className="step-btn" onClick={() => setActiveModule("process")}>
+                    <span>6. 模型处理工作台</span>
+                    <small>框选删伪影、裁剪去噪与姿态校准</small>
+                  </button>
+                </div>
+              </section>
+
+              <section className="config-card">
+                <h3>模型版本记录 (models/)</h3>
+                {project.modelVersions.length === 0 ? (
+                  <div className="empty-hint">暂无训练完成的模型版本</div>
+                ) : (
+                  <div className="version-list">
+                    {project.modelVersions.map((v) => (
+                      <div key={v.id} className="version-row">
+                        <div>
+                          <strong>{v.name}</strong> ({v.engine}) · {v.totalSteps} steps
+                          {v.finalLoss !== null && ` · loss ${v.finalLoss.toFixed(4)}`}
+                          <div className="version-sub">{v.createdAt}</div>
+                        </div>
+                        <button
+                          className="mini-btn"
+                          onClick={() => {
+                            onModelPathChange(v.plyPath);
+                            setActiveModule("scene");
+                          }}
+                        >
+                          在三维场景打开
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* 02 Assets */}
+        {activeModule === "assets" && (
+          <div className="ws-page">
+            <div className="ws-page-header">
+              <h2>02 素材管理（多批次独立存储）</h2>
+            </div>
+
+            <div className="assets-layout">
+              <div className="assets-left">
+                <section className="config-card">
+                  <h3>导入新素材批次</h3>
+                  <div className="field-row">
+                    <label>素材类型</label>
+                    <div className="segmented">
+                      <button
+                        className={importType === "video" ? "active" : ""}
+                        onClick={() => setImportType("video")}
+                      >
+                        视频
+                      </button>
+                      <button
+                        className={importType === "images" ? "active" : ""}
+                        onClick={() => setImportType("images")}
+                      >
+                        图片文件夹
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label className="label-with-tip">
+                      导入策略
+                      <HelpTip title="素材导入策略说明">
+                        <p><strong>复制（推荐）</strong>：拷贝到项目目录，独立可迁移，原文件删改不影响项目。</p>
+                        <p><strong>移动</strong>：剪切到项目目录，省空间但原位置不再保留。</p>
+                        <p><strong>引用</strong>：仅记录原路径，零拷贝但原文件不能移动或删除。</p>
+                      </HelpTip>
+                    </label>
+                    <select
+                      value={importMode}
+                      onChange={(e) =>
+                        setImportMode(e.target.value as "copy" | "move" | "reference")
+                      }
+                    >
+                      <option value="copy">复制到项目目录（推荐，独立可迁移）</option>
+                      <option value="move">移动到项目目录</option>
+                      <option value="reference">仅引用原始位置（节约磁盘）</option>
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>批次名称（选填）</label>
+                    <input
+                      value={importBatchName}
+                      onChange={(e) => setImportBatchName(e.target.value)}
+                      placeholder="例如：厂房东侧补拍"
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label>{importType === "video" ? "视频文件" : "图片文件夹"}</label>
+                    <div className="input-with-btn">
+                      <input
+                        value={importSourcePath}
+                        onChange={(e) => setImportSourcePath(e.target.value)}
+                        placeholder="选择路径..."
+                      />
+                      <button onClick={handlePickImportSource}>
+                        <FolderOpen size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    className="primary-btn full-width"
+                    disabled={!importSourcePath.trim()}
+                    onClick={handleImportAssets}
+                  >
+                    <Plus size={14} /> 导入素材批次
+                  </button>
+                </section>
+
+                <section className="config-card">
+                  <h3>已有素材批次 ({project.batches.length})</h3>
+                  {project.batches.length === 0 ? (
+                    <div className="empty-hint">尚未导入任何素材</div>
+                  ) : (
+                    <div className="batch-list">
+                      {project.batches.map((b) => (
+                        <div
+                          key={b.id}
+                          className={`batch-item ${selectedBatchId === b.id ? "selected" : ""}`}
+                          onClick={() => setSelectedBatchId(b.id)}
+                        >
+                          <div className="batch-item-top">
+                            <strong>
+                              {b.sourceType === "video" ? <Film size={13} /> : <ImageIcon size={13} />}{" "}
+                              {b.name}
+                            </strong>
+                            <span className="badge">{b.importMode}</span>
+                          </div>
+                          <div className="batch-item-sub">
+                            保留 {b.keepCount} / {b.itemCount} 张 · {b.createdAt}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              <div className="assets-right">
+                {selectedBatch ? (
+                  <>
+                    <div className="assets-toolbar">
+                      <div>
+                        <strong>{selectedBatch.name}</strong> ({selectedBatch.id}) —{" "}
+                        {selectedBatch.sourceType === "video" ? "视频源" : "图片集"}
+                      </div>
+                      {selectedBatch.sourceType === "video" && (
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          <span className="label-with-tip" style={{ fontSize: 12, color: "#94a3b8" }}>
+                            目标帧数
+                            <HelpTip title="目标抽帧数填写建议">
+                              <p>原则：相邻帧保留 <strong>60%~80%</strong> 重叠度，并非越多越好。</p>
+                              <p>• 小物体/桌面（15~30秒）：<strong>80 ~ 150</strong></p>
+                              <p>• 单个房间（30~60秒）：<strong>150 ~ 250</strong></p>
+                              <p>• 大厅/建筑/航拍（1~3分钟）：<strong>250 ~ 500</strong></p>
+                            </HelpTip>
+                            :
+                          </span>
+                          <input
+                            type="number"
+                            style={{ width: 72 }}
+                            value={numFramesTarget}
+                            onChange={(e) => setNumFramesTarget(Number(e.target.value))}
+                          />
+                          <button
+                            className="primary-btn"
+                            disabled={!!runningStage || !toolchain?.ffmpegPath}
+                            onClick={() => handleExtractFrames(selectedBatch)}
+                          >
+                            <Play size={13} /> FFmpeg 抽帧
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {runningStage === "extract-frames" && (
+                      <div
+                        style={{
+                          padding: "10px 14px",
+                          borderBottom: "1px solid #334155",
+                          background: "rgba(14, 165, 233, 0.08)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ fontSize: 12.5, color: "#38bdf8", fontWeight: 600 }}>
+                          {statusText || "正在使用 FFmpeg 抽取视频帧，请稍候..."}
+                        </div>
+                        <div className="progress-track">
+                          <div className="progress-fill indeterminate" />
+                        </div>
+                        {logs.filter((l) => l.stage === "extract-frames").length > 0 && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              fontFamily: "Consolas, monospace",
+                              color: "#94a3b8",
+                              maxHeight: 68,
+                              overflowY: "auto",
+                            }}
+                          >
+                            {logs
+                              .filter((l) => l.stage === "extract-frames")
+                              .slice(-4)
+                              .map((l, i) => (
+                                <div key={i}>{l.line}</div>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {batchMedia.length > 0 && (
+                      <div className="media-curation-bar">
+                        <div className="segmented">
+                          <button
+                            className={mediaFilter === "all" ? "active" : ""}
+                            onClick={() => setMediaFilter("all")}
+                          >
+                            全部 ({batchMedia.length})
+                          </button>
+                          <button
+                            className={mediaFilter === "keep" ? "active" : ""}
+                            onClick={() => setMediaFilter("keep")}
+                          >
+                            已保留 ({batchMedia.filter((m) => m.status === "keep").length})
+                          </button>
+                          <button
+                            className={mediaFilter === "excluded" ? "active" : ""}
+                            onClick={() => setMediaFilter("excluded")}
+                          >
+                            已排除 ({batchMedia.filter((m) => m.status !== "keep").length})
+                          </button>
+                        </div>
+
+                        <div className="curation-actions">
+                          <button
+                            className="mini-btn"
+                            onClick={() =>
+                              handleBatchStatus(
+                                batchMedia.map((m) => m.id),
+                                "keep"
+                              )
+                            }
+                          >
+                            全部保留
+                          </button>
+                          <button
+                            className="mini-btn"
+                            onClick={() =>
+                              handleBatchStatus(
+                                batchMedia.map((m) => m.id),
+                                "excluded"
+                              )
+                            }
+                          >
+                            全部排除
+                          </button>
+                          <button
+                            className="mini-btn"
+                            onClick={handleThinHalf}
+                            title="每隔一帧保留一张，快速减少冗余帧"
+                          >
+                            隔帧保留 (1/2)
+                          </button>
+                          <div className="segmented" style={{ marginLeft: 4 }}>
+                            <button
+                              className={thumbSize === "sm" ? "active" : ""}
+                              onClick={() => setThumbSize("sm")}
+                            >
+                              小
+                            </button>
+                            <button
+                              className={thumbSize === "md" ? "active" : ""}
+                              onClick={() => setThumbSize("md")}
+                            >
+                              中
+                            </button>
+                            <button
+                              className={thumbSize === "lg" ? "active" : ""}
+                              onClick={() => setThumbSize("lg")}
+                            >
+                              大
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {filteredMedia.length === 0 ? (
+                      <div className="empty-hint" style={{ padding: 40 }}>
+                        {runningStage === "extract-frames"
+                          ? "FFmpeg 正在抽帧中，完成后将自动展示所有帧缩略图..."
+                          : batchMedia.length > 0
+                          ? "当前筛选条件下没有图片。"
+                          : selectedBatch.sourceType === "video"
+                          ? "该视频批次尚未抽帧，请点击右上角「FFmpeg 抽帧」。"
+                          : "该批次下暂无图片记录。"}
+                      </div>
+                    ) : (
+                      <div className={`media-grid size-${thumbSize}`}>
+                        {filteredMedia.map((item, idx) => {
+                          const imgUrl = staticPort
+                            ? `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
+                                item.filePath
+                              )}`
+                            : "";
+                          const isKeep = item.status === "keep";
+                          return (
+                            <div
+                              key={item.id}
+                              className={`media-card ${isKeep ? "keep" : "excluded"}`}
+                              onClick={() => handleToggleMediaStatus(item)}
+                              title="点击切换「保留 / 排除」，点击右上角放大镜查看大图"
+                            >
+                              <div className="media-thumb-wrap">
+                                {imgUrl && <img src={imgUrl} alt={item.fileName} loading="lazy" />}
+                                <button
+                                  type="button"
+                                  className="media-zoom-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setLightboxIndex(idx);
+                                  }}
+                                  title="查看大图"
+                                >
+                                  <ZoomIn size={14} />
+                                </button>
+                                <span className={`media-status-pill ${isKeep ? "ok" : "off"}`}>
+                                  {isKeep ? <Check size={11} /> : <X size={11} />}
+                                  {isKeep ? "保留" : "排除"}
+                                </span>
+                              </div>
+                              <div className="media-card-footer">
+                                <span className="media-name">{item.fileName}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Lightbox Modal */}
+                    {lightboxIndex !== null && filteredMedia[lightboxIndex] && (
+                      <div
+                        className="modal-backdrop"
+                        onClick={() => setLightboxIndex(null)}
+                      >
+                        <div
+                          className="lightbox-card"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="lightbox-header">
+                            <div>
+                              <strong>{filteredMedia[lightboxIndex].fileName}</strong>
+                              <span style={{ marginLeft: 10, fontSize: 12, color: "#94a3b8" }}>
+                                {lightboxIndex + 1} / {filteredMedia.length}（快捷键：← → 切换 · Space 保留/排除 · Esc 关闭）
+                              </span>
+                            </div>
+                            <button
+                              className="mini-btn"
+                              onClick={() => setLightboxIndex(null)}
+                            >
+                              关闭
+                            </button>
+                          </div>
+                          <div className="lightbox-img-wrap">
+                            {staticPort && (
+                              <img
+                                src={`http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
+                                  filteredMedia[lightboxIndex].filePath
+                                )}`}
+                                alt={filteredMedia[lightboxIndex].fileName}
+                              />
+                            )}
+                          </div>
+                          <div className="lightbox-footer">
+                            <button
+                              className="icon-btn"
+                              disabled={lightboxIndex <= 0}
+                              onClick={() =>
+                                setLightboxIndex((i) => (i !== null && i > 0 ? i - 1 : i))
+                              }
+                            >
+                              <ChevronLeft size={15} /> 上一张
+                            </button>
+                            <button
+                              className={
+                                filteredMedia[lightboxIndex].status === "keep"
+                                  ? "primary-btn"
+                                  : "danger-btn"
+                              }
+                              onClick={() =>
+                                handleToggleMediaStatus(filteredMedia[lightboxIndex])
+                              }
+                            >
+                              {filteredMedia[lightboxIndex].status === "keep"
+                                ? "当前：已保留（点击改为排除）"
+                                : "当前：已排除（点击恢复保留）"}
+                            </button>
+                            <button
+                              className="icon-btn"
+                              disabled={lightboxIndex >= filteredMedia.length - 1}
+                              onClick={() =>
+                                setLightboxIndex((i) =>
+                                  i !== null && i < filteredMedia.length - 1 ? i + 1 : i
+                                )
+                              }
+                            >
+                              下一张 <ChevronRight size={15} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="empty-hint" style={{ padding: 40 }}>
+                    请在左侧导入或选择一个素材批次
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 03 COLMAP Pose Reconstruction & 04 3DGS Brush Training (Dedicated IDE Layouts) */}
+        {(activeModule === "colmap" || activeModule === "train") && (
+          <div className="ws-page ws-workflow-page ws-workflow-ide">
+            <aside className="workflow-sidebar">
+              {activeModule === "colmap" ? (
+                <section className="config-card">
+                  <div className="field-row">
+                    <h3>03 · 相机位姿重建 (COLMAP)</h3>
+                    <span className={project.summary.hasColmap ? "tag-ok" : "tag-dim"}>
+                      {project.summary.hasColmap ? "已有位姿资产" : "未重建"}
+                    </span>
+                  </div>
+                  <p className="hub-desc">
+                    自动汇总所有批次中状态为「保留」的图片（当前共{" "}
+                    <strong>{project.summary.keepImageCount}</strong> 张），生成独立 COLMAP 稀疏点云与相机位姿。
+                  </p>
+                  <div className="two-col">
+                    <div className="field">
+                      <label className="label-with-tip">
+                        相机模型
+                        <HelpTip title="相机模型选择">
+                          <p><strong>OPENCV</strong>：普通手机、微单、无人机镜头选此项。</p>
+                          <p><strong>OPENCV_FISHEYE</strong>：运动相机广角/鱼眼畸变明显时使用。</p>
+                        </HelpTip>
+                      </label>
+                      <select value={cameraType} onChange={(e) => setCameraType(e.target.value)}>
+                        <option value="perspective">OPENCV (普通)</option>
+                        <option value="fisheye">OPENCV_FISHEYE (鱼眼)</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label-with-tip">
+                        特征匹配策略
+                        <HelpTip title="COLMAP 匹配策略建议">
+                          <p><strong>sequential</strong>：单段连续视频抽帧推荐，按时间顺序匹配，速度快。</p>
+                          <p><strong>exhaustive</strong>：多段视频合并、补拍照片或无序拍照时推荐。</p>
+                        </HelpTip>
+                      </label>
+                      <select value={matcherType} onChange={(e) => setMatcherType(e.target.value)}>
+                        <option value="sequential">sequential (视频序列推荐)</option>
+                        <option value="exhaustive">exhaustive (多角度照片推荐)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={useGpuColmap}
+                      onChange={(e) => setUseGpuColmap(e.target.checked)}
+                    />
+                    使用 GPU 加速特征提取与匹配
+                  </label>
+                  <button
+                    className="primary-btn full-width"
+                    disabled={
+                      !!runningStage ||
+                      !toolchain?.colmapPath ||
+                      project.summary.keepImageCount === 0
+                    }
+                    onClick={handleRunColmap}
+                  >
+                    <Play size={14} /> 运行 COLMAP 稀疏重建
+                  </button>
+                  {project.summary.hasColmap && (
+                    <button
+                      className="icon-btn full-width"
+                      onClick={() => setActiveModule("train")}
+                    >
+                      <Cpu size={14} /> 前往 04 3DGS 模型训练 →
+                    </button>
+                  )}
+                </section>
+              ) : (
+                <section className="config-card">
+                  <div className="field-row">
+                    <h3>04 · 3DGS 训练 (Brush 引擎)</h3>
+                    <span className="tag-ok">下一版本: V{project.modelVersions.length + 1}</span>
+                  </div>
+                  <p className="hub-desc">
+                    基于「03 相机位姿重建」的 COLMAP 资产进行高斯泼溅训练，右侧视口将按导出间隔实时刷新训练画面。
+                  </p>
+                  <div className="two-col">
+                    <div className="field">
+                      <label className="label-with-tip">
+                        总步数 (--total-steps)
+                        <HelpTip title="训练总步数建议">
+                          <p>• 快速预览/测试效果：<strong>7000 ~ 15000</strong></p>
+                          <p>• 正式精细重建：<strong>30000</strong>（默认推荐）</p>
+                        </HelpTip>
+                      </label>
+                      <input
+                        type="number"
+                        value={maxIterations}
+                        onChange={(e) => setMaxIterations(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="label-with-tip">
+                        实时预览间隔 (--export-every)
+                        <HelpTip title="中间结果导出与实时预览间隔">
+                          <p>每隔多少步导出一次中间 .ply 并自动刷新右侧三维训练视口。默认 <strong>1000</strong> 即可频繁看到模型生长过程；若追求极限训练速度可调为 5000。</p>
+                        </HelpTip>
+                      </label>
+                      <input
+                        type="number"
+                        value={exportEvery}
+                        onChange={(e) => setExportEvery(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div className="two-col">
+                    <div className="field">
+                      <label className="label-with-tip">
+                        最大分辨率
+                        <HelpTip title="训练图像最大分辨率">
+                          <p>默认 <strong>1920</strong>。若显存紧张（8GB 以下）或图片数量很多，可降为 <strong>1280</strong> 或 <strong>1024</strong>。</p>
+                        </HelpTip>
+                      </label>
+                      <input
+                        type="number"
+                        value={maxResolution}
+                        onChange={(e) => setMaxResolution(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="label-with-tip">
+                        最大高斯点数
+                        <HelpTip title="最大高斯点数上限">
+                          <p>默认 <strong>10000000</strong>（1000万）。小场景或显存不足可设为 <strong>3000000 ~ 5000000</strong>。</p>
+                        </HelpTip>
+                      </label>
+                      <input
+                        type="number"
+                        value={maxSplats}
+                        onChange={(e) => setMaxSplats(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label>附加 CLI 参数</label>
+                    <input
+                      value={extraArgs}
+                      onChange={(e) => setExtraArgs(e.target.value)}
+                      placeholder="可选，例如 --sh-degree 3"
+                    />
+                  </div>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={withViewer}
+                      onChange={(e) => setWithViewer(e.target.checked)}
+                    />
+                    同时弹出 Brush 原生独立窗口 (--with-viewer)
+                  </label>
+                  <button
+                    className="primary-btn full-width"
+                    disabled={!!runningStage || !toolchain?.valid || !project.summary.hasColmap}
+                    onClick={handleRunTrain}
+                  >
+                    <Cpu size={14} /> 启动 Brush 训练 (生成 V{project.modelVersions.length + 1})
+                  </button>
+                  {!project.summary.hasColmap && (
+                    <button
+                      className="icon-btn full-width"
+                      onClick={() => setActiveModule("colmap")}
+                    >
+                      ← 先前往 03 相机位姿重建
+                    </button>
+                  )}
+                </section>
+              )}
+            </aside>
+
+            <div className="workflow-ide-main">
+              {/* Top: Real-time 3D Viewport (COLMAP Sparse OR Brush Live Training) */}
+              <div className="ide-viewport-pane">
+                {activeModule === "colmap" ? (
+                  <Suspense
+                    fallback={
+                      <div className="empty-overlay">
+                        <span>正在加载 COLMAP 3D 视口...</span>
+                      </div>
+                    }
+                  >
+                    <ColmapViewport
+                      snapshot={colmapSnapshot}
+                      progress={colmapProgress}
+                      isRunning={runningStage === "colmap"}
+                      hasColmap={project.summary.hasColmap}
+                      keepImageCount={project.summary.keepImageCount}
+                      colmapStatus={
+                        lastProcessStatus?.stage === "colmap" ? lastProcessStatus.status : null
+                      }
+                    />
+                  </Suspense>
+                ) : (
+                  <Suspense
+                    fallback={
+                      <div className="empty-overlay">
+                        <span>正在加载 Brush 训练实时视口...</span>
+                      </div>
+                    }
+                  >
+                    <TrainLiveViewport
+                      staticPort={staticPort}
+                      isTraining={runningStage === "train"}
+                      hasColmap={project.summary.hasColmap}
+                      exportEvery={exportEvery}
+                      progress={progress}
+                      trainSnapshot={trainSnapshot}
+                      colmapSnapshot={colmapSnapshot}
+                      latestModelPly={
+                        project.summary.latestPly || project.modelVersions[0]?.plyPath || null
+                      }
+                      trainStatus={
+                        lastProcessStatus?.stage === "train" ? lastProcessStatus.status : null
+                      }
+                      onSystemLog={onSystemLog}
+                    />
+                  </Suspense>
+                )}
+              </div>
+
+              {/* Resizer Handle */}
+              {!consoleCollapsed && (
+                <div
+                  className="ide-resizer"
+                  title="拖拽调整日志面板高度"
+                  onMouseDown={(e) => {
+                    draggingConsoleRef.current = true;
+                    dragStartYRef.current = e.clientY;
+                    dragStartHRef.current = consoleHeight;
+                  }}
+                />
+              )}
+
+              {/* Bottom: Collapsible & Scrollable Console + Loss Chart */}
+              <div
+                className={`console-area ide-console ${consoleCollapsed ? "collapsed" : ""}`}
+                style={{ height: consoleCollapsed ? 36 : consoleHeight }}
+              >
+                <div className="console-status-bar">
+                  <div className="status-left">
+                    <button
+                      className="mini-btn"
+                      onClick={() => setConsoleCollapsed((v) => !v)}
+                      title={consoleCollapsed ? "展开日志面板" : "折叠日志面板"}
+                    >
+                      {consoleCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    </button>
+                    <Terminal size={14} />
+                    <span className="status-label">{statusText}</span>
+                    {lastProcessStatus?.status === "completed" && !runningStage && (
+                      <span className="tag-ok">已完成</span>
+                    )}
+                    {lastProcessStatus?.status === "failed" && !runningStage && (
+                      <span className="tag-err">任务异常，请检查末尾日志</span>
+                    )}
+                  </div>
+                  {progress && (
+                    <div className="metrics-strip">
+                      <span>
+                        Step: <strong>{progress.step}</strong> / {progress.totalSteps} (
+                        {progress.percent.toFixed(1)}%)
+                      </span>
+                      {progress.loss !== null && (
+                        <span>
+                          Loss: <strong>{progress.loss.toFixed(4)}</strong>
+                        </span>
+                      )}
+                      {progress.psnr !== null && (
+                        <span>
+                          PSNR: <strong>{progress.psnr.toFixed(2)}</strong>
+                        </span>
+                      )}
+                      {progress.speed && <span>{progress.speed}</span>}
+                      {progress.eta && <span>ETA: {progress.eta}</span>}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        fontSize: 11,
+                        color: "#94a3b8",
+                        cursor: "pointer",
+                      }}
+                      title="开启后 COLMAP 跑完时自动折叠底部日志面板"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoCollapseLogs}
+                        onChange={(e) => setAutoCollapseLogs(e.target.checked)}
+                      />
+                      跑完自动收起
+                    </label>
+                    <button className="mini-btn" onClick={onClearLogs}>
+                      <Trash2 size={13} /> 清空
+                    </button>
+                  </div>
+                </div>
+
+                {!consoleCollapsed && (
+                  <>
+                    {progress ? (
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
+                      </div>
+                    ) : runningStage ? (
+                      <div className="progress-track">
+                        <div className="progress-fill indeterminate" />
+                      </div>
+                    ) : null}
+
+                    <div className="console-split">
+                      <div className="log-stream">
+                        {logs.length === 0 ? (
+                          <div className="log-empty">等待重建或训练任务启动...</div>
+                        ) : (
+                          logs.map((l, idx) => {
+                            const isTailError =
+                              lastProcessStatus?.status === "failed" &&
+                              idx >= Math.max(0, logs.length - 5);
+                            return (
+                              <div
+                                key={idx}
+                                className={`log-line stream-${l.stream} ${
+                                  isTailError ? "log-error-highlight" : ""
+                                }`}
+                              >
+                                <span className="log-tag">[{l.stage}]</span>
+                                <span>{l.line}</span>
+                              </div>
+                            );
+                          })
+                        )}
+                        <div ref={logEndRef} />
+                      </div>
+                      <div className="chart-panel">
+                        <LossChart points={metrics} />
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 05 3D Scene (Pure Preview, COLMAP Overlay, 3D Measure & Inspector) */}
+        {activeModule === "scene" && (() => {
+          const resolvedModelPath =
+            activeModelPath ||
+            project.summary.latestPly ||
+            project.modelVersions[0]?.plyPath ||
+            "";
+          const activeVer =
+            project.modelVersions.find((v) => v.plyPath === resolvedModelPath) ?? null;
+          return (
+            <div className="ws-page ws-scene-page">
+              <div className="scene-version-bar">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Layers size={15} />
+                  <strong>05 三维场景预览（质检 · 相机视锥 · 测距）</strong>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 12, color: "#94a3b8" }}>切换模型版本:</span>
+                  <select
+                    value={resolvedModelPath}
+                    onChange={(e) => onModelPathChange(e.target.value)}
+                  >
+                    <option value="">-- 选择已训练版本 --</option>
+                    {project.modelVersions.map((v) => (
+                      <option key={v.id} value={v.plyPath}>
+                        {v.name} ({v.engine}
+                        {v.totalSteps > 0 ? `, ${v.totalSteps} steps` : ""})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                <Suspense
+                  fallback={
+                    <div className="empty-overlay">
+                      <span>正在加载三维场景视口...</span>
+                    </div>
+                  }
+                >
+                  <SceneViewport
+                    isTraining={runningStage === "train"}
+                    exportDir={
+                      project.modelVersions[0]?.runDir
+                        ? `${project.summary.projectDir}\\models`
+                        : ""
+                    }
+                    staticPort={staticPort}
+                    activeModelPath={resolvedModelPath}
+                    activeVersion={activeVer}
+                    colmapSnapshot={colmapSnapshot}
+                    onModelPathChange={onModelPathChange}
+                    onSystemLog={onSystemLog}
+                  />
+                </Suspense>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* 06 Model Processing Workbench (Crop, Denoise, Transform, Stats) */}
+        {activeModule === "process" && (() => {
+          const resolvedModelPath =
+            activeModelPath ||
+            project.summary.latestPly ||
+            project.modelVersions[0]?.plyPath ||
+            "";
+          return (
+            <div className="ws-page ws-scene-page">
+              <div className="scene-version-bar">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Scissors size={15} />
+                  <strong>06 模型处理工作台（框选删伪影 · 裁剪去噪 · 姿态校准）</strong>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 12, color: "#94a3b8" }}>源模型版本:</span>
+                  <select
+                    value={resolvedModelPath}
+                    onChange={(e) => onModelPathChange(e.target.value)}
+                  >
+                    <option value="">-- 选择待处理版本 --</option>
+                    {project.modelVersions.map((v) => (
+                      <option key={v.id} value={v.plyPath}>
+                        {v.name} ({v.engine}
+                        {v.totalSteps > 0 ? `, ${v.totalSteps} steps` : ""})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                <Suspense
+                  fallback={
+                    <div className="empty-overlay">
+                      <span>正在加载模型处理工作台...</span>
+                    </div>
+                  }
+                >
+                  <ModelProcessViewport
+                    staticPort={staticPort}
+                    activeModelPath={resolvedModelPath}
+                    activeTab={processTab}
+                    onTabChange={onProcessTabChange}
+                    onModelPathChange={onModelPathChange}
+                    onProjectMutated={onRefreshProject}
+                    onSystemLog={onSystemLog}
+                  />
+                </Suspense>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* 07 Export & Publish */}
+        {activeModule === "export" && (
+          <div className="ws-page">
+            <div className="ws-page-header">
+              <h2>07 导出与发布</h2>
+              <button className="icon-btn" onClick={() => openPath(project.exportsDir)}>
+                <FolderOpen size={14} /> 打开项目导出目录
+              </button>
+            </div>
+
+            <section className="config-card" style={{ maxWidth: 640 }}>
+              <h3>导出标准 .ply 模型成果</h3>
+              <div className="field">
+                <label>选择要导出的模型版本</label>
+                <select
+                  value={exportVersionPath}
+                  onChange={(e) => setExportVersionPath(e.target.value)}
+                >
+                  <option value="">-- 选择模型版本 --</option>
+                  {project.modelVersions.map((v) => (
+                    <option key={v.id} value={v.plyPath}>
+                      {v.name} — {v.plyPath}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
+                <button className="primary-btn" onClick={handleExportPly}>
+                  <Download size={14} /> 导出 .ply 文件
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={() =>
+                    invoke("open_brush_viewer", {
+                      targetPath: exportVersionPath || activeModelPath || null,
+                    })
+                  }
+                >
+                  <ExternalLink size={14} /> 在 Brush 原生查看器中验证
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={() => openPath(project.summary.projectDir)}
+                >
+                  <CheckCircle2 size={14} /> 打开完整项目归档目录
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
