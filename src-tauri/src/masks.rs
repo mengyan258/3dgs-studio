@@ -3,9 +3,9 @@ use crate::project_store::{
     get_mask_set, get_recon_run, now_iso, open_project_db, register_mask_set_record, MaskSet,
 };
 use crate::reconstruction::artifact::{
-    load_artifact_and_verify_paths, resolve_sparse_model_files, sha256_bytes, InputManifest,
-    InputManifestImage,
+    resolve_sparse_model_files, sha256_bytes, InputManifest, InputManifestImage,
 };
+use crate::reconstruction::resolve_dataset_dir_for_run;
 use image::{GrayImage, ImageBuffer, Luma};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -61,22 +61,7 @@ pub fn resolve_geometry_run_dataset_images(
 ) -> Result<(PathBuf, Vec<InputManifestImage>), String> {
     let run = get_recon_run(project_dir, geometry_run_id)?;
     let run_root = PathBuf::from(&run.output_dir);
-
-    let dataset_dir = if let Some(ref art_path_str) = run.artifact_path {
-        let art_path = PathBuf::from(art_path_str);
-        if art_path.is_file() {
-            let (_art, ds_dir) = load_artifact_and_verify_paths(&art_path)?;
-            ds_dir
-        } else if run.is_legacy {
-            run_root.clone()
-        } else {
-            run_root.join("dataset")
-        }
-    } else if run.is_legacy {
-        run_root.clone()
-    } else {
-        run_root.join("dataset")
-    };
+    let dataset_dir = resolve_dataset_dir_for_run(&run)?;
 
     let manifest_path = run_root.join("input-manifest.json");
     if manifest_path.is_file() {

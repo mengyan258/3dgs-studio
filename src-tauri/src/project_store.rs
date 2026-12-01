@@ -398,6 +398,32 @@ pub fn ensure_legacy_colmap_registered(project_dir: &Path) -> Result<(), String>
         return Ok(());
     }
     let conn = open_project_db(project_dir)?;
+    let ts = now_iso();
+    let legacy_str = legacy_dir.to_string_lossy().to_string();
+
+    let img_count = std::fs::read_dir(legacy_dir.join("images"))
+        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0);
+    let (reg, pts) = match crate::colmap_parser::load_sparse_snapshot_from_dataset_dir(&legacy_dir) {
+        Ok(s) => (s.registered_images, s.point_count),
+        Err(_) => (0, 0),
+    };
+
+    // Historical v1 COLMAP rows point directly to `reconstruction/colmap` with `is_legacy = 0` and NULL `artifact_path`.
+    // Mark them as legacy and backfill metrics so masks/preview never append `/dataset` onto them.
+    let _ = conn.execute(
+        "UPDATE recon_runs
+         SET is_legacy = 1,
+             image_count = CASE WHEN image_count = 0 THEN ?1 ELSE image_count END,
+             registered_images = CASE WHEN registered_images = 0 THEN ?2 ELSE registered_images END,
+             point_count = CASE WHEN point_count = 0 THEN ?3 ELSE point_count END,
+             updated_at = COALESCE(updated_at, ?4)
+         WHERE artifact_path IS NULL
+           AND (replace(lower(output_dir), '\\', '/') LIKE '%/reconstruction/colmap'
+                OR lower(output_dir) = lower(?5))",
+        params![img_count as i64, reg as i64, pts as i64, ts, legacy_str],
+    );
+
     let existing: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM recon_runs WHERE is_legacy = 1 OR id = 'legacy_colmap'",
@@ -406,16 +432,6 @@ pub fn ensure_legacy_colmap_registered(project_dir: &Path) -> Result<(), String>
         )
         .unwrap_or(0);
     if existing == 0 {
-        let img_count = std::fs::read_dir(legacy_dir.join("images"))
-            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
-            .unwrap_or(0);
-        let snap_res = crate::colmap_parser::load_sparse_snapshot_from_dataset_dir(&legacy_dir);
-        let (reg, pts) = match snap_res {
-            Ok(s) => (s.registered_images, s.point_count),
-            Err(_) => (0, 0),
-        };
-        let ts = now_iso();
-        let legacy_str = legacy_dir.to_string_lossy().to_string();
         conn.execute(
             "INSERT INTO recon_runs (id, engine, stage, status, image_count, registered_images, point_count, output_dir, is_legacy, created_at, updated_at)
              VALUES ('legacy_colmap', 'colmap', 'colmap', 'completed', ?1, ?2, ?3, ?4, 1, ?5, ?5)",

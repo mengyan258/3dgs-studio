@@ -174,6 +174,26 @@ pub fn finalize_geometry_artifact(
     Ok((report, snap, artifact_path))
 }
 
+/// Resolve the dataset directory for a `ReconRun` (handling both isolated `runs/<id>/dataset` and legacy `reconstruction/colmap`).
+pub fn resolve_dataset_dir_for_run(run: &ReconRun) -> Result<PathBuf, String> {
+    let run_root = PathBuf::from(&run.output_dir);
+    if let Some(ref art_str) = run.artifact_path {
+        let art_path = PathBuf::from(art_str);
+        if art_path.is_file() {
+            let (_art, ds) = load_artifact_and_verify_paths(&art_path)?;
+            return Ok(ds);
+        }
+    }
+    let nested = run_root.join("dataset");
+    if nested.join("images").is_dir() || nested.join("sparse").is_dir() {
+        return Ok(nested);
+    }
+    if run.is_legacy || run_root.join("images").is_dir() || run_root.join("sparse").is_dir() {
+        return Ok(run_root);
+    }
+    Ok(nested)
+}
+
 /// Resolve the validated dataset directory for a given geometry run (or project active run).
 pub fn resolve_geometry_run_dataset_dir(
     project_dir: &Path,
@@ -198,22 +218,7 @@ pub fn resolve_geometry_run_dataset_dir(
         ));
     }
 
-    let dataset_dir = if let Some(ref art_str) = run.artifact_path {
-        let art_path = PathBuf::from(art_str);
-        if art_path.is_file() {
-            let (_art, ds) = load_artifact_and_verify_paths(&art_path)?;
-            ds
-        } else if run.is_legacy {
-            PathBuf::from(&run.output_dir)
-        } else {
-            PathBuf::from(&run.output_dir).join("dataset")
-        }
-    } else if run.is_legacy {
-        PathBuf::from(&run.output_dir)
-    } else {
-        PathBuf::from(&run.output_dir).join("dataset")
-    };
-
+    let dataset_dir = resolve_dataset_dir_for_run(&run)?;
     Ok((run, dataset_dir))
 }
 
@@ -347,6 +352,69 @@ mod tests {
         }
         let run = get_recon_run(&proj_dir, "geo_099_vggt").unwrap();
         assert_eq!(run.status, "interrupted");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_historical_v1_colmap_run_resolves_without_dataset_subdir() {
+        let base = std::env::temp_dir().join(format!("3dgs_hist_colmap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let detail = create_studio_project(CreateProjectRequest {
+            name: "hist_demo".to_string(),
+            parent_dir: Some(base.to_string_lossy().to_string()),
+            project_type: Some("scene".to_string()),
+            description: None,
+        })
+        .unwrap();
+        let proj_dir = PathBuf::from(&detail.summary.project_dir);
+        let legacy_colmap_dir = proj_dir.join("reconstruction/colmap");
+        std::fs::create_dir_all(legacy_colmap_dir.join("sparse/0")).unwrap();
+        std::fs::create_dir_all(legacy_colmap_dir.join("images")).unwrap();
+
+        std::fs::write(
+            legacy_colmap_dir.join("sparse/0/cameras.txt"),
+            "1 PINHOLE 640 480 500 500 320 240\n",
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_colmap_dir.join("sparse/0/images.txt"),
+            "1 1 0 0 0 0 0 0 1 img1.png\n0 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_colmap_dir.join("sparse/0/points3D.txt"),
+            "1 0 0 2 255 255 255 0.5 1 0\n",
+        )
+        .unwrap();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([120, 120, 120]));
+        img.save(legacy_colmap_dir.join("images/img1.png")).unwrap();
+
+        {
+            let conn = open_project_db(&proj_dir).unwrap();
+            conn.execute(
+                "INSERT INTO recon_runs (id, engine, stage, status, image_count, output_dir, is_legacy, created_at)
+                 VALUES ('recon_001', 'colmap', 'colmap', 'completed', 1, ?1, 0, ?2)",
+                rusqlite::params![
+                    format!("{}/reconstruction/colmap", proj_dir.display()),
+                    now_iso()
+                ],
+            )
+            .unwrap();
+        }
+
+        let snap = load_geometry_sparse_snapshot(&proj_dir, Some("recon_001"), None).unwrap();
+        assert_eq!(snap.registered_images, 1);
+        assert_eq!(snap.point_count, 1);
+
+        let (_ds, imgs) = crate::masks::resolve_geometry_run_dataset_images(&proj_dir, "recon_001").unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].dataset_file_name, "img1.png");
+
+        crate::project_store::ensure_legacy_colmap_registered(&proj_dir).unwrap();
+        let updated = get_recon_run(&proj_dir, "recon_001").unwrap();
+        assert!(updated.is_legacy);
 
         let _ = std::fs::remove_dir_all(&base);
     }

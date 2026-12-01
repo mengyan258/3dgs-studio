@@ -702,13 +702,18 @@ def run_reconstruction(args: argparse.Namespace) -> int:
     manifest_arg = Path(args.manifest).resolve() if args.manifest else None
     image_entries = collect_input_images(images_dir_arg, manifest_arg, args.max_frames)
 
-    # Materialize images into dataset/images if not already there
+    # Materialize images into dataset/images if not already there (guard against NTFS hardlinks!)
     materialized_paths: List[str] = []
     base_names: List[str] = []
     for item in image_entries:
         src = Path(item["path"])
         dst = dataset_images_dir / item["datasetFileName"]
-        if src.resolve() != dst.resolve():
+        already_same = dst.exists() and (
+            src.resolve() == dst.resolve() or os.path.samefile(src, dst)
+        )
+        if not already_same:
+            if dst.exists():
+                dst.unlink()
             shutil.copy2(src, dst)
         materialized_paths.append(str(dst))
         base_names.append(item["datasetFileName"])

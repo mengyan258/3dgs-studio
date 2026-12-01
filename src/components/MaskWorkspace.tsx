@@ -523,9 +523,17 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
     }
   };
 
+  const currentFrameIdx = useMemo(
+    () => geoImages.findIndex((im) => im.datasetStem === selectedStem),
+    [geoImages, selectedStem]
+  );
+
   return (
-    <div className="ws-page" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <div className="ws-page-header">
+    <div
+      className="ws-page"
+      style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0, height: "100%", overflow: "hidden" }}
+    >
+      <div className="ws-page-header" style={{ flexShrink: 0, flexWrap: "wrap", gap: 8 }}>
         <h2>04 Mask 遮罩与 SAM 2 交互分割</h2>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <span style={{ fontSize: 12, color: "#94a3b8" }}>目标几何版本:</span>
@@ -548,9 +556,19 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
       {completedRuns.length === 0 ? (
         <div className="empty-hint">请先在「03 几何重建」完成至少一轮 COLMAP 或 VGGT 重建。</div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "360px 1fr", gap: 14, minHeight: 0, flex: 1 }}>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "360px minmax(0, 1fr)",
+            gap: 14,
+            minHeight: 0,
+            minWidth: 0,
+            flex: 1,
+            overflow: "hidden",
+          }}
+        >
           {/* Left column: Mask Sets, External Import, SAM 2 Controls */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 12, overflowY: "auto" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, minHeight: 0, overflowY: "auto", paddingRight: 2 }}>
             <section className="config-card">
               <div className="field-row">
                 <h3>Mask 集合版本 ({project.maskSets.length})</h3>
@@ -753,7 +771,17 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
           </div>
 
           {/* Right column: Preview & Interactive Canvas Editor */}
-          <div className="config-card" style={{ display: "flex", flexDirection: "column", gap: 10, minHeight: 0 }}>
+          <div
+            className="config-card"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              minHeight: 0,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
+          >
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", justifyContent: "space-between" }}>
               <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                 <button
@@ -818,7 +846,21 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
               </div>
             </div>
 
-            <div style={{ flex: 1, minHeight: 280, display: "flex", alignItems: "center", justifyContent: "center", background: "#090d14", borderRadius: 8, overflow: "hidden", position: "relative" }}>
+            <div
+              style={{
+                flex: 1,
+                minHeight: 0,
+                minWidth: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                background: "#090d14",
+                borderRadius: 8,
+                overflow: "hidden",
+                position: "relative",
+                padding: 8,
+              }}
+            >
               {currentGeoImg ? (
                 <canvas
                   ref={displayCanvasRef}
@@ -829,7 +871,9 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
                   style={{
                     maxWidth: "100%",
                     maxHeight: "100%",
-                    objectFit: "contain",
+                    width: "auto",
+                    height: "auto",
+                    display: "block",
                     cursor:
                       toolMode === "sam2_pos" || toolMode === "sam2_neg" ? "crosshair" : "cell",
                   }}
@@ -840,27 +884,54 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
             </div>
 
             {/* Frame strip selector */}
-            <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 4 }}>
-              {geoImages.map((im) => {
-                const entry = maskManifest?.entries.find((e) => e.datasetStem === im.datasetStem);
-                const hasM = Boolean(entry?.maskPath);
-                const isSel = im.datasetStem === selectedStem;
-                return (
-                  <button
-                    key={im.datasetStem}
-                    className={`mini-btn ${isSel ? "active-pill" : ""}`}
-                    style={{
-                      flexShrink: 0,
-                      borderColor: hasM ? "#22c55e" : "#475569",
-                    }}
-                    onClick={() => setSelectedStem(im.datasetStem)}
-                    title={im.datasetFileName}
-                  >
-                    {im.frameIndex ? `#${im.frameIndex}` : im.datasetStem}
-                    {hasM ? " ✓" : ""}
-                  </button>
-                );
-              })}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexShrink: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <button
+                  className="mini-btn"
+                  disabled={currentFrameIdx <= 0}
+                  onClick={() => {
+                    if (currentFrameIdx > 0) setSelectedStem(geoImages[currentFrameIdx - 1].datasetStem);
+                  }}
+                >
+                  上一帧
+                </button>
+                <span style={{ fontSize: 11, color: "#94a3b8", minWidth: 56, textAlign: "center" }}>
+                  {geoImages.length > 0 ? `${Math.max(1, currentFrameIdx + 1)} / ${geoImages.length}` : "0 / 0"}
+                </span>
+                <button
+                  className="mini-btn"
+                  disabled={currentFrameIdx < 0 || currentFrameIdx >= geoImages.length - 1}
+                  onClick={() => {
+                    if (currentFrameIdx >= 0 && currentFrameIdx < geoImages.length - 1) {
+                      setSelectedStem(geoImages[currentFrameIdx + 1].datasetStem);
+                    }
+                  }}
+                >
+                  下一帧
+                </button>
+              </div>
+              <div style={{ flex: 1, minWidth: 0, display: "flex", gap: 6, overflowX: "auto", paddingBottom: 4 }}>
+                {geoImages.map((im, idx) => {
+                  const entry = maskManifest?.entries.find((e) => e.datasetStem === im.datasetStem);
+                  const hasM = Boolean(entry?.maskPath);
+                  const isSel = im.datasetStem === selectedStem;
+                  return (
+                    <button
+                      key={im.datasetStem}
+                      className={`mini-btn ${isSel ? "active-pill" : ""}`}
+                      style={{
+                        flexShrink: 0,
+                        borderColor: hasM ? "#22c55e" : "#475569",
+                      }}
+                      onClick={() => setSelectedStem(im.datasetStem)}
+                      title={im.datasetFileName}
+                    >
+                      #{im.frameIndex ?? idx + 1}
+                      {hasM ? " ✓" : ""}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>
