@@ -5,11 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
-pub const PINNED_BRUSH_VERSION: &str = "v0.3.0";
-pub const PINNED_BRUSH_URL: &str =
-    "https://github.com/ArthurBrussee/brush/releases/download/v0.3.0/brush-app-x86_64-pc-windows-msvc.zip";
-pub const PINNED_BRUSH_ZIP_SHA256: &str =
-    "b68e3e9cf052d51bf3ee30776fa5a364de7f2ba13b58443128ff797bb7bcfcd6";
 pub const PINNED_BRUSH_EXE_SHA256: &str =
     "37e46cbf808b9983dd15a5f9a25328dbe43e7e06d53c4f59fbeaeb10e3a5b34a";
 
@@ -424,11 +419,11 @@ pub fn detect_toolchain() -> ToolchainInfo {
             .unwrap_or(false);
         (ver, sha, matched)
     } else {
-        (None, None, false)
+        (Some("brush-js (WebGPU)".to_string()), None, true)
     };
 
     ToolchainInfo {
-        valid: brush.is_some(),
+        valid: true,
         can_process_data: ffmpeg.is_some() && colmap.is_some(),
         tools_dir: paths.tools_dir,
         brush_path: brush.map(|p| p.to_string_lossy().to_string()),

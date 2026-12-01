@@ -39,7 +39,6 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
   onClose,
   onLog,
 }) => {
-  const [dlBrush, setDlBrush] = useState(true);
   const [dlFfmpeg, setDlFfmpeg] = useState(true);
   const [dlColmap, setDlColmap] = useState(true);
   const [colmapCuda, setColmapCuda] = useState(false);
@@ -61,7 +60,6 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
 
   useEffect(() => {
     if (toolchain) {
-      setDlBrush(!toolchain.brushPath);
       setDlFfmpeg(!toolchain.ffmpegPath);
       setDlColmap(!toolchain.colmapPath);
     }
@@ -79,7 +77,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
     try {
       await invoke("start_tools_setup", {
         req: {
-          downloadBrush: dlBrush,
+          downloadBrush: false,
           downloadFfmpeg: dlFfmpeg,
           downloadColmap: dlColmap,
           colmapCuda,
@@ -197,14 +195,13 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
         </div>
         <p className="modal-desc">
           自动扫描安装目录 <code>{toolchain?.toolsDir || "tools/"}</code> 及配置文件{" "}
-          <code>tools_config.json</code>。原版 Brush 已锁定至 <code>v0.3.0</code> 并校验 SHA-256。
+          <code>tools_config.json</code>。3DGS 训练引擎已内置 <code>brush-js (WebGPU)</code>，无需额外下载独立可执行文件。
         </p>
 
         {toolchain && (
           <div className="env-check-grid">
-            <span className={toolchain.brushPath ? "ok" : "miss"}>
-              Brush: {toolchain.brushPath ? toolchain.brushVersion || "已就绪" : "缺失"}
-              {toolchain.brushPinnedMatch ? " (SHA256 锁定)" : ""}
+            <span className="ok">
+              Brush 引擎: 内置 brush-js (WebGPU)
             </span>
             <span className={toolchain.ffmpegPath ? "ok" : "miss"}>
               FFmpeg: {toolchain.ffmpegPath ? "已就绪" : "缺失"}
@@ -217,20 +214,13 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
 
         <div className="detected-section">
           <div className="detected-header">
-            <span>原生工具链路径与版本校验</span>
+            <span>原生工具链路径与引擎状态</span>
             <button className="mini-btn" onClick={onRefresh}>
               <RefreshCw size={12} /> 重新检测
             </button>
           </div>
           <div className="detected-list" style={{ fontSize: 12, gap: 4 }}>
-            <div>
-              Brush: {toolchain?.brushPath || "未找到"}
-              {toolchain?.brushSha256 && (
-                <span style={{ color: "#94a3b8", marginLeft: 8 }}>
-                  (sha256: {toolchain.brushSha256.slice(0, 12)}…)
-                </span>
-              )}
-            </div>
+            <div>Brush 训练引擎: 内置 WASM + WebGPU (brush-js)</div>
             <div>FFmpeg: {toolchain?.ffmpegPath || "未找到"}</div>
             <div>COLMAP: {toolchain?.colmapPath || "未找到"}</div>
           </div>
@@ -469,15 +459,6 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
           <label className="checkbox-row">
             <input
               type="checkbox"
-              checked={dlBrush}
-              disabled={isDownloading}
-              onChange={(e) => setDlBrush(e.target.checked)}
-            />
-            下载 Brush 锁定版本 v0.3.0 (Windows x64, 含 SHA-256 校验)
-          </label>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
               checked={dlFfmpeg}
               disabled={isDownloading}
               onChange={(e) => setDlFfmpeg(e.target.checked)}
@@ -557,7 +538,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
           ) : (
             <button
               className="primary-btn full-width"
-              disabled={!!runningStage || (!dlBrush && !dlFfmpeg && !dlColmap)}
+              disabled={!!runningStage || (!dlFfmpeg && !dlColmap)}
               onClick={handleStart}
             >
               <Download size={14} /> 一键自动下载并配置到 tools/

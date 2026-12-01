@@ -23,3 +23,6 @@ workspace/
 Thumbs.db
 __pycache__/
 *.pyc
+
+# Cloned third-party source repos
+third_party/

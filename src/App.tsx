@@ -32,6 +32,12 @@ import { ProjectHub } from "./components/ProjectHub";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { ToolsModal } from "./components/ToolsModal";
 import { navigateHash, parseHashRoute, ProcessTab } from "./utils/hashRouter";
+import {
+  brushTrainer,
+  LiveBrushState,
+  probeWebGpuSupport,
+  WebGpuSupportInfo,
+} from "./brush/brushTrainer";
 
 export function App() {
   const initialRouteRef = useRef(parseHashRoute());
@@ -76,6 +82,10 @@ export function App() {
   const [toolsProgress, setToolsProgress] = useState<ToolsProgressPayload | null>(null);
   const [trainSnapshot, setTrainSnapshot] = useState<TrainSnapshotPayload | null>(null);
   const [metrics, setMetrics] = useState<MetricPoint[]>([]);
+  const [liveBrushState, setLiveBrushState] = useState<LiveBrushState>(() =>
+    brushTrainer.getState()
+  );
+  const [webGpuSupport, setWebGpuSupport] = useState<WebGpuSupportInfo | null>(null);
 
   const appendLog = useCallback((entry: ProcessLogPayload) => {
     setLogs((prev) => {
@@ -135,6 +145,7 @@ export function App() {
     refreshToolchain();
     probeAiEnv();
     refreshProjects();
+    probeWebGpuSupport().then(setWebGpuSupport).catch(() => {});
 
     if (initialRoute.page === "workspace") {
       invoke<ProjectDetail>("open_project_cmd", { projectDir: initialRoute.dir })
@@ -254,6 +265,31 @@ export function App() {
       setActiveModelPath(ev.payload.plyPath);
     });
 
+    const unlistenWebTrainCancel = listen("web-train-cancel", () => {
+      void brushTrainer.cancelTraining("任务已由用户手动停止");
+    });
+
+    const unsubBrush = brushTrainer.subscribe({
+      onStateChange: (nextState) => {
+        setLiveBrushState(nextState);
+      },
+      onProgress: (p, metric) => {
+        setProgress(p);
+        if (metric) {
+          setMetrics((prev) => {
+            const next = [...prev, metric];
+            return next.length > 500 ? next.slice(next.length - 500) : next;
+          });
+        }
+      },
+      onLog: (entry) => {
+        appendLog(entry);
+      },
+      onFinished: (plyPath) => {
+        setActiveModelPath(plyPath);
+      },
+    });
+
     const unlistenStatus = listen<ProcessStatusPayload>("process-status", (ev) => {
       const s = ev.payload;
       const curDir = activeProjectRef.current?.summary.projectDir;
@@ -301,7 +337,9 @@ export function App() {
       unlistenGeoSnapshot.then((f) => f());
       unlistenColmapSnapshot.then((f) => f());
       unlistenTrainSnapshot.then((f) => f());
+      unlistenWebTrainCancel.then((f) => f());
       unlistenStatus.then((f) => f());
+      unsubBrush();
     };
   }, [appendLog, probeAiEnv, refreshProjects, refreshToolchain]);
 
@@ -429,6 +467,10 @@ export function App() {
 
   const handleStop = async () => {
     try {
+      if (runningStage === "train" || liveBrushState.isTraining) {
+        await brushTrainer.cancelTraining("任务已由用户手动停止");
+        return;
+      }
       await invoke("stop_active_process");
     } catch (err) {
       appendSystemLog(`[Stop Error] ${String(err)}`);
@@ -473,10 +515,10 @@ export function App() {
               {runningStage === "env-setup" && toolsProgress
                 ? `正在${toolsProgress.phase === "extracting" ? "解压" : "下载"} ${toolsProgress.tool} (${toolsProgress.percent.toFixed(0)}%)`
                 : allToolsReady
-                ? "工具链就绪 (Brush + FFmpeg + COLMAP)"
+                ? "工具链就绪 (WebGPU + FFmpeg + COLMAP)"
                 : toolchain?.valid
-                ? "Brush 已就绪 (缺少 FFmpeg/COLMAP)"
-                : "未检测到 Brush 工具链 (点击下载)"}
+                ? "WebGPU 引擎已内置 (缺少 FFmpeg/COLMAP)"
+                : "工具链未就绪 (点击配置)"}
             </span>
           </div>
 
@@ -525,6 +567,8 @@ export function App() {
           staticPort={staticPort}
           runningStage={runningStage}
           runningEngine={runningEngine}
+          liveBrushState={liveBrushState}
+          webGpuSupport={webGpuSupport}
           statusText={statusText}
           logs={logs}
           progress={progress}

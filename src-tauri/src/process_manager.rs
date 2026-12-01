@@ -1,9 +1,8 @@
 use crate::colmap_parser::ColmapProgressPayload;
 use crate::env_detector::{
-    detect_toolchain, ensure_app_paths, find_newest_ply, load_tools_config, probe_ai_environment,
+    detect_toolchain, ensure_app_paths, load_tools_config, probe_ai_environment,
     resolve_ai_cache_dir, resolve_ai_python_path, resolve_python_script, sha256_file,
-    validate_ascii_path, PINNED_BRUSH_EXE_SHA256, PINNED_BRUSH_URL, PINNED_BRUSH_VERSION,
-    PINNED_BRUSH_ZIP_SHA256,
+    validate_ascii_path,
 };
 use crate::job_object::JobObject;
 use crate::masks::{materialize_training_input_dataset, register_generated_mask_dir};
@@ -15,13 +14,14 @@ use crate::reconstruction::{
     colmap::execute_colmap_run, resolve_geometry_run_dataset_dir, vggt::execute_vggt_run,
     GeometryProgressPayload, GeometryRunRequest,
 };
-use crate::training_engine::{BrushEngine, TrainingEngine, TrainingEngineConfig};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::SystemTime;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncRead, BufReader};
 use tokio::process::Command;
@@ -72,14 +72,6 @@ pub struct ToolsProgressPayload {
     pub total_mb: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrainSnapshotPayload {
-    pub ply_path: String,
-    pub file_name: String,
-    pub file_size_bytes: u64,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractFramesRequest {
@@ -101,19 +93,53 @@ pub struct ColmapRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TrainRequest {
+pub struct WebTrainPrepareRequest {
     pub project_dir: String,
-    #[allow(dead_code)]
-    pub engine: Option<String>, // "brush"
     pub geometry_run_id: Option<String>,
     pub mask_set_id: Option<String>,
     pub use_masks: Option<bool>,
-    pub max_iterations: u64,
-    pub max_resolution: Option<u32>,
-    pub max_splats: Option<u64>,
-    pub export_every: Option<u64>,
-    pub with_viewer: bool,
-    pub extra_args: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTrainSession {
+    pub version_id: String,
+    pub version_name: String,
+    pub run_dir: String,
+    pub model_dir: String,
+    pub input_dataset_dir: String,
+    pub ply_path: String,
+    pub geometry_run_id: String,
+    pub mask_set_id: Option<String>,
+    pub dataset_summary_json: Option<String>,
+    pub tool_versions_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTrainCompleteRequest {
+    pub project_dir: String,
+    pub version_id: String,
+    pub version_name: String,
+    pub run_dir: String,
+    pub ply_path: String,
+    pub total_steps: u64,
+    pub final_loss: Option<f64>,
+    pub geometry_run_id: String,
+    pub mask_set_id: Option<String>,
+    pub dataset_summary_json: Option<String>,
+    pub tool_versions_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTrainAbortRequest {
+    pub project_dir: String,
+    pub version_id: String,
+    pub model_dir: String,
+    pub run_dir: String,
+    pub status: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +169,7 @@ pub struct Sam2PropagateRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolsSetupRequest {
+    #[serde(default)]
     pub download_brush: bool,
     pub download_ffmpeg: bool,
     pub download_colmap: bool,
@@ -188,6 +215,8 @@ impl ProcessManager {
     pub async fn stop(&self, app: Option<&AppHandle>) -> Result<bool, String> {
         let mut guard = self.active.lock().await;
         if let Some(mut proc_info) = guard.take() {
+            let is_web_train = proc_info.stage == "train"
+                && proc_info.engine.as_deref() == Some("brush-webgpu");
             if let Some(tx) = proc_info.cancel_tx.take() {
                 let _ = tx.send(());
             }
@@ -195,13 +224,20 @@ impl ProcessManager {
                 job.terminate();
             }
             if let Some(app_handle) = app {
+                if is_web_train {
+                    let _ = app_handle.emit("web-train-cancel", proc_info.run_id.clone());
+                }
                 let _ = app_handle.emit(
                     "process-log",
                     ProcessLogPayload {
                         stage: proc_info.stage.clone(),
                         stream: "system".to_string(),
-                        line: "[Studio] 已发送进程树终止信号 (Windows Job Object)，显存正在释放..."
-                            .to_string(),
+                        line: if is_web_train {
+                            "[Studio] 已发送 WebGPU 训练停止信号 (brush-js)...".to_string()
+                        } else {
+                            "[Studio] 已发送进程树终止信号 (Windows Job Object)，显存正在释放..."
+                                .to_string()
+                        },
                     },
                 );
                 let _ = app_handle.emit(
@@ -535,11 +571,14 @@ impl ProcessManager {
         Ok(())
     }
 
-    pub async fn run_train(&self, app: AppHandle, req: TrainRequest) -> Result<(), String> {
+    pub async fn prepare_web_train(
+        &self,
+        app: AppHandle,
+        req: WebTrainPrepareRequest,
+    ) -> Result<WebTrainSession, String> {
         validate_ascii_path(&req.project_dir)?;
         let project_dir = PathBuf::from(&req.project_dir);
 
-        // Resolve geometry run + active mask set up front before spawning
         let (geo_run, _geo_ds_dir) =
             resolve_geometry_run_dataset_dir(&project_dir, req.geometry_run_id.as_deref())?;
         let effective_mask_set_id: Option<String> = if req.use_masks.unwrap_or(false) {
@@ -557,10 +596,6 @@ impl ProcessManager {
             None
         };
 
-        let engine = BrushEngine;
-        let exe = engine.validate()?;
-        let tc = detect_toolchain();
-
         {
             let guard = self.active.lock().await;
             if guard.is_some() {
@@ -571,7 +606,6 @@ impl ProcessManager {
         let (version_id, version_name, run_dir, model_dir) =
             allocate_next_training_version(&project_dir)?;
 
-        // Materialize isolated & frozen models/<version>/input-dataset/ (images + sparse/0 + masks)
         let (input_dataset_dir, dataset_summary_val) = match materialize_training_input_dataset(
             &project_dir,
             &model_dir,
@@ -587,94 +621,38 @@ impl ProcessManager {
         };
         let dataset_summary_json = serde_json::to_string(&dataset_summary_val).ok();
         let tool_versions_json = serde_json::to_string(&serde_json::json!({
-            "brushVersion": tc.brush_version,
-            "brushSha256": tc.brush_sha256,
-            "brushPinnedMatch": tc.brush_pinned_match,
+            "brushVersion": "brush-js (WebGPU)",
             "geometryEngine": geo_run.engine,
             "geometryRunId": geo_run.id,
         }))
         .ok();
 
-        let cfg = TrainingEngineConfig {
-            data_dir: input_dataset_dir,
-            export_dir: model_dir.clone(),
-            total_steps: req.max_iterations,
-            export_every: req.export_every,
-            max_resolution: req.max_resolution,
-            max_splats: req.max_splats,
-            with_viewer: req.with_viewer,
-            extra_args: req.extra_args.clone(),
-        };
-        let args = engine.build_args(&cfg);
+        let ply_path = model_dir.join("point_cloud.ply");
 
-        let mut cmd = Command::new(&exe);
-        cmd.args(&args)
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb")
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        if let Some(dir) = exe.parent() {
-            let mut path_entries = vec![dir.display().to_string()];
-            if let Ok(existing_path) = std::env::var("PATH") {
-                path_entries.push(existing_path);
-            }
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            cmd.env("PATH", path_entries.join(sep));
-        }
-
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let cmd_preview = format!("{} {}", exe.display(), args.join(" "));
-        let _ = app.emit(
-            "process-log",
-            ProcessLogPayload {
-                stage: "train".to_string(),
-                stream: "system".to_string(),
-                line: format!(
-                    "[Studio] 启动训练版本 {version_name} ({version_id}, 几何={}, Mask={}): {cmd_preview}",
-                    geo_run.id,
-                    effective_mask_set_id.as_deref().unwrap_or("未启用")
-                ),
-            },
-        );
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("无法启动进程 {}: {e}", exe.display()))?;
-
-        let job = JobObject::new().ok();
-        if let (Some(j), Some(pid)) = (&job, child.id()) {
-            if let Err(e) = j.assign_pid(pid) {
-                let _ = app.emit(
-                    "process-log",
-                    ProcessLogPayload {
-                        stage: "train".to_string(),
-                        stream: "system".to_string(),
-                        line: format!("[Studio] Warning: JobObject 绑定失败: {e}"),
-                    },
-                );
-            }
-        }
-
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         {
             let mut guard = self.active.lock().await;
             *guard = Some(ActiveProcess {
                 stage: "train".to_string(),
                 project_dir: Some(req.project_dir.clone()),
                 run_id: Some(version_id.clone()),
-                engine: Some(engine.id().to_string()),
-                job,
-                cancel_tx: Some(cancel_tx),
+                engine: Some("brush-webgpu".to_string()),
+                job: None,
+                cancel_tx: None,
             });
         }
+
+        let _ = app.emit(
+            "process-log",
+            ProcessLogPayload {
+                stage: "train".to_string(),
+                stream: "system".to_string(),
+                line: format!(
+                    "[Studio] 准备 WebGPU 训练版本 {version_name} ({version_id}, 几何={}, Mask={})",
+                    geo_run.id,
+                    effective_mask_set_id.as_deref().unwrap_or("未启用")
+                ),
+            },
+        );
 
         let _ = app.emit(
             "process-status",
@@ -682,192 +660,122 @@ impl ProcessManager {
                 stage: "train".to_string(),
                 status: "running".to_string(),
                 exit_code: None,
-                message: format!("正在训练 {version_name} (Brush)..."),
+                message: format!("正在训练 {version_name} (brush-js WebGPU)..."),
                 output_artifact: Some(model_dir.to_string_lossy().to_string()),
-                project_dir: Some(req.project_dir.clone()),
+                project_dir: Some(req.project_dir),
                 run_id: Some(version_id.clone()),
-                engine: Some(engine.id().to_string()),
+                engine: Some("brush-webgpu".to_string()),
             },
         );
 
-        let last_loss: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        Ok(WebTrainSession {
+            version_id,
+            version_name,
+            run_dir: run_dir.to_string_lossy().to_string(),
+            model_dir: model_dir.to_string_lossy().to_string(),
+            input_dataset_dir: input_dataset_dir.to_string_lossy().to_string(),
+            ply_path: ply_path.to_string_lossy().to_string(),
+            geometry_run_id: geo_run.id,
+            mask_set_id: effective_mask_set_id,
+            dataset_summary_json,
+            tool_versions_json,
+        })
+    }
 
-        let app_out = app.clone();
-        let loss_out = last_loss.clone();
-        let total_hint = req.max_iterations;
-        let stdout_task = stdout.map(|out| {
-            tokio::spawn(async move {
-                stream_reader(out, app_out, "train".to_string(), "stdout", Some(total_hint), Some(loss_out), None).await;
-            })
-        });
-
-        let app_err = app.clone();
-        let loss_err = last_loss.clone();
-        let stderr_task = stderr.map(|err| {
-            tokio::spawn(async move {
-                stream_reader(err, app_err, "train".to_string(), "stderr", Some(total_hint), Some(loss_err), None).await;
-            })
-        });
-
-        let manager_clone = self.clone();
-        let app_wait = app.clone();
-        let engine_id = engine.id().to_string();
-        let frozen_geo_id = geo_run.id.clone();
-        let frozen_mask_id = effective_mask_set_id.clone();
-        let proj_str_for_done = req.project_dir.clone();
-
-        // Watch model_dir for intermediate scene_{iter}.ply snapshots and push to live 3D viewport
-        let watch_app = app.clone();
-        let watch_dir = model_dir.clone();
-        let train_watcher = tokio::spawn(async move {
-            let mut last_emitted: Option<(String, SystemTime, u64)> = None;
-            loop {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                if let Some(ply_str) = find_newest_ply(&watch_dir) {
-                    if let Ok(meta1) = std::fs::metadata(&ply_str) {
-                        let m1 = meta1.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        let len1 = meta1.len();
-                        if len1 == 0 {
-                            continue;
-                        }
-                        let already_sent = last_emitted
-                            .as_ref()
-                            .map(|(p, m, l)| p == &ply_str && *m == m1 && *l == len1)
-                            .unwrap_or(false);
-                        if already_sent {
-                            continue;
-                        }
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                        if let Ok(meta2) = std::fs::metadata(&ply_str) {
-                            let m2 = meta2.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                            let len2 = meta2.len();
-                            if m1 == m2 && len1 == len2 && len2 > 0 {
-                                last_emitted = Some((ply_str.clone(), m2, len2));
-                                let file_name = Path::new(&ply_str)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("scene.ply")
-                                    .to_string();
-                                let _ = watch_app.emit(
-                                    "train-snapshot",
-                                    TrainSnapshotPayload {
-                                        ply_path: ply_str,
-                                        file_name,
-                                        file_size_bytes: len2,
-                                    },
-                                );
-                            }
-                        }
-                    }
+    pub async fn complete_web_train(
+        &self,
+        app: AppHandle,
+        req: WebTrainCompleteRequest,
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.active.lock().await;
+            if let Some(active) = guard.as_ref() {
+                if active.stage == "train" {
+                    *guard = None;
                 }
             }
-        });
+        }
 
-        tokio::spawn(async move {
-            let mut cancelled = false;
-            let status_res = tokio::select! {
-                res = child.wait() => Some(res),
-                _ = &mut cancel_rx => {
-                    cancelled = true;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    None
+        let ply_path = PathBuf::from(&req.ply_path);
+        let meta = std::fs::metadata(&ply_path)
+            .map_err(|e| format!("未找到已保存的模型文件 {}: {e}", ply_path.display()))?;
+        if meta.len() == 0 {
+            return Err("导出的 PLY 模型文件为空".to_string());
+        }
+
+        let project_dir = PathBuf::from(&req.project_dir);
+        let run_dir = PathBuf::from(&req.run_dir);
+
+        register_model_version(
+            &project_dir,
+            &req.version_id,
+            &req.version_name,
+            "brush-webgpu",
+            &run_dir,
+            &ply_path,
+            req.total_steps,
+            req.final_loss,
+            Some(&req.geometry_run_id),
+            req.mask_set_id.as_deref(),
+            req.dataset_summary_json.as_deref(),
+            req.tool_versions_json.as_deref(),
+        )?;
+
+        let _ = app.emit(
+            "process-status",
+            ProcessStatusPayload {
+                stage: "train".to_string(),
+                status: "completed".to_string(),
+                exit_code: Some(0),
+                message: format!("训练 {} 完成 (brush-js WebGPU)", req.version_name),
+                output_artifact: Some(req.ply_path),
+                project_dir: Some(req.project_dir),
+                run_id: Some(req.version_id),
+                engine: Some("brush-webgpu".to_string()),
+            },
+        );
+
+        Ok(())
+    }
+
+    pub async fn abort_web_train(
+        &self,
+        app: AppHandle,
+        req: WebTrainAbortRequest,
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.active.lock().await;
+            if let Some(active) = guard.as_ref() {
+                if active.stage == "train" {
+                    *guard = None;
                 }
-            };
-
-            train_watcher.abort();
-
-            if let Some(t) = stdout_task {
-                let _ = t.await;
             }
-            if let Some(t) = stderr_task {
-                let _ = t.await;
-            }
+        }
 
-            {
-                let mut guard = manager_clone.active.lock().await;
-                if let Some(active) = guard.as_ref() {
-                    if active.stage == "train" {
-                        *guard = None;
-                    }
-                }
-            }
+        let model_dir = PathBuf::from(&req.model_dir);
+        let run_dir = PathBuf::from(&req.run_dir);
+        let _ = std::fs::remove_dir_all(&model_dir);
+        let _ = std::fs::remove_dir_all(&run_dir);
 
-            if cancelled {
-                return;
-            }
+        let status = if req.status == "cancelled" {
+            "cancelled".to_string()
+        } else {
+            "failed".to_string()
+        };
 
-            match status_res {
-                Some(Ok(exit)) => {
-                    let code = exit.code();
-                    if exit.success() {
-                        let newest_ply = find_newest_ply(&model_dir);
-                        let final_loss = *last_loss.lock().await;
-                        if let Some(ply_str) = &newest_ply {
-                            let _ = register_model_version(
-                                &project_dir,
-                                &version_id,
-                                &version_name,
-                                &engine_id,
-                                &run_dir,
-                                Path::new(ply_str),
-                                total_hint,
-                                final_loss,
-                                Some(&frozen_geo_id),
-                                frozen_mask_id.as_deref(),
-                                dataset_summary_json.as_deref(),
-                                tool_versions_json.as_deref(),
-                            );
-                        }
-                        let _ = app_wait.emit(
-                            "process-status",
-                            ProcessStatusPayload {
-                                stage: "train".to_string(),
-                                status: "completed".to_string(),
-                                exit_code: code,
-                                message: format!("训练 {version_name} 完成"),
-                                output_artifact: newest_ply,
-                                project_dir: Some(proj_str_for_done),
-                                run_id: Some(version_id),
-                                engine: Some(engine_id),
-                            },
-                        );
-                    } else {
-                        let _ = app_wait.emit(
-                            "process-status",
-                            ProcessStatusPayload {
-                                stage: "train".to_string(),
-                                status: "failed".to_string(),
-                                exit_code: code,
-                                message: format!("训练异常退出 (code: {:?})", code),
-                                output_artifact: None,
-                                project_dir: Some(proj_str_for_done),
-                                run_id: Some(version_id),
-                                engine: Some(engine_id),
-                            },
-                        );
-                    }
-                }
-                Some(Err(e)) => {
-                    let _ = app_wait.emit(
-                        "process-status",
-                        ProcessStatusPayload {
-                            stage: "train".to_string(),
-                            status: "failed".to_string(),
-                            exit_code: None,
-                            message: format!("进程等待失败: {e}"),
-                            output_artifact: None,
-                            project_dir: Some(proj_str_for_done),
-                            run_id: Some(version_id),
-                            engine: Some(engine_id),
-                        },
-                    );
-                }
-                None => {}
-            }
-        });
+        let _ = app.emit(
+            "process-status",
+            ProcessStatusPayload {
+                stage: "train".to_string(),
+                status,
+                exit_code: None,
+                message: req.message,
+                output_artifact: None,
+                project_dir: Some(req.project_dir),
+                run_id: Some(req.version_id),
+                engine: Some("brush-webgpu".to_string()),
+            },
+        );
 
         Ok(())
     }
@@ -1361,24 +1269,6 @@ impl ProcessManager {
     }
 }
 
-pub fn spawn_brush_viewer_detached(target_path: Option<&str>) -> Result<(), String> {
-    let tc = detect_toolchain();
-    let brush_exe = PathBuf::from(
-        tc.brush_path
-            .ok_or_else(|| "未检测到 brush_app.exe / brush.exe，请先下载工具链".to_string())?,
-    );
-    let mut cmd = std::process::Command::new(&brush_exe);
-    if let Some(path) = target_path {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            cmd.arg(trimmed);
-        }
-    }
-    cmd.spawn()
-        .map_err(|e| format!("无法启动 Brush 查看器 {}: {e}", brush_exe.display()))?;
-    Ok(())
-}
-
 pub(crate) fn emit_stage_log(app: &AppHandle, stage: &str, msg: impl Into<String>) {
     let _ = app.emit(
         "process-log",
@@ -1686,37 +1576,7 @@ async fn execute_tools_setup_steps(
         emit_stage_log(
             app,
             "env-setup",
-            &format!(
-                "[ToolsSetup] 正在从 GitHub Releases 下载锁定版本 Brush {PINNED_BRUSH_VERSION} (Windows x64)..."
-            ),
-        );
-        let brush_dir = tools_dir.join("brush");
-        let zip_path = tools_dir.join("brush.zip");
-        let ps_script = ps_download_helper("Brush", PINNED_BRUSH_URL, req.use_mirror, &zip_path, &brush_dir);
-        let args = vec![
-            "-NoProfile".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-Command".to_string(),
-            ps_script,
-        ];
-        if !run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await? {
-            return Ok(false);
-        }
-        let tc_after = detect_toolchain();
-        let brush_path = tc_after.brush_path.ok_or_else(|| {
-            "Brush 解压后未检测到 brush_app.exe / brush.exe，请检查网络或关闭镜像重试".to_string()
-        })?;
-        let actual_sha = sha256_file(Path::new(&brush_path))?;
-        if !actual_sha.eq_ignore_ascii_case(PINNED_BRUSH_EXE_SHA256) {
-            return Err(format!(
-                "Brush 可执行文件 SHA-256 校验失败: 期望 {PINNED_BRUSH_EXE_SHA256} (zip {PINNED_BRUSH_ZIP_SHA256})，实际 {actual_sha}"
-            ));
-        }
-        emit_stage_log(
-            app,
-            "env-setup",
-            format!("[ToolsSetup] ✅ Brush {PINNED_BRUSH_VERSION} 下载并校验完成 (sha256: {actual_sha})"),
+            "[ToolsSetup] Brush 已切换为内置 brush-js (WebGPU) 引擎，无需下载 brush_app.exe",
         );
     }
 

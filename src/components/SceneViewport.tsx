@@ -6,7 +6,6 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   Camera,
   Crosshair,
-  ExternalLink,
   Eye,
   EyeOff,
   FolderOpen,
@@ -663,16 +662,6 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
             title="重新加载当前场景"
           >
             <RefreshCw size={14} /> 刷新
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() =>
-              invoke("open_brush_viewer", { targetPath: activeModelPath || null }).catch((err) =>
-                onSystemLog(`[Brush Viewer Error] ${String(err)}`)
-              )
-            }
-          >
-            <ExternalLink size={14} /> Brush 原生查看器
           </button>
 
           <div className="segmented" title="快捷视角预设">

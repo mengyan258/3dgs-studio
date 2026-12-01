@@ -296,6 +296,19 @@ export interface TrainSnapshotPayload {
   fileSizeBytes: number;
 }
 
+export interface WebTrainSession {
+  versionId: string;
+  versionName: string;
+  runDir: string;
+  modelDir: string;
+  inputDatasetDir: string;
+  plyPath: string;
+  geometryRunId: string;
+  maskSetId: string | null;
+  datasetSummaryJson: string | null;
+  toolVersionsJson: string | null;
+}
+
 export interface TrainProgressPayload {
   step: number;
   totalSteps: number;

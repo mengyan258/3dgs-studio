@@ -1,12 +1,14 @@
 use crate::env_detector::find_tool_executable;
 use axum::{
-    extract::Query,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Query},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use serde::Deserialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +28,16 @@ struct ThumbQuery {
     path: String,
     w: Option<u32>,
     v: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DatasetZipQuery {
+    dir: String,
+}
+
+#[derive(Deserialize)]
+struct SavePlyQuery {
+    path: String,
 }
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -364,6 +376,140 @@ async fn serve_thumb(req_headers: HeaderMap, Query(query): Query<ThumbQuery>) ->
     serve_path_with_headers(&req_headers, &src_path, mime_for_ext(&ext), cache_control).await
 }
 
+fn collect_dataset_files(base: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    let entries = std::fs::read_dir(current)
+        .map_err(|e| format!("Failed to read dataset directory {}: {e}", current.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read dir entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_dataset_files(base, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| format!("Failed to compute relative path: {e}"))?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+fn build_stored_dataset_zip(dataset_dir: &Path) -> Result<Vec<u8>, String> {
+    if !dataset_dir.is_dir() {
+        return Err(format!("Dataset directory not found: {}", dataset_dir.display()));
+    }
+    let has_images = dataset_dir.join("images").is_dir();
+    let has_geo = dataset_dir.join("sparse").is_dir() || dataset_dir.join("transforms.json").is_file();
+    if !has_images || !has_geo {
+        return Err("Directory is not a valid 3DGS dataset (missing images or sparse/transforms.json)".to_string());
+    }
+
+    let mut files = Vec::new();
+    for sub in ["images", "sparse", "masks"] {
+        let sub_dir = dataset_dir.join(sub);
+        if sub_dir.is_dir() {
+            collect_dataset_files(dataset_dir, &sub_dir, &mut files)?;
+        }
+    }
+    for root_file in ["transforms.json", "args.txt", "init.ply"] {
+        let fp = dataset_dir.join(root_file);
+        if fp.is_file() {
+            files.push((root_file.to_string(), fp));
+        }
+    }
+
+    let mut buf = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(true);
+        for (rel_path, abs_path) in files {
+            writer
+                .start_file(&rel_path, options)
+                .map_err(|e| format!("Zip start_file error ({rel_path}): {e}"))?;
+            let bytes = std::fs::read(&abs_path)
+                .map_err(|e| format!("Failed reading {}: {e}", abs_path.display()))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|e| format!("Zip write error ({rel_path}): {e}"))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("Zip finish error: {e}"))?;
+    }
+    Ok(buf.into_inner())
+}
+
+async fn serve_dataset_zip(Query(query): Query<DatasetZipQuery>) -> Response {
+    let dir = PathBuf::from(&query.dir);
+    match tokio::task::spawn_blocking(move || build_stored_dataset_zip(&dir)).await {
+        Ok(Ok(bytes)) => {
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            apply_common_headers(&mut resp, "application/zip", None, "no-store");
+            resp.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"dataset.zip\""),
+            );
+            resp
+        }
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task join error: {err}")).into_response(),
+    }
+}
+
+async fn save_ply_upload(Query(query): Query<SavePlyQuery>, body: Bytes) -> Response {
+    let dest_path = PathBuf::from(&query.path);
+    if file_ext_lower(&dest_path) != "ply" {
+        return (StatusCode::FORBIDDEN, "Only .ply destination paths are allowed").into_response();
+    }
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Empty PLY payload").into_response();
+    }
+    let Some(parent) = dest_path.parent() else {
+        return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
+    };
+    if let Err(err) = tokio::fs::create_dir_all(parent).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to create directory {}: {err}", parent.display()),
+        )
+            .into_response();
+    }
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".tmp_ply_{}_{}.ply", std::process::id(), seq));
+    if let Err(err) = tokio::fs::write(&tmp_path, &body).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to write temp PLY: {err}"),
+        )
+            .into_response();
+    }
+    if dest_path.exists() {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to finalize PLY {}: {err}", dest_path.display()),
+        )
+            .into_response();
+    }
+
+    let payload = serde_json::json!({
+        "path": dest_path.to_string_lossy().to_string(),
+        "bytes": body.len(),
+    })
+    .to_string();
+    let mut resp = Response::new(axum::body::Body::from(payload));
+    apply_common_headers(&mut resp, "application/json", None, "no-store");
+    resp
+}
+
 pub async fn start_static_server() -> Result<u16, String> {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -373,6 +519,11 @@ pub async fn start_static_server() -> Result<u16, String> {
     let app = Router::new()
         .route("/file", get(serve_file))
         .route("/thumb", get(serve_thumb))
+        .route("/dataset.zip", get(serve_dataset_zip))
+        .route(
+            "/save-ply",
+            post(save_ply_upload).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
+        )
         .layer(cors);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -390,4 +541,46 @@ pub async fn start_static_server() -> Result<u16, String> {
     });
 
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn test_build_stored_dataset_zip_includes_images_sparse_and_masks() {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_zip_test_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("images")).unwrap();
+        std::fs::create_dir_all(base.join("sparse/0")).unwrap();
+        std::fs::create_dir_all(base.join("masks")).unwrap();
+        std::fs::write(base.join("images/frame_001.jpg"), b"jpgbytes").unwrap();
+        std::fs::write(base.join("sparse/0/cameras.bin"), b"cambin").unwrap();
+        std::fs::write(base.join("masks/frame_001.png"), b"pngmask").unwrap();
+
+        let bytes = build_stored_dataset_zip(&base).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            names.push(f.name().to_string());
+            let mut content = Vec::new();
+            f.read_to_end(&mut content).unwrap();
+            assert!(!content.is_empty());
+        }
+        assert!(names.contains(&"images/frame_001.jpg".to_string()));
+        assert!(names.contains(&"sparse/0/cameras.bin".to_string()));
+        assert!(names.contains(&"masks/frame_001.png".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

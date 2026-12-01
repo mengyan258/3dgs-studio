@@ -183,7 +183,7 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: 12, fontWeight: 600 }}>
                 {toolchain?.valid && toolchain?.canProcessData
-                  ? "Brush + FFmpeg + COLMAP 工具链已就绪"
+                  ? "WebGPU (brush-js) + FFmpeg + COLMAP 工具链已就绪"
                   : "工具链未完整配置（点击一键自动下载）"}
               </div>
               <div style={{ fontSize: 11, color: "#94a3b8" }}>

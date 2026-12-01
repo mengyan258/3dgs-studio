@@ -7,7 +7,6 @@ mod process_manager;
 mod project_store;
 mod reconstruction;
 mod static_server;
-mod training_engine;
 
 use colmap_parser::ColmapSparseSnapshot;
 use env_detector::{
@@ -25,8 +24,9 @@ use ply_processor::{
     PlyStats, ProcessPlyRequest, ProcessPlyResult,
 };
 use process_manager::{
-    spawn_brush_viewer_detached, ColmapRequest, ExtractFramesRequest, InstallAiPackRequest,
-    ProcessManager, Sam2PropagateRequest, ToolsSetupRequest, TrainRequest,
+    ColmapRequest, ExtractFramesRequest, InstallAiPackRequest, ProcessManager,
+    Sam2PropagateRequest, ToolsSetupRequest, WebTrainAbortRequest, WebTrainCompleteRequest,
+    WebTrainPrepareRequest, WebTrainSession,
 };
 use project_store::{
     allocate_next_processed_version, analyze_batch_media_quality, batch_update_media_status,
@@ -389,11 +389,6 @@ fn get_latest_ply(dir: String) -> Option<String> {
 }
 
 #[tauri::command]
-fn open_brush_viewer(target_path: Option<String>) -> Result<(), String> {
-    spawn_brush_viewer_detached(target_path.as_deref())
-}
-
-#[tauri::command]
 async fn get_static_server_port(state: State<'_, AppState>) -> Result<u16, String> {
     if let Some(port) = state.static_port.get() {
         return Ok(*port);
@@ -443,12 +438,30 @@ async fn start_sam2_propagate(
 }
 
 #[tauri::command]
-async fn start_train(
+async fn prepare_web_train(
     app: AppHandle,
     state: State<'_, AppState>,
-    req: TrainRequest,
+    req: WebTrainPrepareRequest,
+) -> Result<WebTrainSession, String> {
+    state.process_manager.prepare_web_train(app, req).await
+}
+
+#[tauri::command]
+async fn complete_web_train(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: WebTrainCompleteRequest,
 ) -> Result<(), String> {
-    state.process_manager.run_train(app, req).await
+    state.process_manager.complete_web_train(app, req).await
+}
+
+#[tauri::command]
+async fn abort_web_train(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: WebTrainAbortRequest,
+) -> Result<(), String> {
+    state.process_manager.abort_web_train(app, req).await
 }
 
 #[tauri::command]
@@ -683,13 +696,14 @@ pub fn run() {
             sam2_predict_frame_cmd,
             export_ply_file_cmd,
             get_latest_ply,
-            open_brush_viewer,
             get_static_server_port,
             start_extract_frames,
             start_colmap_sfm,
             start_geometry_reconstruction,
             start_sam2_propagate,
-            start_train,
+            prepare_web_train,
+            complete_web_train,
+            abort_web_train,
             start_tools_setup,
             start_install_ai_pack,
             stop_active_process,

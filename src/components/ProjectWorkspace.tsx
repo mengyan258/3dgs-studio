@@ -13,7 +13,6 @@ import {
   ChevronUp,
   Cpu,
   Download,
-  ExternalLink,
   Film,
   FolderOpen,
   Image as ImageIcon,
@@ -52,6 +51,7 @@ import { LossChart } from "./LossChart";
 import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
 import { ProcessTab } from "../utils/hashRouter";
+import { brushTrainer, LiveBrushState, WebGpuSupportInfo } from "../brush/brushTrainer";
 
 const SceneViewport = lazy(() =>
   import("./SceneViewport").then((m) => ({ default: m.SceneViewport }))
@@ -73,6 +73,8 @@ interface ProjectWorkspaceProps {
   staticPort: number | null;
   runningStage: string | null;
   runningEngine: string | null;
+  liveBrushState: LiveBrushState;
+  webGpuSupport: WebGpuSupportInfo | null;
   statusText: string;
   logs: ProcessLogPayload[];
   progress: TrainProgressPayload | null;
@@ -118,6 +120,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   staticPort,
   runningStage,
   runningEngine,
+  liveBrushState,
+  webGpuSupport,
   statusText,
   logs,
   progress,
@@ -195,10 +199,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   );
   const [trainErrorHint, setTrainErrorHint] = useState<string | null>(null);
   const [maxIterations, setMaxIterations] = useState(30000);
-  const [exportEvery, setExportEvery] = useState(1000);
+  const [shDegree, setShDegree] = useState(3);
+  const [evalEvery, setEvalEvery] = useState(1000);
+  const [evalSplitEvery, setEvalSplitEvery] = useState(10);
   const [maxResolution, setMaxResolution] = useState(1920);
   const [maxSplats, setMaxSplats] = useState(10000000);
-  const [withViewer, setWithViewer] = useState(false);
   const [extraArgs, setExtraArgs] = useState("");
 
   // Historical model manual geometry binding
@@ -687,23 +692,28 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   };
 
   const handleRunTrain = async () => {
+    if (!staticPort) {
+      const msg = "本地静态服务端口尚未就绪，请稍后重试";
+      setTrainErrorHint(msg);
+      onSystemLog(`[Train Error] ${msg}`);
+      return;
+    }
     onResetMetrics();
     setTrainErrorHint(null);
     try {
-      await invoke("start_train", {
-        req: {
-          projectDir: project.summary.projectDir,
-          engine: "brush",
-          geometryRunId: trainGeoRunId || null,
-          maskSetId: trainUseMasks && trainMaskSetId ? trainMaskSetId : null,
-          useMasks: trainUseMasks,
-          maxIterations,
-          maxResolution: maxResolution > 0 ? maxResolution : null,
-          maxSplats: maxSplats > 0 ? maxSplats : null,
-          exportEvery: exportEvery > 0 ? exportEvery : null,
-          withViewer,
-          extraArgs: extraArgs.trim() ? extraArgs : null,
-        },
+      await brushTrainer.startTraining({
+        projectDir: project.summary.projectDir,
+        staticPort,
+        geometryRunId: trainGeoRunId || null,
+        maskSetId: trainUseMasks && trainMaskSetId ? trainMaskSetId : null,
+        useMasks: trainUseMasks,
+        maxIterations,
+        maxResolution: maxResolution > 0 ? maxResolution : 1920,
+        maxSplats: maxSplats > 0 ? maxSplats : 10000000,
+        shDegree,
+        evalEvery: evalEvery > 0 ? evalEvery : 1000,
+        evalSplitEvery: evalSplitEvery > 0 ? evalSplitEvery : null,
+        extraArgs,
       });
     } catch (err) {
       const msg = String(err);
@@ -1783,7 +1793,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   <div className="two-col">
                     <div className="field">
                       <label className="label-with-tip">
-                        总步数 (--total-steps)
+                        总步数 (--total-train-iters)
                         <HelpTip title="训练总步数建议">
                           <p>• 快速预览/测试效果：<strong>7000 ~ 15000</strong></p>
                           <p>• 正式精细重建：<strong>30000</strong>（默认推荐）</p>
@@ -1797,15 +1807,42 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     </div>
                     <div className="field">
                       <label className="label-with-tip">
-                        实时预览间隔 (--export-every)
-                        <HelpTip title="中间结果导出与实时预览间隔">
-                          <p>每隔多少步导出一次中间 .ply 并自动刷新右侧三维训练视口。默认 <strong>1000</strong> 即可频繁看到模型生长过程；若追求极限训练速度可调为 5000。</p>
+                        SH 球谐阶数 (--sh-degree)
+                        <HelpTip title="球谐阶数设置">
+                          <p>默认 <strong>3</strong>（色彩视角相关性最佳）；若显存紧张或追求更高速度可设为 <strong>1</strong> 或 <strong>2</strong>。</p>
                         </HelpTip>
                       </label>
                       <input
                         type="number"
-                        value={exportEvery}
-                        onChange={(e) => setExportEvery(Number(e.target.value))}
+                        min={0}
+                        max={3}
+                        value={shDegree}
+                        onChange={(e) => setShDegree(Math.max(0, Math.min(3, Number(e.target.value))))}
+                      />
+                    </div>
+                  </div>
+                  <div className="two-col">
+                    <div className="field">
+                      <label className="label-with-tip">
+                        验证集抽帧 (--eval-split-every)
+                        <HelpTip title="PSNR / SSIM 验证集">
+                          <p>每隔 N 帧保留 1 帧作为验证集评估 PSNR/SSIM。设为 <strong>0</strong> 则全部图像用于训练（不计算 Eval 指标）。</p>
+                        </HelpTip>
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={evalSplitEvery}
+                        onChange={(e) => setEvalSplitEvery(Math.max(0, Number(e.target.value)))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Eval 评估间隔 (--eval-every)</label>
+                      <input
+                        type="number"
+                        min={100}
+                        value={evalEvery}
+                        onChange={(e) => setEvalEvery(Math.max(100, Number(e.target.value)))}
                       />
                     </div>
                   </div>
@@ -1838,27 +1875,24 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     </div>
                   </div>
                   <div className="field">
-                    <label>附加 CLI 参数</label>
+                    <label>附加 Brush 参数</label>
                     <input
                       value={extraArgs}
                       onChange={(e) => setExtraArgs(e.target.value)}
-                      placeholder="可选，例如 --sh-degree 3"
+                      placeholder="可选，例如 --ssim-weight 0.2"
                     />
                   </div>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={withViewer}
-                      onChange={(e) => setWithViewer(e.target.checked)}
-                    />
-                    同时弹出 Brush 原生独立窗口 (--with-viewer)
-                  </label>
                   <button
                     className="primary-btn full-width"
-                    disabled={!!runningStage || !toolchain?.valid || !project.summary.hasGeometry}
+                    disabled={
+                      !!runningStage ||
+                      liveBrushState.isTraining ||
+                      !project.summary.hasGeometry ||
+                      (webGpuSupport !== null && !webGpuSupport.supported)
+                    }
                     onClick={handleRunTrain}
                   >
-                    <Cpu size={14} /> 启动 Brush 训练 (生成 V{project.modelVersions.length + 1})
+                    <Cpu size={14} /> 启动 WebGPU 训练 (生成 V{project.modelVersions.length + 1})
                   </button>
                   {!project.summary.hasGeometry && (
                     <button
@@ -1908,9 +1942,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   >
                     <TrainLiveViewport
                       staticPort={staticPort}
-                      isTraining={runningStage === "train"}
+                      isTraining={runningStage === "train" || liveBrushState.isTraining}
                       hasColmap={project.summary.hasGeometry}
-                      exportEvery={exportEvery}
                       progress={progress}
                       trainSnapshot={trainSnapshot}
                       colmapSnapshot={colmapSnapshot}
@@ -1920,6 +1953,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       trainStatus={
                         lastProcessStatus?.stage === "train" ? lastProcessStatus.status : null
                       }
+                      liveBrushState={liveBrushState}
+                      webGpuSupport={webGpuSupport}
                       onSystemLog={onSystemLog}
                     />
                   </Suspense>
@@ -2217,16 +2252,6 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
                 <button className="primary-btn" onClick={handleExportPly}>
                   <Download size={14} /> 导出 .ply 文件
-                </button>
-                <button
-                  className="icon-btn"
-                  onClick={() =>
-                    invoke("open_brush_viewer", {
-                      targetPath: exportVersionPath || activeModelPath || null,
-                    })
-                  }
-                >
-                  <ExternalLink size={14} /> 在 Brush 原生查看器中验证
                 </button>
                 <button
                   className="icon-btn"
