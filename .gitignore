@@ -5,9 +5,14 @@ node_modules/
 # Frontend build output
 dist/
 dist-ssr/
+dist-release/
 
 # Rust / Tauri build output
 src-tauri/target/
+
+# Bundled external binaries, portable AI Python, and model weights (kept in src-tauri/tools/ for packaging)
+src-tauri/tools/*
+!src-tauri/tools/README.txt
 
 # Local runtime workspace (envs, datasets, outputs, exports, tools)
 workspace/
@@ -16,3 +21,5 @@ workspace/
 *.log
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc

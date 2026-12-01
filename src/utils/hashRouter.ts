@@ -21,6 +21,7 @@ const VALID_MODULES = new Set<WorkspaceModule>([
   "overview",
   "assets",
   "colmap",
+  "masks",
   "train",
   "scene",
   "process",
@@ -48,7 +49,8 @@ export function parseHashRoute(rawHash: string = window.location.hash): AppRoute
     return { page: "hub" };
   }
 
-  const modParam = params.get("module") as WorkspaceModule | null;
+  const rawMod = params.get("module");
+  const modParam = (rawMod === "geometry" ? "colmap" : rawMod) as WorkspaceModule | null;
   const module: WorkspaceModule =
     modParam && VALID_MODULES.has(modParam) ? modParam : "overview";
 

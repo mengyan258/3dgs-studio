@@ -1,8 +1,14 @@
-use crate::env_detector::{ensure_app_paths, find_newest_ply, validate_ascii_path};
+use crate::env_detector::{ensure_app_paths, find_newest_ply, sha256_file, validate_ascii_path};
+use crate::reconstruction::artifact::{
+    assign_unique_dataset_filenames, sha256_bytes, InputManifest, InputManifestImage,
+};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+pub const CURRENT_DB_SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +31,9 @@ pub struct StudioProjectSummary {
     pub batch_count: usize,
     pub keep_image_count: usize,
     pub has_colmap: bool,
+    pub has_geometry: bool,
+    pub active_geometry_run_id: Option<String>,
+    pub active_mask_set_id: Option<String>,
     pub model_count: usize,
     pub latest_ply: Option<String>,
 }
@@ -52,6 +61,13 @@ pub struct MediaItem {
     pub file_path: String,
     pub file_name: String,
     pub status: String, // "keep" | "excluded" | "blur" | "duplicate"
+    pub frame_index: Option<i64>,
+    pub timestamp_secs: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub sharpness_score: Option<f64>,
+    pub dhash: Option<String>,
+    pub quality_note: Option<String>,
     pub created_at: String,
 }
 
@@ -59,10 +75,36 @@ pub struct MediaItem {
 #[serde(rename_all = "camelCase")]
 pub struct ReconRun {
     pub id: String,
+    pub engine: String, // "colmap" | "vggt"
     pub stage: String,
-    pub status: String,
+    pub status: String, // "running" | "completed" | "failed" | "cancelled" | "interrupted"
     pub image_count: usize,
+    pub registered_images: usize,
+    pub point_count: usize,
     pub output_dir: String,
+    pub config_json: Option<String>,
+    pub input_hash: Option<String>,
+    pub artifact_path: Option<String>,
+    pub quality_json: Option<String>,
+    pub is_legacy: bool,
+    pub created_at: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskSet {
+    pub id: String,
+    pub name: String,
+    pub source_type: String, // "imported" | "sam2" | "completed" | "edited"
+    pub geometry_run_id: Option<String>,
+    pub invert_polarity: bool,
+    pub mask_dir: String,
+    pub manifest_path: String,
+    pub manifest_hash: String,
+    pub covered_count: usize,
+    pub total_count: usize,
+    pub tool_info_json: Option<String>,
     pub created_at: String,
 }
 
@@ -76,6 +118,10 @@ pub struct ModelVersion {
     pub ply_path: String,
     pub total_steps: u64,
     pub final_loss: Option<f64>,
+    pub geometry_run_id: Option<String>,
+    pub mask_set_id: Option<String>,
+    pub dataset_summary_json: Option<String>,
+    pub tool_versions_json: Option<String>,
     pub created_at: String,
 }
 
@@ -85,8 +131,11 @@ pub struct ProjectDetail {
     pub summary: StudioProjectSummary,
     pub colmap_dir: String,
     pub exports_dir: String,
+    pub active_geometry_run_id: Option<String>,
+    pub active_mask_set_id: Option<String>,
     pub batches: Vec<AssetBatch>,
     pub recon_runs: Vec<ReconRun>,
+    pub mask_sets: Vec<MaskSet>,
     pub model_versions: Vec<ModelVersion>,
 }
 
@@ -109,7 +158,18 @@ pub struct ImportAssetsRequest {
     pub batch_name: Option<String>,
 }
 
-fn now_iso() -> String {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaQualitySummary {
+    pub batch_id: String,
+    pub analyzed_count: usize,
+    pub blur_count: usize,
+    pub duplicate_count: usize,
+    pub low_texture_warning_count: usize,
+    pub sharpness_threshold: f64,
+}
+
+pub fn now_iso() -> String {
     Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
@@ -139,10 +199,46 @@ fn register_project_in_index(project_dir: &Path, name: &str) {
     }
 }
 
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("读取表结构 {table} 失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("查询表字段 {table} 失败: {e}"))?;
+    for c in rows.flatten() {
+        if c == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, ddl_type: &str) -> Result<(), String> {
+    if !table_has_column(conn, table, col)? {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"),
+            [],
+        )
+        .map_err(|e| format!("迁移表 {table} 添加字段 {col} 失败: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
     let db_path = project_dir.join("project.db");
-    let conn = Connection::open(&db_path).map_err(|e| format!("打开项目数据库失败: {e}"))?;
-    conn.execute_batch(
+    let mut conn = Connection::open(&db_path).map_err(|e| format!("打开项目数据库失败: {e}"))?;
+
+    let ver: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启数据库迁移事务失败: {e}"))?;
+
+    // Baseline v1 tables
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS batches (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -180,7 +276,61 @@ pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
             created_at TEXT NOT NULL
         );",
     )
-    .map_err(|e| format!("初始化项目数据库表失败: {e}"))?;
+    .map_err(|e| format!("初始化项目数据库基础表失败: {e}"))?;
+
+    // Migration v2: geometry runs, active run selection, media metadata, model provenance, mask sets
+    if ver < CURRENT_DB_SCHEMA_VERSION || !table_has_column(&tx, "recon_runs", "engine")? {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS project_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mask_sets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                geometry_run_id TEXT,
+                invert_polarity INTEGER NOT NULL DEFAULT 0,
+                mask_dir TEXT NOT NULL,
+                manifest_path TEXT NOT NULL,
+                manifest_hash TEXT NOT NULL,
+                covered_count INTEGER NOT NULL DEFAULT 0,
+                total_count INTEGER NOT NULL DEFAULT 0,
+                tool_info_json TEXT,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("初始化 v2 数据库表失败: {e}"))?;
+
+        ensure_column(&tx, "media_items", "frame_index", "INTEGER")?;
+        ensure_column(&tx, "media_items", "timestamp_secs", "REAL")?;
+        ensure_column(&tx, "media_items", "width", "INTEGER")?;
+        ensure_column(&tx, "media_items", "height", "INTEGER")?;
+        ensure_column(&tx, "media_items", "sharpness_score", "REAL")?;
+        ensure_column(&tx, "media_items", "dhash", "TEXT")?;
+        ensure_column(&tx, "media_items", "quality_note", "TEXT")?;
+
+        ensure_column(&tx, "recon_runs", "engine", "TEXT NOT NULL DEFAULT 'colmap'")?;
+        ensure_column(&tx, "recon_runs", "config_json", "TEXT")?;
+        ensure_column(&tx, "recon_runs", "input_hash", "TEXT")?;
+        ensure_column(&tx, "recon_runs", "artifact_path", "TEXT")?;
+        ensure_column(&tx, "recon_runs", "quality_json", "TEXT")?;
+        ensure_column(&tx, "recon_runs", "registered_images", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "recon_runs", "point_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "recon_runs", "is_legacy", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "recon_runs", "updated_at", "TEXT")?;
+
+        ensure_column(&tx, "model_versions", "geometry_run_id", "TEXT")?;
+        ensure_column(&tx, "model_versions", "mask_set_id", "TEXT")?;
+        ensure_column(&tx, "model_versions", "dataset_summary_json", "TEXT")?;
+        ensure_column(&tx, "model_versions", "tool_versions_json", "TEXT")?;
+
+        tx.pragma_update(None, "user_version", CURRENT_DB_SCHEMA_VERSION)
+            .map_err(|e| format!("更新数据库 schema 版本失败: {e}"))?;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("提交数据库迁移事务失败: {e}"))?;
     Ok(conn)
 }
 
@@ -191,6 +341,8 @@ fn ensure_project_subdirs(project_dir: &Path) -> Result<(), String> {
         "assets/extracted",
         "reconstruction/colmap/images",
         "reconstruction/colmap/sparse",
+        "reconstruction/runs",
+        "masks/sets",
         "training",
         "models",
         "exports/ply",
@@ -202,12 +354,103 @@ fn ensure_project_subdirs(project_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn has_colmap_result(colmap_dir: &Path) -> bool {
+pub fn has_colmap_result(colmap_dir: &Path) -> bool {
     colmap_dir.join("transforms.json").exists()
         || colmap_dir.join("sparse/0/cameras.bin").exists()
         || colmap_dir.join("sparse/0/cameras.txt").exists()
         || colmap_dir.join("sparse/cameras.bin").exists()
         || colmap_dir.join("sparse/cameras.txt").exists()
+}
+
+pub fn get_project_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM project_settings WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .filter(|s| !s.trim().is_empty())
+}
+
+pub fn set_project_setting(conn: &Connection, key: &str, value: Option<&str>) -> Result<(), String> {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            conn.execute(
+                "INSERT INTO project_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, v],
+            )
+            .map_err(|e| format!("更新项目设置 {key} 失败: {e}"))?;
+        }
+        None => {
+            conn.execute("DELETE FROM project_settings WHERE key = ?1", params![key])
+                .map_err(|e| format!("清除项目设置 {key} 失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Lazily register pre-existing `reconstruction/colmap` as a legacy geometry run without moving files.
+/// Never auto-associates historical `model_versions` whose `geometry_run_id` is NULL.
+pub fn ensure_legacy_colmap_registered(project_dir: &Path) -> Result<(), String> {
+    let legacy_dir = project_dir.join("reconstruction/colmap");
+    if !has_colmap_result(&legacy_dir) {
+        return Ok(());
+    }
+    let conn = open_project_db(project_dir)?;
+    let existing: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM recon_runs WHERE is_legacy = 1 OR id = 'legacy_colmap'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if existing == 0 {
+        let img_count = std::fs::read_dir(legacy_dir.join("images"))
+            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+            .unwrap_or(0);
+        let snap_res = crate::colmap_parser::load_sparse_snapshot_from_dataset_dir(&legacy_dir);
+        let (reg, pts) = match snap_res {
+            Ok(s) => (s.registered_images, s.point_count),
+            Err(_) => (0, 0),
+        };
+        let ts = now_iso();
+        let legacy_str = legacy_dir.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO recon_runs (id, engine, stage, status, image_count, registered_images, point_count, output_dir, is_legacy, created_at, updated_at)
+             VALUES ('legacy_colmap', 'colmap', 'colmap', 'completed', ?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            params![img_count as i64, reg as i64, pts as i64, legacy_str, ts],
+        )
+        .map_err(|e| format!("登记 legacy COLMAP 版本失败: {e}"))?;
+    }
+
+    if get_project_setting(&conn, "active_geometry_run_id").is_none() {
+        let preferred: Option<String> = conn
+            .query_row(
+                "SELECT id FROM recon_runs WHERE status = 'completed' ORDER BY is_legacy ASC, created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(run_id) = preferred {
+            let _ = set_project_setting(&conn, "active_geometry_run_id", Some(&run_id));
+        }
+    }
+    Ok(())
+}
+
+/// Called once at application startup to mark stale `running` geometry runs as `interrupted`.
+pub fn mark_all_projects_interrupted_runs_on_startup() {
+    let projects = list_studio_projects();
+    for proj in projects {
+        let p = PathBuf::from(&proj.project_dir);
+        if let Ok(conn) = open_project_db(&p) {
+            let _ = conn.execute(
+                "UPDATE recon_runs SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
+                params![now_iso()],
+            );
+        }
+    }
 }
 
 fn read_or_init_project_meta(project_dir: &Path) -> ProjectMetaJson {
@@ -282,6 +525,7 @@ pub fn open_studio_project(project_dir_str: &str) -> Result<ProjectDetail, Strin
     ensure_project_subdirs(&project_dir)?;
     let meta = read_or_init_project_meta(&project_dir);
     let _ = open_project_db(&project_dir)?;
+    let _ = ensure_legacy_colmap_registered(&project_dir);
     register_project_in_index(&project_dir, &meta.name);
     get_project_detail(&project_dir.to_string_lossy())
 }
@@ -296,6 +540,9 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
     let mut keep_image_count = 0usize;
     let mut model_count = 0usize;
     let mut latest_ply: Option<String> = None;
+    let mut active_geometry_run_id: Option<String> = None;
+    let mut active_mask_set_id: Option<String> = None;
+    let mut completed_geo_count = 0usize;
 
     if let Ok(conn) = open_project_db(project_dir) {
         batch_count = conn
@@ -311,6 +558,15 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
         model_count = conn
             .query_row("SELECT COUNT(*) FROM model_versions", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0) as usize;
+        completed_geo_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recon_runs WHERE status = 'completed'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        active_geometry_run_id = get_project_setting(&conn, "active_geometry_run_id");
+        active_mask_set_id = get_project_setting(&conn, "active_mask_set_id");
         latest_ply = conn
             .query_row(
                 "SELECT ply_path FROM model_versions ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -325,6 +581,9 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
         latest_ply = find_newest_ply(&models_dir).or_else(|| find_newest_ply(&exports_dir));
     }
 
+    let legacy_ok = has_colmap_result(&colmap_dir);
+    let has_geometry = legacy_ok || completed_geo_count > 0;
+
     StudioProjectSummary {
         name: meta.name,
         project_dir: project_dir.to_string_lossy().to_string(),
@@ -334,7 +593,10 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
         updated_at: updated_at_hint.unwrap_or(meta.created_at),
         batch_count,
         keep_image_count,
-        has_colmap: has_colmap_result(&colmap_dir),
+        has_colmap: has_geometry,
+        has_geometry,
+        active_geometry_run_id,
+        active_mask_set_id,
         model_count,
         latest_ply,
     }
@@ -342,7 +604,7 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
 
 pub fn list_studio_projects() -> Vec<StudioProjectSummary> {
     let paths = ensure_app_paths();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
 
     if let Ok(conn) = open_index_db() {
@@ -362,7 +624,6 @@ pub fn list_studio_projects() -> Vec<StudioProjectSummary> {
         }
     }
 
-    // Also scan <install_dir>/projects for any existing directories
     let projects_root = PathBuf::from(&paths.projects_dir);
     if let Ok(entries) = std::fs::read_dir(&projects_root) {
         for entry in entries.flatten() {
@@ -385,7 +646,11 @@ pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String
         return Err(format!("项目目录不存在: {}", project_dir.display()));
     }
     ensure_project_subdirs(&project_dir)?;
+    let _ = ensure_legacy_colmap_registered(&project_dir);
     let conn = open_project_db(&project_dir)?;
+
+    let active_geometry_run_id = get_project_setting(&conn, "active_geometry_run_id");
+    let active_mask_set_id = get_project_setting(&conn, "active_mask_set_id");
 
     let mut batches = Vec::new();
     {
@@ -421,29 +686,78 @@ pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String
     let mut recon_runs = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, stage, status, image_count, output_dir, created_at FROM recon_runs ORDER BY created_at DESC, rowid DESC")
-            .map_err(|e| format!("查询重建记录失败: {e}"))?;
+            .prepare(
+                "SELECT id, engine, stage, status, image_count, registered_images, point_count, output_dir,
+                        config_json, input_hash, artifact_path, quality_json, is_legacy, created_at, updated_at
+                 FROM recon_runs ORDER BY is_legacy ASC, created_at DESC, rowid DESC",
+            )
+            .map_err(|e| format!("查询几何重建记录失败: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(ReconRun {
                     id: r.get(0)?,
-                    stage: r.get(1)?,
-                    status: r.get(2)?,
-                    image_count: r.get::<_, i64>(3)? as usize,
-                    output_dir: r.get(4)?,
-                    created_at: r.get(5)?,
+                    engine: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "colmap".to_string()),
+                    stage: r.get(2)?,
+                    status: r.get(3)?,
+                    image_count: r.get::<_, i64>(4)? as usize,
+                    registered_images: r.get::<_, i64>(5)? as usize,
+                    point_count: r.get::<_, i64>(6)? as usize,
+                    output_dir: r.get(7)?,
+                    config_json: r.get(8)?,
+                    input_hash: r.get(9)?,
+                    artifact_path: r.get(10)?,
+                    quality_json: r.get(11)?,
+                    is_legacy: r.get::<_, i64>(12)? != 0,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
                 })
             })
-            .map_err(|e| format!("读取重建记录失败: {e}"))?;
+            .map_err(|e| format!("读取几何重建记录失败: {e}"))?;
         for row in rows.flatten() {
             recon_runs.push(row);
+        }
+    }
+
+    let mut mask_sets = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, source_type, geometry_run_id, invert_polarity, mask_dir, manifest_path,
+                        manifest_hash, covered_count, total_count, tool_info_json, created_at
+                 FROM mask_sets ORDER BY created_at DESC, rowid DESC",
+            )
+            .map_err(|e| format!("查询 Mask 集合失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MaskSet {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    source_type: r.get(2)?,
+                    geometry_run_id: r.get(3)?,
+                    invert_polarity: r.get::<_, i64>(4)? != 0,
+                    mask_dir: r.get(5)?,
+                    manifest_path: r.get(6)?,
+                    manifest_hash: r.get(7)?,
+                    covered_count: r.get::<_, i64>(8)? as usize,
+                    total_count: r.get::<_, i64>(9)? as usize,
+                    tool_info_json: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })
+            .map_err(|e| format!("读取 Mask 集合失败: {e}"))?;
+        for row in rows.flatten() {
+            mask_sets.push(row);
         }
     }
 
     let mut model_versions = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, name, engine, run_dir, ply_path, total_steps, final_loss, created_at FROM model_versions ORDER BY created_at DESC, rowid DESC")
+            .prepare(
+                "SELECT id, name, engine, run_dir, ply_path, total_steps, final_loss,
+                        geometry_run_id, mask_set_id, dataset_summary_json, tool_versions_json, created_at
+                 FROM model_versions ORDER BY created_at DESC, rowid DESC",
+            )
             .map_err(|e| format!("查询模型版本失败: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
@@ -455,7 +769,11 @@ pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String
                     ply_path: r.get(4)?,
                     total_steps: r.get::<_, i64>(5)? as u64,
                     final_loss: r.get(6)?,
-                    created_at: r.get(7)?,
+                    geometry_run_id: r.get(7)?,
+                    mask_set_id: r.get(8)?,
+                    dataset_summary_json: r.get(9)?,
+                    tool_versions_json: r.get(10)?,
+                    created_at: r.get(11)?,
                 })
             })
             .map_err(|e| format!("读取模型版本失败: {e}"))?;
@@ -475,10 +793,75 @@ pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String
         summary,
         colmap_dir,
         exports_dir,
+        active_geometry_run_id,
+        active_mask_set_id,
         batches,
         recon_runs,
+        mask_sets,
         model_versions,
     })
+}
+
+pub fn set_active_geometry_run(project_dir: &Path, run_id: &str) -> Result<(), String> {
+    let conn = open_project_db(project_dir)?;
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM recon_runs WHERE id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| format!("未找到几何重建运行 {run_id}"))?;
+    if status != "completed" {
+        return Err(format!("只能将已完成的几何重建设为当前训练输入（当前状态: {status}）"));
+    }
+    set_project_setting(&conn, "active_geometry_run_id", Some(run_id))
+}
+
+pub fn set_active_mask_set(project_dir: &Path, mask_set_id: Option<&str>) -> Result<(), String> {
+    let conn = open_project_db(project_dir)?;
+    if let Some(id) = mask_set_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mask_sets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err(format!("未找到 Mask 集合 {id}"));
+        }
+        set_project_setting(&conn, "active_mask_set_id", Some(id))
+    } else {
+        set_project_setting(&conn, "active_mask_set_id", None)
+    }
+}
+
+pub fn bind_model_geometry_run(
+    project_dir: &Path,
+    model_id: &str,
+    geometry_run_id: &str,
+) -> Result<(), String> {
+    let conn = open_project_db(project_dir)?;
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM recon_runs WHERE id = ?1",
+            params![geometry_run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        return Err(format!("几何运行 {geometry_run_id} 不存在"));
+    }
+    let updated = conn
+        .execute(
+            "UPDATE model_versions SET geometry_run_id = ?1 WHERE id = ?2",
+            params![geometry_run_id, model_id],
+        )
+        .map_err(|e| format!("关联模型几何来源失败: {e}"))?;
+    if updated == 0 {
+        return Err(format!("模型版本 {model_id} 不存在"));
+    }
+    Ok(())
 }
 
 pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, String> {
@@ -514,7 +897,9 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
         let fname = src
             .file_name()
             .ok_or_else(|| "无效的视频文件名".to_string())?;
-        let dest = project_dir.join("assets/videos").join(format!("{batch_id}_{}", fname.to_string_lossy()));
+        let dest = project_dir
+            .join("assets/videos")
+            .join(format!("{batch_id}_{}", fname.to_string_lossy()));
         match req.import_mode.as_str() {
             "copy" => {
                 std::fs::copy(&src, &dest).map_err(|e| format!("复制视频失败: {e}"))?;
@@ -585,9 +970,18 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
                 }
                 _ => p,
             };
+            let dims = image::image_dimensions(&final_p).ok();
             conn.execute(
-                "INSERT INTO media_items (batch_id, file_path, file_name, status, created_at) VALUES (?1, ?2, ?3, 'keep', ?4)",
-                params![batch_id, final_p.to_string_lossy().to_string(), fname, created_at],
+                "INSERT INTO media_items (batch_id, file_path, file_name, status, width, height, created_at)
+                 VALUES (?1, ?2, ?3, 'keep', ?4, ?5, ?6)",
+                params![
+                    batch_id,
+                    final_p.to_string_lossy().to_string(),
+                    fname,
+                    dims.map(|d| d.0 as i64),
+                    dims.map(|d| d.1 as i64),
+                    created_at
+                ],
             )
             .map_err(|e| format!("写入素材记录失败: {e}"))?;
             item_count += 1;
@@ -629,6 +1023,7 @@ pub fn register_extracted_frames(
     project_dir: &Path,
     batch_id: &str,
     extracted_dir: &Path,
+    effective_fps: Option<f64>,
 ) -> Result<usize, String> {
     let conn = open_project_db(project_dir)?;
     conn.execute("DELETE FROM media_items WHERE batch_id = ?1", params![batch_id])
@@ -658,15 +1053,29 @@ pub fn register_extracted_frames(
     files.sort();
     let ts = now_iso();
     let mut count = 0usize;
-    for p in files {
+    let fps = effective_fps.filter(|v| *v > 0.0);
+    for (idx, p) in files.iter().enumerate() {
         let fname = p
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("frame.jpg")
             .to_string();
+        let frame_index = (idx + 1) as i64;
+        let timestamp_secs = fps.map(|f| (idx as f64) / f);
+        let dims = image::image_dimensions(p).ok();
         conn.execute(
-            "INSERT INTO media_items (batch_id, file_path, file_name, status, created_at) VALUES (?1, ?2, ?3, 'keep', ?4)",
-            params![batch_id, p.to_string_lossy().to_string(), fname, ts],
+            "INSERT INTO media_items (batch_id, file_path, file_name, status, frame_index, timestamp_secs, width, height, created_at)
+             VALUES (?1, ?2, ?3, 'keep', ?4, ?5, ?6, ?7, ?8)",
+            params![
+                batch_id,
+                p.to_string_lossy().to_string(),
+                fname,
+                frame_index,
+                timestamp_secs,
+                dims.map(|d| d.0 as i64),
+                dims.map(|d| d.1 as i64),
+                ts
+            ],
         )
         .map_err(|e| format!("写入抽帧图片失败: {e}"))?;
         count += 1;
@@ -677,7 +1086,12 @@ pub fn register_extracted_frames(
 pub fn list_batch_media(project_dir_str: &str, batch_id: &str) -> Result<Vec<MediaItem>, String> {
     let conn = open_project_db(Path::new(project_dir_str))?;
     let mut stmt = conn
-        .prepare("SELECT id, batch_id, file_path, file_name, status, created_at FROM media_items WHERE batch_id = ?1 ORDER BY file_name ASC")
+        .prepare(
+            "SELECT id, batch_id, file_path, file_name, status, frame_index, timestamp_secs,
+                    width, height, sharpness_score, dhash, quality_note, created_at
+             FROM media_items WHERE batch_id = ?1
+             ORDER BY COALESCE(frame_index, 999999999) ASC, file_name ASC",
+        )
         .map_err(|e| format!("查询素材图片失败: {e}"))?;
     let rows = stmt
         .query_map(params![batch_id], |r| {
@@ -687,10 +1101,49 @@ pub fn list_batch_media(project_dir_str: &str, batch_id: &str) -> Result<Vec<Med
                 file_path: r.get(2)?,
                 file_name: r.get(3)?,
                 status: r.get(4)?,
-                created_at: r.get(5)?,
+                frame_index: r.get(5)?,
+                timestamp_secs: r.get(6)?,
+                width: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+                height: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                sharpness_score: r.get(9)?,
+                dhash: r.get(10)?,
+                quality_note: r.get(11)?,
+                created_at: r.get(12)?,
             })
         })
         .map_err(|e| format!("读取素材图片失败: {e}"))?;
+    Ok(rows.flatten().collect())
+}
+
+pub fn list_all_keep_media(project_dir: &Path) -> Result<Vec<MediaItem>, String> {
+    let conn = open_project_db(project_dir)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, batch_id, file_path, file_name, status, frame_index, timestamp_secs,
+                    width, height, sharpness_score, dhash, quality_note, created_at
+             FROM media_items WHERE status = 'keep'
+             ORDER BY batch_id ASC, COALESCE(frame_index, 999999999) ASC, file_name ASC",
+        )
+        .map_err(|e| format!("查询保留图片失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MediaItem {
+                id: r.get(0)?,
+                batch_id: r.get(1)?,
+                file_path: r.get(2)?,
+                file_name: r.get(3)?,
+                status: r.get(4)?,
+                frame_index: r.get(5)?,
+                timestamp_secs: r.get(6)?,
+                width: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+                height: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                sharpness_score: r.get(9)?,
+                dhash: r.get(10)?,
+                quality_note: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })
+        .map_err(|e| format!("读取保留图片失败: {e}"))?;
     Ok(rows.flatten().collect())
 }
 
@@ -726,87 +1179,509 @@ pub fn batch_update_media_status(
     Ok(())
 }
 
-pub fn collect_keep_images_for_colmap(project_dir: &Path) -> Result<(PathBuf, usize), String> {
-    let colmap_images = project_dir.join("reconstruction/colmap/images");
-    if colmap_images.exists() {
-        let _ = std::fs::remove_dir_all(&colmap_images);
-    }
-    std::fs::create_dir_all(&colmap_images)
-        .map_err(|e| format!("创建 COLMAP 图像目录失败: {e}"))?;
+fn compute_sharpness_and_dhash(path: &Path) -> Option<(u32, u32, f64, u64)> {
+    let img = image::open(path).ok()?;
+    let w = img.width();
+    let h = img.height();
+    let gray = img.to_luma8();
 
-    let conn = open_project_db(project_dir)?;
-    let mut stmt = conn
-        .prepare("SELECT batch_id, file_path, file_name FROM media_items WHERE status = 'keep' ORDER BY batch_id ASC, file_name ASC")
-        .map_err(|e| format!("查询已保留图片失败: {e}"))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|e| format!("读取已保留图片失败: {e}"))?;
+    // Downscale to max 256px on long edge for consistent Laplacian variance across resolutions
+    let scale_w = if w > 256 { 256 } else { w.max(8) };
+    let scale_h = ((h as f64 * scale_w as f64) / (w.max(1) as f64)).round().max(8.0) as u32;
+    let resized = image::imageops::resize(&gray, scale_w, scale_h, image::imageops::FilterType::Triangle);
 
-    let mut count = 0usize;
-    for row in rows.flatten() {
-        let src = PathBuf::from(&row.1);
-        if !src.is_file() {
-            continue;
+    let rw = resized.width() as usize;
+    let rh = resized.height() as usize;
+    let raw = resized.as_raw();
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut n = 0usize;
+    for y in 1..rh.saturating_sub(1) {
+        for x in 1..rw.saturating_sub(1) {
+            let c = raw[y * rw + x] as f64;
+            let lap = raw[(y - 1) * rw + x] as f64
+                + raw[(y + 1) * rw + x] as f64
+                + raw[y * rw + (x - 1)] as f64
+                + raw[y * rw + (x + 1)] as f64
+                - 4.0 * c;
+            sum += lap;
+            sum_sq += lap * lap;
+            n += 1;
         }
-        let dest = colmap_images.join(format!("{}_{}", row.0, row.2));
-        if std::fs::hard_link(&src, &dest).is_err() {
-            std::fs::copy(&src, &dest).map_err(|e| format!("准备 COLMAP 图像失败: {e}"))?;
-        }
-        count += 1;
     }
+    let var = if n > 0 {
+        let mean = sum / (n as f64);
+        (sum_sq / (n as f64)) - mean * mean
+    } else {
+        0.0
+    };
 
-    if count == 0 {
-        return Err("没有状态为「保留」的图片可用于 COLMAP 重建，请先导入素材或视频抽帧".to_string());
+    // 9x8 dHash for near-duplicate detection
+    let small = image::imageops::resize(&gray, 9, 8, image::imageops::FilterType::Triangle);
+    let sraw = small.as_raw();
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for y in 0..8 {
+        for x in 0..8 {
+            if sraw[y * 9 + x] > sraw[y * 9 + x + 1] {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
     }
-    Ok((colmap_images, count))
+    Some((w, h, var, hash))
 }
 
-pub fn record_recon_run(
+/// Analyze media quality (sharpness + near-duplicates) without auto-deleting low-texture frames.
+/// Only updates diagnostic metadata (`sharpness_score`, `dhash`, `quality_note`) and optionally marks
+/// `blur`/`duplicate` only when `apply_status_tags == true`.
+pub fn analyze_batch_media_quality(
     project_dir: &Path,
-    stage: &str,
+    batch_id: &str,
+    apply_status_tags: bool,
+) -> Result<MediaQualitySummary, String> {
+    let items = list_batch_media(&project_dir.to_string_lossy(), batch_id)?;
+    let mut scores = Vec::new();
+    let mut computed = Vec::with_capacity(items.len());
+
+    for item in &items {
+        let p = Path::new(&item.file_path);
+        if let Some((w, h, sharp, dh)) = compute_sharpness_and_dhash(p) {
+            scores.push(sharp);
+            computed.push((item.id, Some((w, h, sharp, dh))));
+        } else {
+            computed.push((item.id, None));
+        }
+    }
+
+    let mut sorted_scores = scores.clone();
+    sorted_scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = if sorted_scores.is_empty() {
+        100.0
+    } else {
+        sorted_scores[sorted_scores.len() / 2]
+    };
+    let blur_threshold = (median * 0.35).max(12.0);
+
+    let mut conn = open_project_db(project_dir)?;
+    let tx = conn.transaction().map_err(|e| format!("开启质检事务失败: {e}"))?;
+    let mut prev_keep_dhash: Option<u64> = None;
+    let mut blur_count = 0usize;
+    let mut duplicate_count = 0usize;
+    let mut low_texture_count = 0usize;
+
+    for (idx, (id, info_opt)) in computed.iter().enumerate() {
+        if let Some((w, h, sharp, dh)) = info_opt {
+            let is_blur = *sharp < blur_threshold;
+            let is_dup = prev_keep_dhash
+                .map(|prev| (prev ^ *dh).count_ones() <= 4)
+                .unwrap_or(false);
+            let is_low_tex = *sharp < 30.0 && !is_blur;
+
+            let note = if is_dup {
+                duplicate_count += 1;
+                Some("近似重复帧 (建议抽稀)".to_string())
+            } else if is_blur {
+                blur_count += 1;
+                Some("清晰度偏低/可能模糊或弱纹理，请人工复核".to_string())
+            } else if is_low_tex {
+                low_texture_count += 1;
+                Some("弱纹理区域风险提示".to_string())
+            } else {
+                None
+            };
+
+            if !is_dup {
+                prev_keep_dhash = Some(*dh);
+            }
+
+            let dhash_hex = format!("{:016x}", dh);
+            tx.execute(
+                "UPDATE media_items SET width = ?1, height = ?2, sharpness_score = ?3, dhash = ?4, quality_note = ?5 WHERE id = ?6",
+                params![*w as i64, *h as i64, sharp, dhash_hex, note, id],
+            )
+            .map_err(|e| format!("更新图片质检指标失败: {e}"))?;
+
+            if apply_status_tags && items[idx].status == "keep" {
+                if is_dup {
+                    let _ = tx.execute(
+                        "UPDATE media_items SET status = 'duplicate' WHERE id = ?1",
+                        params![id],
+                    );
+                } else if is_blur {
+                    let _ = tx.execute(
+                        "UPDATE media_items SET status = 'blur' WHERE id = ?1",
+                        params![id],
+                    );
+                }
+            }
+        }
+    }
+
+    tx.commit().map_err(|e| format!("提交质检更新失败: {e}"))?;
+    Ok(MediaQualitySummary {
+        batch_id: batch_id.to_string(),
+        analyzed_count: items.len(),
+        blur_count,
+        duplicate_count,
+        low_texture_warning_count: low_texture_count,
+        sharpness_threshold: blur_threshold,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyframeCandidate {
+    pub media_id: i64,
+    pub batch_id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub frame_index: Option<i64>,
+    pub timestamp_secs: Option<f64>,
+    pub sharpness_score: Option<f64>,
+    pub low_texture_warning: bool,
+    pub reason: String,
+}
+
+/// Select VGGT keyframe candidates using uniform temporal sampling per batch + sharpness/near-duplicate
+/// filtering, without mutating original `media_items` keep status.
+pub fn preview_vggt_keyframes(
+    project_dir: &Path,
+    max_frames: usize,
+    selected_media_ids: Option<&[i64]>,
+) -> Result<Vec<KeyframeCandidate>, String> {
+    let mut keep_items = list_all_keep_media(project_dir)?;
+    if let Some(ids) = selected_media_ids {
+        let id_set: HashSet<i64> = ids.iter().copied().collect();
+        keep_items.retain(|m| id_set.contains(&m.id));
+    }
+    if keep_items.is_empty() {
+        return Err("没有状态为「保留」的图片可用于重建".to_string());
+    }
+
+    let budget = max_frames.max(2);
+    if keep_items.len() <= budget {
+        return Ok(keep_items
+            .into_iter()
+            .map(|m| {
+                let low_tex = m.sharpness_score.map(|s| s < 30.0).unwrap_or(false);
+                KeyframeCandidate {
+                    media_id: m.id,
+                    batch_id: m.batch_id,
+                    file_name: m.file_name,
+                    file_path: m.file_path,
+                    frame_index: m.frame_index,
+                    timestamp_secs: m.timestamp_secs,
+                    sharpness_score: m.sharpness_score,
+                    low_texture_warning: low_tex,
+                    reason: if low_tex {
+                        "全量保留（提示：局部弱纹理）".to_string()
+                    } else {
+                        "全量保留".to_string()
+                    },
+                }
+            })
+            .collect());
+    }
+
+    // Group by batch_id in order, allocate budget proportionally, sample uniform windows and pick sharpest non-duplicate inside each window
+    let mut by_batch: Vec<(String, Vec<MediaItem>)> = Vec::new();
+    for m in keep_items {
+        if let Some((_, list)) = by_batch.iter_mut().find(|(b, _)| *b == m.batch_id) {
+            list.push(m);
+        } else {
+            by_batch.push((m.batch_id.clone(), vec![m]));
+        }
+    }
+
+    let total_len: usize = by_batch.iter().map(|(_, l)| l.len()).sum();
+    let mut out = Vec::with_capacity(budget);
+    for (_batch_id, list) in by_batch {
+        let quota = ((list.len() as f64 / total_len as f64) * budget as f64)
+            .round()
+            .max(1.0) as usize;
+        let quota = quota.min(list.len());
+        let mut last_dhash: Option<u64> = None;
+
+        for slot in 0..quota {
+            let start = (slot * list.len()) / quota;
+            let end = (((slot + 1) * list.len()) / quota).max(start + 1).min(list.len());
+            let mut best_idx = start;
+            let mut best_score = f64::NEG_INFINITY;
+
+            for i in start..end {
+                let item = &list[i];
+                let sharp = item.sharpness_score.unwrap_or(50.0);
+                let dh_opt = item
+                    .dhash
+                    .as_deref()
+                    .and_then(|s| u64::from_str_radix(s, 16).ok());
+                let dup_penalty = match (last_dhash, dh_opt) {
+                    (Some(p), Some(cur)) if (p ^ cur).count_ones() <= 4 => 0.2,
+                    _ => 1.0,
+                };
+                let adj = sharp * dup_penalty;
+                if adj > best_score {
+                    best_score = adj;
+                    best_idx = i;
+                }
+            }
+
+            let chosen = &list[best_idx];
+            if let Some(cur) = chosen
+                .dhash
+                .as_deref()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            {
+                last_dhash = Some(cur);
+            }
+            let low_tex = chosen.sharpness_score.map(|s| s < 30.0).unwrap_or(false);
+            out.push(KeyframeCandidate {
+                media_id: chosen.id,
+                batch_id: chosen.batch_id.clone(),
+                file_name: chosen.file_name.clone(),
+                file_path: chosen.file_path.clone(),
+                frame_index: chosen.frame_index,
+                timestamp_secs: chosen.timestamp_secs,
+                sharpness_score: chosen.sharpness_score,
+                low_texture_warning: low_tex,
+                reason: if low_tex {
+                    "时序均匀采样窗口优选（低纹理风险保留）".to_string()
+                } else {
+                    "时序均匀采样 + 清晰度优选".to_string()
+                },
+            });
+        }
+    }
+
+    if out.len() > budget {
+        out.truncate(budget);
+    }
+    Ok(out)
+}
+
+/// Materialize selected/keep images into `target_images_dir` with deterministic unique filenames & stems,
+/// returning a complete `InputManifest` recording every source mapping.
+pub fn materialize_keep_images_to_dir(
+    project_dir: &Path,
+    run_id: &str,
+    target_images_dir: &Path,
+    selected_media_ids: Option<&[i64]>,
+) -> Result<InputManifest, String> {
+    if target_images_dir.exists() {
+        let _ = std::fs::remove_dir_all(target_images_dir);
+    }
+    std::fs::create_dir_all(target_images_dir)
+        .map_err(|e| format!("创建目标图像目录失败: {e}"))?;
+
+    let mut items = list_all_keep_media(project_dir)?;
+    if let Some(ids) = selected_media_ids {
+        let id_set: HashSet<i64> = ids.iter().copied().collect();
+        items.retain(|m| id_set.contains(&m.id));
+    }
+
+    // Filter to existing files on disk
+    items.retain(|m| Path::new(&m.file_path).is_file());
+    if items.is_empty() {
+        return Err("没有状态为「保留」且存在的图片可用于几何重建，请先导入素材或视频抽帧".to_string());
+    }
+
+    let name_tuples: Vec<(i64, String, String)> = items
+        .iter()
+        .map(|m| (m.id, m.batch_id.clone(), m.file_name.clone()))
+        .collect();
+    let assigned = assign_unique_dataset_filenames(&name_tuples);
+
+    let mut manifest_images = Vec::with_capacity(items.len());
+    for (item, (dataset_file_name, dataset_stem)) in items.into_iter().zip(assigned.into_iter()) {
+        let src = PathBuf::from(&item.file_path);
+        let dest = target_images_dir.join(&dataset_file_name);
+        if std::fs::hard_link(&src, &dest).is_err() {
+            std::fs::copy(&src, &dest).map_err(|e| format!("物化输入图片失败: {e}"))?;
+        }
+        let (width, height) = image::image_dimensions(&dest)
+            .map_err(|e| format!("读取图片尺寸失败 ({}): {e}", dest.display()))?;
+        let file_sha = sha256_file(&dest)?;
+
+        manifest_images.push(InputManifestImage {
+            media_id: item.id,
+            batch_id: item.batch_id,
+            original_file_name: item.file_name,
+            dataset_file_name,
+            dataset_stem,
+            source_path: item.file_path,
+            frame_index: item.frame_index,
+            timestamp_secs: item.timestamp_secs,
+            width,
+            height,
+            sha256: file_sha,
+            sharpness_score: item.sharpness_score,
+            dhash: item.dhash,
+        });
+    }
+
+    let mut hash_input = String::new();
+    for img in &manifest_images {
+        hash_input.push_str(&format!("{}:{}:{}\n", img.media_id, img.dataset_file_name, img.sha256));
+    }
+    let manifest_sha256 = sha256_bytes(hash_input.as_bytes());
+
+    Ok(InputManifest {
+        schema_version: 1,
+        run_id: run_id.to_string(),
+        created_at: now_iso(),
+        image_count: manifest_images.len(),
+        manifest_sha256,
+        images: manifest_images,
+    })
+}
+
+pub fn allocate_next_geometry_run(
+    project_dir: &Path,
+    engine: &str,
+    config_json: Option<&str>,
+    input_hash: Option<&str>,
+) -> Result<(String, PathBuf), String> {
+    let conn = open_project_db(project_dir)?;
+    let mut num: i64 = conn
+        .query_row("SELECT COUNT(*) FROM recon_runs", [], |r| r.get(0))
+        .unwrap_or(0)
+        + 1;
+    loop {
+        let run_id = format!("geo_{:03}_{}", num, engine);
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM recon_runs WHERE id = ?1",
+                params![&run_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let run_dir = project_dir.join("reconstruction/runs").join(&run_id);
+        if exists == 0 && !run_dir.exists() {
+            std::fs::create_dir_all(run_dir.join("dataset/images"))
+                .map_err(|e| format!("创建重建运行目录失败: {e}"))?;
+            std::fs::create_dir_all(run_dir.join("dataset/sparse"))
+                .map_err(|e| format!("创建重建稀疏目录失败: {e}"))?;
+            std::fs::create_dir_all(run_dir.join("raw"))
+                .map_err(|e| format!("创建重建原始产物目录失败: {e}"))?;
+            std::fs::create_dir_all(run_dir.join("logs"))
+                .map_err(|e| format!("创建重建日志目录失败: {e}"))?;
+
+            let ts = now_iso();
+            conn.execute(
+                "INSERT INTO recon_runs (id, engine, stage, status, image_count, registered_images, point_count, output_dir, config_json, input_hash, is_legacy, created_at, updated_at)
+                 VALUES (?1, ?2, ?2, 'running', 0, 0, 0, ?3, ?4, ?5, 0, ?6, ?6)",
+                params![
+                    run_id,
+                    engine,
+                    run_dir.to_string_lossy().to_string(),
+                    config_json,
+                    input_hash,
+                    ts
+                ],
+            )
+            .map_err(|e| format!("插入几何重建运行记录失败: {e}"))?;
+
+            return Ok((run_id, run_dir));
+        }
+        num += 1;
+    }
+}
+
+pub fn update_geometry_run_status(
+    project_dir: &Path,
+    run_id: &str,
     status: &str,
     image_count: usize,
-    output_dir: &Path,
+    registered_images: usize,
+    point_count: usize,
+    input_hash: Option<&str>,
+    artifact_path: Option<&Path>,
+    quality_json: Option<&str>,
 ) {
     if let Ok(conn) = open_project_db(project_dir) {
-        let num: i64 = conn
-            .query_row("SELECT COUNT(*) FROM recon_runs", [], |r| r.get(0))
-            .unwrap_or(0)
-            + 1;
-        let id = format!("recon_{:03}", num);
+        let art_str = artifact_path.map(|p| p.to_string_lossy().to_string());
         let _ = conn.execute(
-            "INSERT INTO recon_runs (id, stage, status, image_count, output_dir, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "UPDATE recon_runs
+             SET status = ?1, image_count = ?2, registered_images = ?3, point_count = ?4,
+                 input_hash = COALESCE(?5, input_hash),
+                 artifact_path = COALESCE(?6, artifact_path),
+                 quality_json = COALESCE(?7, quality_json),
+                 updated_at = ?8
+             WHERE id = ?9",
             params![
-                id,
-                stage,
                 status,
                 image_count as i64,
-                output_dir.to_string_lossy().to_string(),
-                now_iso()
+                registered_images as i64,
+                point_count as i64,
+                input_hash,
+                art_str,
+                quality_json,
+                now_iso(),
+                run_id
             ],
         );
+        if status == "completed" {
+            let _ = set_project_setting(&conn, "active_geometry_run_id", Some(run_id));
+        }
     }
+}
+
+pub fn get_recon_run(project_dir: &Path, run_id: &str) -> Result<ReconRun, String> {
+    let conn = open_project_db(project_dir)?;
+    conn.query_row(
+        "SELECT id, engine, stage, status, image_count, registered_images, point_count, output_dir,
+                config_json, input_hash, artifact_path, quality_json, is_legacy, created_at, updated_at
+         FROM recon_runs WHERE id = ?1",
+        params![run_id],
+        |r| {
+            Ok(ReconRun {
+                id: r.get(0)?,
+                engine: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "colmap".to_string()),
+                stage: r.get(2)?,
+                status: r.get(3)?,
+                image_count: r.get::<_, i64>(4)? as usize,
+                registered_images: r.get::<_, i64>(5)? as usize,
+                point_count: r.get::<_, i64>(6)? as usize,
+                output_dir: r.get(7)?,
+                config_json: r.get(8)?,
+                input_hash: r.get(9)?,
+                artifact_path: r.get(10)?,
+                quality_json: r.get(11)?,
+                is_legacy: r.get::<_, i64>(12)? != 0,
+                created_at: r.get(13)?,
+                updated_at: r.get(14)?,
+            })
+        },
+    )
+    .map_err(|_| format!("未找到几何重建运行 {run_id}"))
 }
 
 pub fn allocate_next_training_version(project_dir: &Path) -> Result<(String, String, PathBuf, PathBuf), String> {
     let conn = open_project_db(project_dir)?;
-    let num: i64 = conn
+    let mut num: i64 = conn
         .query_row("SELECT COUNT(*) FROM model_versions", [], |r| r.get(0))
         .unwrap_or(0)
         + 1;
-    let version_id = format!("version_{:03}", num);
-    let version_name = format!("V{}", num);
-    let run_dir = project_dir.join("training").join(format!("run_{:03}", num));
-    let model_dir = project_dir.join("models").join(&version_id);
-    std::fs::create_dir_all(&run_dir).map_err(|e| format!("创建训练目录失败: {e}"))?;
-    std::fs::create_dir_all(&model_dir).map_err(|e| format!("创建模型版本目录失败: {e}"))?;
-    Ok((version_id, version_name, run_dir, model_dir))
+    loop {
+        let version_id = format!("version_{:03}", num);
+        let version_name = format!("V{}", num);
+        let exists_db: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_versions WHERE id = ?1",
+                params![&version_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let model_dir = project_dir.join("models").join(&version_id);
+        let run_dir = project_dir.join("training").join(format!("run_{:03}", num));
+        if exists_db == 0 && !model_dir.exists() {
+            std::fs::create_dir_all(&run_dir).map_err(|e| format!("创建训练目录失败: {e}"))?;
+            std::fs::create_dir_all(&model_dir).map_err(|e| format!("创建模型版本目录失败: {e}"))?;
+            return Ok((version_id, version_name, run_dir, model_dir));
+        }
+        num += 1;
+    }
 }
 
 pub fn allocate_next_processed_version(
@@ -852,11 +1727,15 @@ pub fn register_model_version(
     ply_path: &Path,
     total_steps: u64,
     final_loss: Option<f64>,
+    geometry_run_id: Option<&str>,
+    mask_set_id: Option<&str>,
+    dataset_summary_json: Option<&str>,
+    tool_versions_json: Option<&str>,
 ) -> Result<(), String> {
     let conn = open_project_db(project_dir)?;
     conn.execute(
-        "INSERT INTO model_versions (id, name, engine, run_dir, ply_path, total_steps, final_loss, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO model_versions (id, name, engine, run_dir, ply_path, total_steps, final_loss, geometry_run_id, mask_set_id, dataset_summary_json, tool_versions_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             version_id,
             version_name,
@@ -865,9 +1744,110 @@ pub fn register_model_version(
             ply_path.to_string_lossy().to_string(),
             total_steps as i64,
             final_loss,
+            geometry_run_id,
+            mask_set_id,
+            dataset_summary_json,
+            tool_versions_json,
             now_iso()
         ],
     )
     .map_err(|e| format!("注册模型版本失败: {e}"))?;
     Ok(())
+}
+
+pub fn register_mask_set_record(project_dir: &Path, mask_set: &MaskSet) -> Result<(), String> {
+    let conn = open_project_db(project_dir)?;
+    conn.execute(
+        "INSERT INTO mask_sets (id, name, source_type, geometry_run_id, invert_polarity, mask_dir, manifest_path, manifest_hash, covered_count, total_count, tool_info_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            mask_set.id,
+            mask_set.name,
+            mask_set.source_type,
+            mask_set.geometry_run_id,
+            if mask_set.invert_polarity { 1i64 } else { 0i64 },
+            mask_set.mask_dir,
+            mask_set.manifest_path,
+            mask_set.manifest_hash,
+            mask_set.covered_count as i64,
+            mask_set.total_count as i64,
+            mask_set.tool_info_json,
+            mask_set.created_at
+        ],
+    )
+    .map_err(|e| format!("注册 Mask 集合失败: {e}"))?;
+    set_project_setting(&conn, "active_mask_set_id", Some(&mask_set.id))?;
+    Ok(())
+}
+
+pub fn get_mask_set(project_dir: &Path, mask_set_id: &str) -> Result<MaskSet, String> {
+    let conn = open_project_db(project_dir)?;
+    conn.query_row(
+        "SELECT id, name, source_type, geometry_run_id, invert_polarity, mask_dir, manifest_path,
+                manifest_hash, covered_count, total_count, tool_info_json, created_at
+         FROM mask_sets WHERE id = ?1",
+        params![mask_set_id],
+        |r| {
+            Ok(MaskSet {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                source_type: r.get(2)?,
+                geometry_run_id: r.get(3)?,
+                invert_polarity: r.get::<_, i64>(4)? != 0,
+                mask_dir: r.get(5)?,
+                manifest_path: r.get(6)?,
+                manifest_hash: r.get(7)?,
+                covered_count: r.get::<_, i64>(8)? as usize,
+                total_count: r.get::<_, i64>(9)? as usize,
+                tool_info_json: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        },
+    )
+    .map_err(|_| format!("未找到 Mask 集合 {mask_set_id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_db_migration_idempotent_and_legacy_registration() {
+        let base = std::env::temp_dir().join(format!("3dgs_store_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("reconstruction/colmap/sparse/0")).unwrap();
+        std::fs::create_dir_all(base.join("reconstruction/colmap/images")).unwrap();
+
+        // Simulate legacy project.db with v1 schema only
+        {
+            let conn = Connection::open(base.join("project.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE batches (id TEXT PRIMARY KEY, name TEXT, source_type TEXT, import_mode TEXT, source_path TEXT, local_path TEXT, extracted_dir TEXT, created_at TEXT);
+                 CREATE TABLE media_items (id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT, file_path TEXT, file_name TEXT, status TEXT, created_at TEXT);
+                 CREATE TABLE recon_runs (id TEXT PRIMARY KEY, stage TEXT, status TEXT, image_count INTEGER, output_dir TEXT, created_at TEXT);
+                 CREATE TABLE model_versions (id TEXT PRIMARY KEY, name TEXT, engine TEXT, run_dir TEXT, ply_path TEXT, total_steps INTEGER, final_loss REAL, created_at TEXT);
+                 INSERT INTO model_versions VALUES ('version_001', 'V1', 'brush', 'r1', 'p1.ply', 7000, NULL, '2026-11-30 00:00:00');",
+            )
+            .unwrap();
+        }
+        // Write minimal legacy cameras.txt so has_colmap_result is true
+        std::fs::write(
+            base.join("reconstruction/colmap/sparse/0/cameras.txt"),
+            "1 PINHOLE 16 12 10 10 8 6\n",
+        )
+        .unwrap();
+
+        // Run open_studio_project twice -> idempotent!
+        let d1 = open_studio_project(&base.to_string_lossy()).unwrap();
+        let d2 = open_studio_project(&base.to_string_lossy()).unwrap();
+        assert_eq!(d1.recon_runs.len(), 1);
+        assert_eq!(d2.recon_runs.len(), 1);
+        assert_eq!(d2.recon_runs[0].id, "legacy_colmap");
+        assert!(d2.recon_runs[0].is_legacy);
+        assert_eq!(d2.active_geometry_run_id.as_deref(), Some("legacy_colmap"));
+        // Old model version keeps NULL geometry_run_id (never guessed!)
+        assert_eq!(d2.model_versions[0].geometry_run_id, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

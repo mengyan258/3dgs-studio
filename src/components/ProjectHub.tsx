@@ -187,7 +187,7 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
                   : "工具链未完整配置（点击一键自动下载）"}
               </div>
               <div style={{ fontSize: 11, color: "#94a3b8" }}>
-                支持纯原生 Rust + WebGPU，无需 Python / Conda 环境
+                基础流程无需 Python；若启用 VGGT / SAM 2 可在设置中探测独立 AI 环境
               </div>
             </div>
           </div>
@@ -239,8 +239,8 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
                   <div className="project-tile-stats">
                     <span>批次: {p.batchCount}</span>
                     <span>保留图片: {p.keepImageCount}</span>
-                    <span className={p.hasColmap ? "tag-ok" : "tag-dim"}>
-                      {p.hasColmap ? "已建图" : "未建图"}
+                    <span className={p.hasGeometry || p.hasColmap ? "tag-ok" : "tag-dim"}>
+                      {p.hasGeometry || p.hasColmap ? "已建图" : "未建图"}
                     </span>
                     <span className={p.modelCount > 0 ? "tag-ok" : "tag-dim"}>
                       模型版本: {p.modelCount}

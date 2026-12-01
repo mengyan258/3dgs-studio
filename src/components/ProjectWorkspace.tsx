@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
+  AlertTriangle,
   Box,
   Camera,
   CheckCircle2,
@@ -22,14 +23,21 @@ import {
   Plus,
   RefreshCw,
   Scissors,
+  ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
 } from "lucide-react";
 import {
+  AiEnvReport,
   AssetBatch,
   ColmapProgressPayload,
   ColmapSparseSnapshot,
+  GeometryProgressPayload,
+  GeometryQualityReport,
+  KeyframeCandidate,
   MediaItem,
+  MediaQualitySummary,
   MetricPoint,
   ProcessLogPayload,
   ProcessStatusPayload,
@@ -41,6 +49,7 @@ import {
 } from "../types";
 import { HelpTip } from "./HelpTip";
 import { LossChart } from "./LossChart";
+import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
 import { ProcessTab } from "../utils/hashRouter";
 
@@ -60,12 +69,15 @@ const TrainLiveViewport = lazy(() =>
 interface ProjectWorkspaceProps {
   project: ProjectDetail;
   toolchain: ToolchainInfo | null;
+  aiEnv: AiEnvReport | null;
   staticPort: number | null;
   runningStage: string | null;
+  runningEngine: string | null;
   statusText: string;
   logs: ProcessLogPayload[];
   progress: TrainProgressPayload | null;
   colmapProgress: ColmapProgressPayload | null;
+  geometryProgress: GeometryProgressPayload | null;
   colmapSnapshot: ColmapSparseSnapshot | null;
   trainSnapshot: TrainSnapshotPayload | null;
   lastProcessStatus: ProcessStatusPayload | null;
@@ -78,7 +90,10 @@ interface ProjectWorkspaceProps {
   onProcessTabChange: (tab: ProcessTab) => void;
   activeModelPath: string;
   onModelPathChange: (path: string) => void;
+  onSelectGeometrySnapshot: (snap: ColmapSparseSnapshot | null) => void;
   onRefreshProject: () => void;
+  onOpenToolsModal: () => void;
+  onStopProcess: () => void;
   onClearLogs: () => void;
   onSystemLog: (msg: string) => void;
   onResetMetrics: () => void;
@@ -88,22 +103,26 @@ interface ProjectWorkspaceProps {
 const MODULES: { id: WorkspaceModule; code: string; label: string; icon: React.ReactNode }[] = [
   { id: "overview", code: "01", label: "项目概览", icon: <LayoutDashboard size={16} /> },
   { id: "assets", code: "02", label: "素材管理", icon: <ImageIcon size={16} /> },
-  { id: "colmap", code: "03", label: "相机位姿重建", icon: <Camera size={16} /> },
-  { id: "train", code: "04", label: "3DGS 模型训练", icon: <Cpu size={16} /> },
-  { id: "scene", code: "05", label: "三维场景", icon: <Box size={16} /> },
-  { id: "process", code: "06", label: "模型处理", icon: <Scissors size={16} /> },
-  { id: "export", code: "07", label: "导出与发布", icon: <Download size={16} /> },
+  { id: "colmap", code: "03", label: "几何重建", icon: <Camera size={16} /> },
+  { id: "masks", code: "04", label: "Mask 遮罩", icon: <ShieldCheck size={16} /> },
+  { id: "train", code: "05", label: "3DGS 模型训练", icon: <Cpu size={16} /> },
+  { id: "scene", code: "06", label: "三维场景", icon: <Box size={16} /> },
+  { id: "process", code: "07", label: "模型处理", icon: <Scissors size={16} /> },
+  { id: "export", code: "08", label: "导出与发布", icon: <Download size={16} /> },
 ];
 
 export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   project,
   toolchain,
+  aiEnv,
   staticPort,
   runningStage,
+  runningEngine,
   statusText,
   logs,
   progress,
   colmapProgress,
+  geometryProgress,
   colmapSnapshot,
   trainSnapshot,
   lastProcessStatus,
@@ -116,7 +135,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   onProcessTabChange,
   activeModelPath,
   onModelPathChange,
+  onSelectGeometrySnapshot,
   onRefreshProject,
+  onOpenToolsModal,
+  onStopProcess,
   onClearLogs,
   onSystemLog,
   onResetMetrics,
@@ -133,18 +155,58 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [thumbSize, setThumbSize] = useState<"sm" | "md" | "lg">("md");
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
-  // COLMAP config
+  // Asset quality diagnostics
+  const [qualitySummary, setQualitySummary] = useState<MediaQualitySummary | null>(null);
+  const [analyzingQuality, setAnalyzingQuality] = useState(false);
+
+  // Geometry reconstruction config (COLMAP vs VGGT)
+  const [geoEngine, setGeoEngine] = useState<"colmap" | "vggt">("colmap");
   const [cameraType, setCameraType] = useState("perspective");
   const [matcherType, setMatcherType] = useState("sequential");
   const [useGpuColmap, setUseGpuColmap] = useState(true);
 
-  // Brush training config
+  const [vggtMaxFrames, setVggtMaxFrames] = useState<number>(
+    aiEnv?.recommendedMaxFrames ?? 24
+  );
+  const [vggtUseBa, setVggtUseBa] = useState(false);
+  const [vggtSaveDepth, setVggtSaveDepth] = useState(false);
+  const [showVggtAdvanced, setShowVggtAdvanced] = useState(false);
+  const [vggtSeed, setVggtSeed] = useState(42);
+  const [vggtConfThres, setVggtConfThres] = useState(5.0);
+  const [vggtMaxPoints, setVggtMaxPoints] = useState(100000);
+  const [vggtMaxReprojErr, setVggtMaxReprojErr] = useState(8.0);
+  const [vggtVisThresh, setVggtVisThresh] = useState(0.2);
+  const [vggtSharedCam, setVggtSharedCam] = useState(false);
+  const [keyframePreview, setKeyframePreview] = useState<KeyframeCandidate[] | null>(null);
+  const [keyframeEnabledIds, setKeyframeEnabledIds] = useState<Set<number>>(new Set());
+  const [inspectedRunId, setInspectedRunId] = useState<string>(
+    project.activeGeometryRunId || ""
+  );
+
+  // Brush training config + decoupled inputs
+  const [trainGeoRunId, setTrainGeoRunId] = useState<string>(
+    project.activeGeometryRunId || ""
+  );
+  const [trainUseMasks, setTrainUseMasks] = useState<boolean>(
+    Boolean(project.activeMaskSetId)
+  );
+  const [trainMaskSetId, setTrainMaskSetId] = useState<string>(
+    project.activeMaskSetId || ""
+  );
+  const [trainErrorHint, setTrainErrorHint] = useState<string | null>(null);
   const [maxIterations, setMaxIterations] = useState(30000);
   const [exportEvery, setExportEvery] = useState(1000);
   const [maxResolution, setMaxResolution] = useState(1920);
   const [maxSplats, setMaxSplats] = useState(10000000);
   const [withViewer, setWithViewer] = useState(false);
   const [extraArgs, setExtraArgs] = useState("");
+
+  // Historical model manual geometry binding
+  const [bindGeoChoices, setBindGeoChoices] = useState<Record<string, string>>({});
+  const [sceneBoundSnapshot, setSceneBoundSnapshot] = useState<ColmapSparseSnapshot | null>(
+    colmapSnapshot
+  );
+  const [sceneGeoNote, setSceneGeoNote] = useState<string | null>(null);
 
   // Export state
   const [exportVersionPath, setExportVersionPath] = useState("");
@@ -434,13 +496,105 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     }
   }, [lastProcessStatus, autoCollapseLogs]);
 
+  useEffect(() => {
+    if (project.activeGeometryRunId) {
+      setTrainGeoRunId(project.activeGeometryRunId);
+      setInspectedRunId((prev) => prev || project.activeGeometryRunId || "");
+    }
+  }, [project.activeGeometryRunId]);
+
+  useEffect(() => {
+    if (project.activeMaskSetId) {
+      setTrainMaskSetId(project.activeMaskSetId);
+      setTrainUseMasks(true);
+    }
+  }, [project.activeMaskSetId]);
+
+  useEffect(() => {
+    if (aiEnv?.recommendedMaxFrames) {
+      setVggtMaxFrames((prev) => (prev === 24 ? aiEnv.recommendedMaxFrames : prev));
+    }
+  }, [aiEnv?.recommendedMaxFrames]);
+
+  // Load bound geometry snapshot strictly for active model in 06 Scene
+  useEffect(() => {
+    if (activeModule !== "scene") return;
+    const resolvedModelPath =
+      activeModelPath ||
+      project.summary.latestPly ||
+      project.modelVersions[0]?.plyPath ||
+      "";
+    if (!resolvedModelPath) {
+      setSceneBoundSnapshot(colmapSnapshot);
+      setSceneGeoNote(null);
+      return;
+    }
+    const ver = project.modelVersions.find((v) => v.plyPath === resolvedModelPath);
+    if (!ver) {
+      setSceneBoundSnapshot(colmapSnapshot);
+      setSceneGeoNote(null);
+      return;
+    }
+    if (!ver.geometryRunId) {
+      setSceneBoundSnapshot(null);
+      setSceneGeoNote("来源未记录（历史模型未绑定几何版本，请在概览页手动关联）");
+      return;
+    }
+    setSceneGeoNote(`已绑定几何版本: ${ver.geometryRunId}`);
+    invoke<ColmapSparseSnapshot>("get_geometry_sparse_data", {
+      projectDir: project.summary.projectDir,
+      runId: ver.geometryRunId,
+      modelPlyPath: null,
+    })
+      .then(setSceneBoundSnapshot)
+      .catch(() => setSceneBoundSnapshot(null));
+  }, [activeModule, activeModelPath, project.modelVersions, project.summary.latestPly, project.summary.projectDir, colmapSnapshot]);
+
+  const handleAnalyzeBatchQuality = async (applyStatusTags: boolean) => {
+    if (!selectedBatchId) return;
+    setAnalyzingQuality(true);
+    try {
+      const res = await invoke<MediaQualitySummary>("analyze_batch_quality_cmd", {
+        projectDir: project.summary.projectDir,
+        batchId: selectedBatchId,
+        applyStatusTags,
+      });
+      setQualitySummary(res);
+      await loadBatchMedia(selectedBatchId);
+      onRefreshProject();
+      onSystemLog(
+        `[Assets] 质检完成 (${res.batchId}): 疑似模糊 ${res.blurCount} 张, 近似重复 ${res.duplicateCount} 张, 低纹理提示 ${res.lowTextureWarningCount} 张`
+      );
+    } catch (err) {
+      onSystemLog(`[Assets Quality Error] ${String(err)}`);
+    } finally {
+      setAnalyzingQuality(false);
+    }
+  };
+
+  const handlePreviewVggtKeyframes = async () => {
+    try {
+      const list = await invoke<KeyframeCandidate[]>("preview_vggt_keyframes_cmd", {
+        projectDir: project.summary.projectDir,
+        maxFrames: vggtMaxFrames,
+        selectedMediaIds: null,
+      });
+      setKeyframePreview(list);
+      setKeyframeEnabledIds(new Set(list.map((c) => c.mediaId)));
+    } catch (err) {
+      onSystemLog(`[VGGT Keyframes Error] ${String(err)}`);
+    }
+  };
+
   const handleRunColmap = async () => {
     onResetColmap();
     setConsoleCollapsed(false);
     try {
-      await invoke("start_colmap_sfm", {
+      await invoke("start_geometry_reconstruction", {
         req: {
           projectDir: project.summary.projectDir,
+          engine: "colmap",
+          selectedMediaIds: null,
           cameraType,
           matcherType,
           useGpuColmap,
@@ -451,13 +605,98 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     }
   };
 
+  const handleRunVggt = async (overrideMaxFrames?: number) => {
+    onResetColmap();
+    setConsoleCollapsed(false);
+    const maxF = overrideMaxFrames ?? vggtMaxFrames;
+    const selectedIds =
+      keyframePreview && keyframeEnabledIds.size > 0 && !overrideMaxFrames
+        ? Array.from(keyframeEnabledIds)
+        : null;
+    try {
+      await invoke("start_geometry_reconstruction", {
+        req: {
+          projectDir: project.summary.projectDir,
+          engine: "vggt",
+          selectedMediaIds: selectedIds,
+          useBa: vggtUseBa,
+          maxFrames: maxF,
+          seed: vggtSeed,
+          confThres: vggtConfThres,
+          maxPoints: vggtMaxPoints,
+          maxReprojError: vggtMaxReprojErr,
+          visThresh: vggtVisThresh,
+          sharedCamera: vggtSharedCam,
+          saveDepthDiag: vggtSaveDepth,
+        },
+      });
+    } catch (err) {
+      onSystemLog(`[VGGT Error] ${String(err)}`);
+    }
+  };
+
+  const handleSetActiveGeometryRun = async (runId: string) => {
+    try {
+      await invoke("set_active_geometry_run_cmd", {
+        projectDir: project.summary.projectDir,
+        runId,
+      });
+      setInspectedRunId(runId);
+      setTrainGeoRunId(runId);
+      const snap = await invoke<ColmapSparseSnapshot>("get_geometry_sparse_data", {
+        projectDir: project.summary.projectDir,
+        runId,
+        modelPlyPath: null,
+      });
+      onSelectGeometrySnapshot(snap);
+      onRefreshProject();
+      onSystemLog(`[Geometry] 已将 ${runId} 设为当前训练输入`);
+    } catch (err) {
+      onSystemLog(`[Geometry Error] ${String(err)}`);
+    }
+  };
+
+  const handleInspectGeometryRun = async (runId: string) => {
+    setInspectedRunId(runId);
+    try {
+      const snap = await invoke<ColmapSparseSnapshot>("get_geometry_sparse_data", {
+        projectDir: project.summary.projectDir,
+        runId,
+        modelPlyPath: null,
+      });
+      onSelectGeometrySnapshot(snap);
+    } catch (err) {
+      onSystemLog(`[Geometry Preview] ${String(err)}`);
+    }
+  };
+
+  const handleBindModelGeo = async (modelId: string) => {
+    const geoId = bindGeoChoices[modelId];
+    if (!geoId) return;
+    try {
+      await invoke("bind_model_geometry_run_cmd", {
+        projectDir: project.summary.projectDir,
+        modelId,
+        geometryRunId: geoId,
+      });
+      onRefreshProject();
+      onSystemLog(`[Provenance] 已将模型 ${modelId} 关联到几何版本 ${geoId}`);
+    } catch (err) {
+      onSystemLog(`[Provenance Error] ${String(err)}`);
+    }
+  };
+
   const handleRunTrain = async () => {
     onResetMetrics();
+    setTrainErrorHint(null);
     try {
       await invoke("start_train", {
         req: {
           projectDir: project.summary.projectDir,
           engine: "brush",
+          geometryRunId: trainGeoRunId || null,
+          maskSetId: trainUseMasks && trainMaskSetId ? trainMaskSetId : null,
+          useMasks: trainUseMasks,
           maxIterations,
           maxResolution: maxResolution > 0 ? maxResolution : null,
           maxSplats: maxSplats > 0 ? maxSplats : null,
@@ -467,7 +706,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         },
       });
     } catch (err) {
-      onSystemLog(`[Train Error] ${String(err)}`);
+      const msg = String(err);
+      setTrainErrorHint(msg);
+      onSystemLog(`[Train Error] ${msg}`);
     }
   };
 
@@ -525,7 +766,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         <div className="ws-nav-summary">
           <div>素材批次: {project.summary.batchCount}</div>
           <div>保留图片: {project.summary.keepImageCount}</div>
-          <div>COLMAP: {project.summary.hasColmap ? "已完成" : "未建图"}</div>
+          <div>几何输入: {project.activeGeometryRunId || (project.summary.hasGeometry ? "已就绪" : "未建图")}</div>
+          <div>Mask: {project.activeMaskSetId || "未启用"}</div>
           <div>模型版本: {project.summary.modelCount}</div>
         </div>
       </nav>
@@ -552,9 +794,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 <strong className="stat-val">{project.summary.keepImageCount}</strong>
               </div>
               <div className="stat-card">
-                <span className="stat-label">COLMAP 位姿资产</span>
-                <strong className="stat-val">
-                  {project.summary.hasColmap ? "已就绪" : "待重建"}
+                <span className="stat-label">当前几何版本</span>
+                <strong className="stat-val" style={{ fontSize: 15 }}>
+                  {project.activeGeometryRunId || (project.summary.hasGeometry ? "已就绪" : "待重建")}
                 </strong>
               </div>
               <div className="stat-card">
@@ -569,22 +811,26 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 <div className="pipeline-steps">
                   <button className="step-btn" onClick={() => setActiveModule("assets")}>
                     <span>2. 素材管理</span>
-                    <small>导入视频/照片、抽帧与筛选</small>
+                    <small>导入视频/照片、抽帧与清晰度筛选</small>
                   </button>
                   <button className="step-btn" onClick={() => setActiveModule("colmap")}>
-                    <span>3. 相机位姿重建</span>
-                    <small>COLMAP 稀疏建图与实时点云生长</small>
+                    <span>3. 几何重建 (COLMAP / VGGT)</span>
+                    <small>传统 SfM 或 AI 几何重建，支持多轮保留与切换</small>
+                  </button>
+                  <button className="step-btn" onClick={() => setActiveModule("masks")}>
+                    <span>4. Mask 遮罩与 SAM 2</span>
+                    <small>导入外部遮罩或 SAM 2 交互分割排除动态对象</small>
                   </button>
                   <button className="step-btn" onClick={() => setActiveModule("train")}>
-                    <span>4. 3DGS 模型训练</span>
-                    <small>Brush 训练与实时 3DGS 预览</small>
+                    <span>5. 3DGS 模型训练</span>
+                    <small>原版 Brush 训练与实时 3DGS 预览</small>
                   </button>
                   <button className="step-btn" onClick={() => setActiveModule("scene")}>
-                    <span>5. 三维场景预览</span>
-                    <small>沉浸漫游、叠加相机视锥与空间测距</small>
+                    <span>6. 三维场景预览</span>
+                    <small>沉浸漫游、绑定几何相机视锥与空间测距</small>
                   </button>
                   <button className="step-btn" onClick={() => setActiveModule("process")}>
-                    <span>6. 模型处理工作台</span>
+                    <span>7. 模型处理工作台</span>
                     <small>框选删伪影、裁剪去噪与姿态校准</small>
                   </button>
                 </div>
@@ -596,24 +842,60 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   <div className="empty-hint">暂无训练完成的模型版本</div>
                 ) : (
                   <div className="version-list">
-                    {project.modelVersions.map((v) => (
-                      <div key={v.id} className="version-row">
-                        <div>
-                          <strong>{v.name}</strong> ({v.engine}) · {v.totalSteps} steps
-                          {v.finalLoss !== null && ` · loss ${v.finalLoss.toFixed(4)}`}
-                          <div className="version-sub">{v.createdAt}</div>
+                    {project.modelVersions.map((v) => {
+                      const completedGeos = project.reconRuns.filter((r) => r.status === "completed");
+                      return (
+                        <div key={v.id} className="version-row" style={{ flexWrap: "wrap", gap: 8 }}>
+                          <div style={{ flex: 1, minWidth: 220 }}>
+                            <strong>{v.name}</strong> ({v.engine}) · {v.totalSteps} steps
+                            {v.finalLoss !== null && ` · loss ${v.finalLoss.toFixed(4)}`}
+                            <div className="version-sub">
+                              {v.createdAt} · 几何:{" "}
+                              {v.geometryRunId ? (
+                                <span style={{ color: "#38bdf8" }}>{v.geometryRunId}</span>
+                              ) : (
+                                <span style={{ color: "#fbbf24" }}>来源未记录</span>
+                              )}
+                              {v.maskSetId && ` · Mask: ${v.maskSetId}`}
+                            </div>
+                            {!v.geometryRunId && completedGeos.length > 0 && (
+                              <div style={{ display: "flex", gap: 4, marginTop: 4, alignItems: "center" }}>
+                                <select
+                                  style={{ fontSize: 11, padding: "2px 6px" }}
+                                  value={bindGeoChoices[v.id] || ""}
+                                  onChange={(e) =>
+                                    setBindGeoChoices((prev) => ({ ...prev, [v.id]: e.target.value }))
+                                  }
+                                >
+                                  <option value="">-- 手动关联几何来源 --</option>
+                                  {completedGeos.map((g) => (
+                                    <option key={g.id} value={g.id}>
+                                      {g.id} ({g.engine})
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  className="mini-btn"
+                                  disabled={!bindGeoChoices[v.id]}
+                                  onClick={() => handleBindModelGeo(v.id)}
+                                >
+                                  关联
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            className="mini-btn"
+                            onClick={() => {
+                              onModelPathChange(v.plyPath);
+                              setActiveModule("scene");
+                            }}
+                          >
+                            在三维场景打开
+                          </button>
                         </div>
-                        <button
-                          className="mini-btn"
-                          onClick={() => {
-                            onModelPathChange(v.plyPath);
-                            setActiveModule("scene");
-                          }}
-                        >
-                          在三维场景打开
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -860,6 +1142,14 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           >
                             隔帧保留 (1/2)
                           </button>
+                          <button
+                            className="mini-btn"
+                            disabled={analyzingQuality}
+                            onClick={() => handleAnalyzeBatchQuality(false)}
+                            title="计算清晰度与近似重复帧（仅提示低纹理/模糊风险，不自动删除图片）"
+                          >
+                            <Sparkles size={12} /> {analyzingQuality ? "检测中..." : "清晰度/去重体检"}
+                          </button>
                           <div className="segmented" style={{ marginLeft: 4 }}>
                             <button
                               className={thumbSize === "sm" ? "active" : ""}
@@ -881,6 +1171,33 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             </button>
                           </div>
                         </div>
+                      </div>
+                    )}
+
+                    {qualitySummary && qualitySummary.batchId === selectedBatch.id && (
+                      <div
+                        style={{
+                          padding: "6px 12px",
+                          fontSize: 12,
+                          background: "rgba(56, 189, 248, 0.08)",
+                          borderBottom: "1px solid #1e293b",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          质检完成 ({qualitySummary.analyzedCount} 张): 疑似模糊 {qualitySummary.blurCount} · 近似重复{" "}
+                          {qualitySummary.duplicateCount} · 低纹理提示 {qualitySummary.lowTextureWarningCount}（不自动删图）
+                        </span>
+                        <button
+                          className="mini-btn"
+                          disabled={analyzingQuality}
+                          onClick={() => handleAnalyzeBatchQuality(true)}
+                        >
+                          将模糊/重复标为排除状态
+                        </button>
                       </div>
                     )}
 
@@ -989,87 +1306,480 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           </div>
         )}
 
-        {/* 03 COLMAP Pose Reconstruction & 04 3DGS Brush Training (Dedicated IDE Layouts) */}
+        {/* 03 Geometry Reconstruction (COLMAP / VGGT) & 05 3DGS Brush Training */}
         {(activeModule === "colmap" || activeModule === "train") && (
           <div className="ws-page ws-workflow-page ws-workflow-ide">
-            <aside className="workflow-sidebar">
+            <aside className="workflow-sidebar" style={{ overflowY: "auto" }}>
               {activeModule === "colmap" ? (
-                <section className="config-card">
-                  <div className="field-row">
-                    <h3>03 · 相机位姿重建 (COLMAP)</h3>
-                    <span className={project.summary.hasColmap ? "tag-ok" : "tag-dim"}>
-                      {project.summary.hasColmap ? "已有位姿资产" : "未重建"}
-                    </span>
-                  </div>
-                  <p className="hub-desc">
-                    自动汇总所有批次中状态为「保留」的图片（当前共{" "}
-                    <strong>{project.summary.keepImageCount}</strong> 张），生成独立 COLMAP 稀疏点云与相机位姿。
-                  </p>
-                  <div className="two-col">
-                    <div className="field">
-                      <label className="label-with-tip">
-                        相机模型
-                        <HelpTip title="相机模型选择">
-                          <p><strong>OPENCV</strong>：普通手机、微单、无人机镜头选此项。</p>
-                          <p><strong>OPENCV_FISHEYE</strong>：运动相机广角/鱼眼畸变明显时使用。</p>
-                        </HelpTip>
-                      </label>
-                      <select value={cameraType} onChange={(e) => setCameraType(e.target.value)}>
-                        <option value="perspective">OPENCV (普通)</option>
-                        <option value="fisheye">OPENCV_FISHEYE (鱼眼)</option>
-                      </select>
+                <>
+                  <section className="config-card">
+                    <div className="field-row">
+                      <h3>03 · 几何重建 ({geoEngine === "vggt" ? "VGGT AI" : "COLMAP"})</h3>
+                      <span className={project.summary.hasGeometry ? "tag-ok" : "tag-dim"}>
+                        {project.activeGeometryRunId || (project.summary.hasGeometry ? "已有几何" : "未重建")}
+                      </span>
                     </div>
-                    <div className="field">
-                      <label className="label-with-tip">
-                        特征匹配策略
-                        <HelpTip title="COLMAP 匹配策略建议">
-                          <p><strong>sequential</strong>：单段连续视频抽帧推荐，按时间顺序匹配，速度快。</p>
-                          <p><strong>exhaustive</strong>：多段视频合并、补拍照片或无序拍照时推荐。</p>
-                        </HelpTip>
-                      </label>
-                      <select value={matcherType} onChange={(e) => setMatcherType(e.target.value)}>
-                        <option value="sequential">sequential (视频序列推荐)</option>
-                        <option value="exhaustive">exhaustive (多角度照片推荐)</option>
-                      </select>
+
+                    <div className="segmented" style={{ marginBottom: 8 }}>
+                      <button
+                        className={geoEngine === "colmap" ? "active" : ""}
+                        onClick={() => setGeoEngine("colmap")}
+                      >
+                        COLMAP (传统 SfM)
+                      </button>
+                      <button
+                        className={geoEngine === "vggt" ? "active" : ""}
+                        onClick={() => setGeoEngine("vggt")}
+                      >
+                        VGGT (AI 几何)
+                      </button>
                     </div>
-                  </div>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={useGpuColmap}
-                      onChange={(e) => setUseGpuColmap(e.target.checked)}
-                    />
-                    使用 GPU 加速特征提取与匹配
-                  </label>
-                  <button
-                    className="primary-btn full-width"
-                    disabled={
-                      !!runningStage ||
-                      !toolchain?.colmapPath ||
-                      project.summary.keepImageCount === 0
-                    }
-                    onClick={handleRunColmap}
-                  >
-                    <Play size={14} /> 运行 COLMAP 稀疏重建
-                  </button>
-                  {project.summary.hasColmap && (
-                    <button
-                      className="icon-btn full-width"
-                      onClick={() => setActiveModule("train")}
-                    >
-                      <Cpu size={14} /> 前往 04 3DGS 模型训练 →
-                    </button>
-                  )}
-                </section>
+
+                    {geoEngine === "colmap" ? (
+                      <>
+                        <p className="hub-desc">
+                          汇总所有「保留」图片（共 <strong>{project.summary.keepImageCount}</strong> 张），在独立运行目录中运行 COLMAP 稀疏重建，不覆盖历史版本。
+                        </p>
+                        <div className="two-col">
+                          <div className="field">
+                            <label className="label-with-tip">
+                              相机模型
+                              <HelpTip title="相机模型选择">
+                                <p><strong>OPENCV</strong>：普通手机、微单、无人机镜头选此项。</p>
+                                <p><strong>OPENCV_FISHEYE</strong>：运动相机广角/鱼眼畸变明显时使用。</p>
+                              </HelpTip>
+                            </label>
+                            <select value={cameraType} onChange={(e) => setCameraType(e.target.value)}>
+                              <option value="perspective">OPENCV (普通)</option>
+                              <option value="fisheye">OPENCV_FISHEYE (鱼眼)</option>
+                            </select>
+                          </div>
+                          <div className="field">
+                            <label className="label-with-tip">
+                              特征匹配策略
+                              <HelpTip title="COLMAP 匹配策略建议">
+                                <p><strong>sequential</strong>：单段连续视频抽帧推荐，按时间顺序匹配，速度快。</p>
+                                <p><strong>exhaustive</strong>：多段视频合并、补拍照片或无序拍照时推荐。</p>
+                              </HelpTip>
+                            </label>
+                            <select value={matcherType} onChange={(e) => setMatcherType(e.target.value)}>
+                              <option value="sequential">sequential (视频序列推荐)</option>
+                              <option value="exhaustive">exhaustive (多角度照片推荐)</option>
+                            </select>
+                          </div>
+                        </div>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={useGpuColmap}
+                            onChange={(e) => setUseGpuColmap(e.target.checked)}
+                          />
+                          使用 GPU 加速特征提取与匹配
+                        </label>
+                        <button
+                          className="primary-btn full-width"
+                          disabled={
+                            !!runningStage ||
+                            !toolchain?.colmapPath ||
+                            project.summary.keepImageCount === 0
+                          }
+                          onClick={handleRunColmap}
+                        >
+                          <Play size={14} /> 新建运行 COLMAP 重建
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <div
+                          style={{
+                            padding: "6px 8px",
+                            borderRadius: 6,
+                            fontSize: 11.5,
+                            background: aiEnv?.vggtReady
+                              ? "rgba(34, 197, 94, 0.1)"
+                              : "rgba(251, 191, 36, 0.1)",
+                            border: `1px solid ${aiEnv?.vggtReady ? "#16a34a" : "#d97706"}`,
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 6,
+                          }}
+                        >
+                          <span>
+                            {aiEnv?.vggtReady
+                              ? `CUDA 就绪 (${aiEnv.gpu.gpuName || "NVIDIA"}, 建议 ≤${aiEnv.recommendedMaxFrames} 帧)`
+                              : "VGGT Python/CUDA 环境未就绪"}
+                          </span>
+                          <button className="mini-btn" onClick={onOpenToolsModal}>
+                            配置/检测
+                          </button>
+                        </div>
+
+                        <p className="hub-desc">
+                          适用于正常镜头、静态且相互重叠的关键帧（相对尺度，强畸变广角建议用 COLMAP）。
+                        </p>
+
+                        <div className="two-col">
+                          <div className="field">
+                            <label>最大关键帧数</label>
+                            <input
+                              type="number"
+                              min={2}
+                              max={200}
+                              value={vggtMaxFrames}
+                              onChange={(e) => setVggtMaxFrames(Number(e.target.value))}
+                            />
+                          </div>
+                          <div className="field">
+                            <label>置信度阈值 (无 BA)</label>
+                            <input
+                              type="number"
+                              step={0.5}
+                              value={vggtConfThres}
+                              onChange={(e) => setVggtConfThres(Number(e.target.value))}
+                            />
+                          </div>
+                        </div>
+
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={vggtUseBa}
+                            onChange={(e) => setVggtUseBa(e.target.checked)}
+                          />
+                          启用光束法平差 (--use_ba，预测后经 pycolmap BA 细化)
+                        </label>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={vggtSaveDepth}
+                            onChange={(e) => setVggtSaveDepth(e.target.checked)}
+                          />
+                          保存诊断深度图到 raw/（仅诊断，不启用深度监督）
+                        </label>
+
+                        <button
+                          className="mini-btn"
+                          style={{ alignSelf: "flex-start" }}
+                          onClick={() => setShowVggtAdvanced((v) => !v)}
+                        >
+                          {showVggtAdvanced ? "收起高级参数" : "展开高级参数"}
+                        </button>
+
+                        {showVggtAdvanced && (
+                          <div className="two-col" style={{ fontSize: 12 }}>
+                            <div className="field">
+                              <label>随机种子</label>
+                              <input
+                                type="number"
+                                value={vggtSeed}
+                                onChange={(e) => setVggtSeed(Number(e.target.value))}
+                              />
+                            </div>
+                            <div className="field">
+                              <label>最大初始点数</label>
+                              <input
+                                type="number"
+                                value={vggtMaxPoints}
+                                onChange={(e) => setVggtMaxPoints(Number(e.target.value))}
+                              />
+                            </div>
+                            {vggtUseBa && (
+                              <>
+                                <div className="field">
+                                  <label>BA 重投影阈值 (px)</label>
+                                  <input
+                                    type="number"
+                                    step={0.5}
+                                    value={vggtMaxReprojErr}
+                                    onChange={(e) => setVggtMaxReprojErr(Number(e.target.value))}
+                                  />
+                                </div>
+                                <div className="field">
+                                  <label>轨迹可见度阈值</label>
+                                  <input
+                                    type="number"
+                                    step={0.05}
+                                    value={vggtVisThresh}
+                                    onChange={(e) => setVggtVisThresh(Number(e.target.value))}
+                                  />
+                                </div>
+                              </>
+                            )}
+                            {vggtUseBa && (
+                              <label className="checkbox-row" style={{ gridColumn: "1 / -1" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={vggtSharedCam}
+                                  onChange={(e) => setVggtSharedCam(e.target.checked)}
+                                />
+                                共享相机内参 (--shared_camera)
+                              </label>
+                            )}
+                          </div>
+                        )}
+
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            className="icon-btn"
+                            disabled={project.summary.keepImageCount === 0}
+                            onClick={handlePreviewVggtKeyframes}
+                          >
+                            预览关键帧采样
+                          </button>
+                          <button
+                            className="primary-btn"
+                            style={{ flex: 1 }}
+                            disabled={
+                              !!runningStage ||
+                              !aiEnv?.vggtReady ||
+                              project.summary.keepImageCount === 0
+                            }
+                            onClick={() => handleRunVggt()}
+                          >
+                            <Play size={14} /> 运行 VGGT 重建
+                          </button>
+                        </div>
+
+                        {lastProcessStatus?.stage === "vggt" &&
+                          lastProcessStatus.status === "failed" &&
+                          lastProcessStatus.message.includes("CUDA_OOM") && (
+                            <div className="warning-box" style={{ marginTop: 6 }}>
+                              <AlertTriangle size={14} />
+                              <div style={{ flex: 1 }}>
+                                显存不足 (CUDA OOM)。
+                                <button
+                                  className="mini-btn"
+                                  style={{ marginLeft: 8 }}
+                                  onClick={() => {
+                                    const halved = Math.max(4, Math.floor(vggtMaxFrames / 2));
+                                    setVggtMaxFrames(halved);
+                                    handleRunVggt(halved);
+                                  }}
+                                >
+                                  降为 {Math.max(4, Math.floor(vggtMaxFrames / 2))} 帧新建重试
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                        {keyframePreview && (
+                          <div
+                            style={{
+                              maxHeight: 150,
+                              overflowY: "auto",
+                              border: "1px solid #1e293b",
+                              borderRadius: 6,
+                              padding: 6,
+                              fontSize: 11,
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                              <strong>
+                                候选关键帧 ({keyframeEnabledIds.size}/{keyframePreview.length})
+                              </strong>
+                              <button className="mini-btn" onClick={() => setKeyframePreview(null)}>
+                                收起
+                              </button>
+                            </div>
+                            {keyframePreview.map((kf) => (
+                              <label
+                                key={kf.mediaId}
+                                style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 0" }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={keyframeEnabledIds.has(kf.mediaId)}
+                                  onChange={(e) => {
+                                    setKeyframeEnabledIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (e.target.checked) next.add(kf.mediaId);
+                                      else next.delete(kf.mediaId);
+                                      return next;
+                                    });
+                                  }}
+                                />
+                                <span>
+                                  {kf.batchId}/{kf.fileName}
+                                  {kf.lowTextureWarning ? " ⚠弱纹理" : ""}
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </section>
+
+                  {/* Geometry Run History & Quality Report */}
+                  <section className="config-card">
+                    <div className="field-row">
+                      <h3>几何版本历史 ({project.reconRuns.length})</h3>
+                      {project.summary.hasGeometry && (
+                        <button className="mini-btn" onClick={() => setActiveModule("train")}>
+                          去训练 →
+                        </button>
+                      )}
+                    </div>
+                    {project.reconRuns.length === 0 ? (
+                      <div className="empty-hint">暂无几何重建记录</div>
+                    ) : (
+                      <div className="version-list" style={{ maxHeight: 220, overflowY: "auto" }}>
+                        {project.reconRuns.map((r) => {
+                          const isActive = project.activeGeometryRunId === r.id;
+                          const isInspected = inspectedRunId === r.id;
+                          return (
+                            <div
+                              key={r.id}
+                              className="version-row"
+                              style={{
+                                cursor: "pointer",
+                                borderColor: isInspected ? "#38bdf8" : undefined,
+                                background: isInspected ? "rgba(56, 189, 248, 0.08)" : undefined,
+                              }}
+                              onClick={() => r.status === "completed" && handleInspectGeometryRun(r.id)}
+                            >
+                              <div>
+                                <strong>{r.id}</strong>{" "}
+                                <span className={r.status === "completed" ? "tag-ok" : "tag-dim"}>
+                                  {r.status}
+                                </span>
+                                <div className="version-sub">
+                                  {r.engine.toUpperCase()} · {r.registeredImages}/{r.imageCount} 相机 ·{" "}
+                                  {r.pointCount.toLocaleString()} 点{r.isLegacy ? " · Legacy" : ""}
+                                </div>
+                              </div>
+                              {r.status === "completed" && (
+                                <button
+                                  className={isActive ? "primary-btn" : "mini-btn"}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleSetActiveGeometryRun(r.id);
+                                  }}
+                                >
+                                  {isActive ? "当前训练输入" : "设为输入"}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const insp = project.reconRuns.find((r) => r.id === inspectedRunId);
+                      if (!insp?.qualityJson) return null;
+                      try {
+                        const q = JSON.parse(insp.qualityJson) as GeometryQualityReport;
+                        return (
+                          <div
+                            style={{
+                              marginTop: 8,
+                              padding: 8,
+                              borderRadius: 6,
+                              background: "#090d14",
+                              border: "1px solid #1e293b",
+                              fontSize: 11.5,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 3,
+                            }}
+                          >
+                            <strong>诊断报告 ({q.runId})</strong>
+                            <div>
+                              尺度: {q.scaleStatus === "relative" ? "相对尺度 (relative)" : q.scaleStatus} ·{" "}
+                              BA: {q.usedBa ? "已执行" : "未执行"} · 耗时 {q.elapsedSecs.toFixed(1)}s
+                              {q.peakVramMb ? ` · 峰值显存 ${q.peakVramMb.toFixed(0)} MB` : ""}
+                            </div>
+                            <div>
+                              重投影误差:{" "}
+                              {q.reprojErrorAvailable && q.meanReprojError !== null
+                                ? `${q.meanReprojError.toFixed(3)} px (${q.reprojErrorSource})`
+                                : `不可用 (${q.reprojErrorSource})`}
+                            </div>
+                            {q.trajectoryWarnings.map((w, idx) => (
+                              <div key={idx} style={{ color: "#fbbf24" }}>
+                                • {w}
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      } catch {
+                        return null;
+                      }
+                    })()}
+                  </section>
+                </>
               ) : (
                 <section className="config-card">
                   <div className="field-row">
-                    <h3>04 · 3DGS 训练 (Brush 引擎)</h3>
+                    <h3>05 · 3DGS 训练 (原版 Brush)</h3>
                     <span className="tag-ok">下一版本: V{project.modelVersions.length + 1}</span>
                   </div>
                   <p className="hub-desc">
-                    基于「03 相机位姿重建」的 COLMAP 资产进行高斯泼溅训练，右侧视口将按导出间隔实时刷新训练画面。
+                    启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。
                   </p>
+
+                  <div className="field">
+                    <label>几何输入版本 (COLMAP / VGGT)</label>
+                    <select
+                      value={trainGeoRunId}
+                      onChange={(e) => setTrainGeoRunId(e.target.value)}
+                    >
+                      <option value="">-- 使用当前激活几何 ({project.activeGeometryRunId || "无"}) --</option>
+                      {project.reconRuns
+                        .filter((r) => r.status === "completed")
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.id} ({r.engine.toUpperCase()} · {r.registeredImages} 帧 · {r.pointCount.toLocaleString()} 点)
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={trainUseMasks}
+                      onChange={(e) => setTrainUseMasks(e.target.checked)}
+                    />
+                    启用训练 Mask 排除无关区域 (Brush masks/)
+                  </label>
+
+                  {trainUseMasks && (
+                    <div className="field">
+                      <label>Mask 集合版本</label>
+                      <select
+                        value={trainMaskSetId}
+                        onChange={(e) => setTrainMaskSetId(e.target.value)}
+                      >
+                        <option value="">-- 选择 Mask 集合 --</option>
+                        {project.maskSets.map((ms) => (
+                          <option key={ms.id} value={ms.id}>
+                            {ms.name} ({ms.coveredCount}/{ms.totalCount} 帧
+                            {ms.invertPolarity ? ", 反相" : ""})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {trainErrorHint && (
+                    <div className="warning-box">
+                      <AlertTriangle size={14} />
+                      <div style={{ flex: 1 }}>
+                        {trainErrorHint}
+                        {trainErrorHint.includes("MASK_MISSING") && (
+                          <div style={{ marginTop: 4 }}>
+                            <button className="mini-btn" onClick={() => setActiveModule("masks")}>
+                              前往 04 Mask 遮罩补全 →
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="two-col">
                     <div className="field">
                       <label className="label-with-tip">
@@ -1145,17 +1855,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   </label>
                   <button
                     className="primary-btn full-width"
-                    disabled={!!runningStage || !toolchain?.valid || !project.summary.hasColmap}
+                    disabled={!!runningStage || !toolchain?.valid || !project.summary.hasGeometry}
                     onClick={handleRunTrain}
                   >
                     <Cpu size={14} /> 启动 Brush 训练 (生成 V{project.modelVersions.length + 1})
                   </button>
-                  {!project.summary.hasColmap && (
+                  {!project.summary.hasGeometry && (
                     <button
                       className="icon-btn full-width"
                       onClick={() => setActiveModule("colmap")}
                     >
-                      ← 先前往 03 相机位姿重建
+                      ← 先前往 03 几何重建
                     </button>
                   )}
                 </section>
@@ -1163,24 +1873,28 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
             </aside>
 
             <div className="workflow-ide-main">
-              {/* Top: Real-time 3D Viewport (COLMAP Sparse OR Brush Live Training) */}
+              {/* Top: Real-time 3D Viewport (Geometry Sparse OR Brush Live Training) */}
               <div className="ide-viewport-pane">
                 {activeModule === "colmap" ? (
                   <Suspense
                     fallback={
                       <div className="empty-overlay">
-                        <span>正在加载 COLMAP 3D 视口...</span>
+                        <span>正在加载几何重建 3D 视口...</span>
                       </div>
                     }
                   >
                     <ColmapViewport
                       snapshot={colmapSnapshot}
                       progress={colmapProgress}
-                      isRunning={runningStage === "colmap"}
-                      hasColmap={project.summary.hasColmap}
+                      geometryProgress={geometryProgress}
+                      isRunning={runningStage === "colmap" || runningStage === "vggt"}
+                      runningEngine={runningEngine || geoEngine}
+                      hasColmap={project.summary.hasGeometry}
                       keepImageCount={project.summary.keepImageCount}
                       colmapStatus={
-                        lastProcessStatus?.stage === "colmap" ? lastProcessStatus.status : null
+                        lastProcessStatus?.stage === "colmap" || lastProcessStatus?.stage === "vggt"
+                          ? lastProcessStatus.status
+                          : null
                       }
                     />
                   </Suspense>
@@ -1195,7 +1909,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <TrainLiveViewport
                       staticPort={staticPort}
                       isTraining={runningStage === "train"}
-                      hasColmap={project.summary.hasColmap}
+                      hasColmap={project.summary.hasGeometry}
                       exportEvery={exportEvery}
                       progress={progress}
                       trainSnapshot={trainSnapshot}
@@ -1340,7 +2054,20 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           </div>
         )}
 
-        {/* 05 3D Scene (Pure Preview, COLMAP Overlay, 3D Measure & Inspector) */}
+        {/* 04 Mask & SAM 2 Interactive Segmentation */}
+        {activeModule === "masks" && (
+          <MaskWorkspace
+            project={project}
+            staticPort={staticPort}
+            aiEnv={aiEnv}
+            runningStage={runningStage}
+            onRefreshProject={onRefreshProject}
+            onStopProcess={onStopProcess}
+            onSystemLog={onSystemLog}
+          />
+        )}
+
+        {/* 06 3D Scene (Pure Preview, Model-Bound Geometry Overlay, 3D Measure & Inspector) */}
         {activeModule === "scene" && (() => {
           const resolvedModelPath =
             activeModelPath ||
@@ -1354,7 +2081,12 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               <div className="scene-version-bar">
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Layers size={15} />
-                  <strong>05 三维场景预览（质检 · 相机视锥 · 测距）</strong>
+                  <strong>06 三维场景预览（质检 · 相机视锥 · 测距）</strong>
+                  {sceneGeoNote && (
+                    <span className={activeVer?.geometryRunId ? "tag-ok" : "tag-dim"}>
+                      {sceneGeoNote}
+                    </span>
+                  )}
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span style={{ fontSize: 12, color: "#94a3b8" }}>切换模型版本:</span>
@@ -1391,7 +2123,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     staticPort={staticPort}
                     activeModelPath={resolvedModelPath}
                     activeVersion={activeVer}
-                    colmapSnapshot={colmapSnapshot}
+                    colmapSnapshot={sceneBoundSnapshot}
                     onModelPathChange={onModelPathChange}
                     onSystemLog={onSystemLog}
                   />
@@ -1413,7 +2145,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               <div className="scene-version-bar">
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Scissors size={15} />
-                  <strong>06 模型处理工作台（框选删伪影 · 裁剪去噪 · 姿态校准）</strong>
+                  <strong>07 模型处理工作台（框选删伪影 · 裁剪去噪 · 姿态校准）</strong>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span style={{ fontSize: 12, color: "#94a3b8" }}>源模型版本:</span>
@@ -1459,7 +2191,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         {activeModule === "export" && (
           <div className="ws-page">
             <div className="ws-page-header">
-              <h2>07 导出与发布</h2>
+              <h2>08 导出与发布</h2>
               <button className="icon-btn" onClick={() => openPath(project.exportsDir)}>
                 <FolderOpen size={14} /> 打开项目导出目录
               </button>

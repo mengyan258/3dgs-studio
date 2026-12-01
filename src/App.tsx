@@ -12,9 +12,11 @@ import {
   Square,
 } from "lucide-react";
 import {
+  AiEnvReport,
   AppPaths,
   ColmapProgressPayload,
   ColmapSparseSnapshot,
+  GeometryProgressPayload,
   MetricPoint,
   ProcessLogPayload,
   ProcessStatusPayload,
@@ -60,11 +62,15 @@ export function App() {
   activeProjectRef.current = activeProject;
 
   // Runtime state
+  const [aiEnv, setAiEnv] = useState<AiEnvReport | null>(null);
+  const [probingAi, setProbingAi] = useState(false);
   const [runningStage, setRunningStage] = useState<string | null>(null);
+  const [runningEngine, setRunningEngine] = useState<string | null>(null);
   const [statusText, setStatusText] = useState("就绪");
   const [logs, setLogs] = useState<ProcessLogPayload[]>([]);
   const [progress, setProgress] = useState<TrainProgressPayload | null>(null);
   const [colmapProgress, setColmapProgress] = useState<ColmapProgressPayload | null>(null);
+  const [geometryProgress, setGeometryProgress] = useState<GeometryProgressPayload | null>(null);
   const [colmapSnapshot, setColmapSnapshot] = useState<ColmapSparseSnapshot | null>(null);
   const [lastProcessStatus, setLastProcessStatus] = useState<ProcessStatusPayload | null>(null);
   const [toolsProgress, setToolsProgress] = useState<ToolsProgressPayload | null>(null);
@@ -89,6 +95,14 @@ export function App() {
     invoke<ToolchainInfo>("get_toolchain_info")
       .then(setToolchain)
       .catch((e) => appendSystemLog(`[Toolchain] 检测失败: ${String(e)}`));
+  }, [appendSystemLog]);
+
+  const probeAiEnv = useCallback(() => {
+    setProbingAi(true);
+    invoke<AiEnvReport>("probe_ai_environment_cmd")
+      .then(setAiEnv)
+      .catch((e) => appendSystemLog(`[AI Probe] 探测失败: ${String(e)}`))
+      .finally(() => setProbingAi(false));
   }, [appendSystemLog]);
 
   const refreshProjects = useCallback(() => {
@@ -119,6 +133,7 @@ export function App() {
       .then(setStaticPort)
       .catch((e) => appendSystemLog(`[StaticServer] 初始化失败: ${String(e)}`));
     refreshToolchain();
+    probeAiEnv();
     refreshProjects();
 
     if (initialRoute.page === "workspace") {
@@ -207,8 +222,31 @@ export function App() {
       setColmapProgress(ev.payload);
     });
 
+    const unlistenGeoProgress = listen<GeometryProgressPayload>("geometry-progress", (ev) => {
+      const gp = ev.payload;
+      const curProjName = activeProjectRef.current?.summary.name;
+      if (curProjName && gp.projectId && gp.projectId !== curProjName) {
+        return;
+      }
+      setGeometryProgress(gp);
+    });
+
+    const unlistenGeoSnapshot = listen<ColmapSparseSnapshot>("geometry-snapshot", (ev) => {
+      const snap = ev.payload;
+      const curDir = activeProjectRef.current?.summary.projectDir;
+      if (curDir && snap.projectDir && snap.projectDir !== curDir) {
+        return;
+      }
+      setColmapSnapshot(snap);
+    });
+
     const unlistenColmapSnapshot = listen<ColmapSparseSnapshot>("colmap-snapshot", (ev) => {
-      setColmapSnapshot(ev.payload);
+      const snap = ev.payload;
+      const curDir = activeProjectRef.current?.summary.projectDir;
+      if (curDir && snap.projectDir && snap.projectDir !== curDir) {
+        return;
+      }
+      setColmapSnapshot(snap);
     });
 
     const unlistenTrainSnapshot = listen<TrainSnapshotPayload>("train-snapshot", (ev) => {
@@ -218,25 +256,35 @@ export function App() {
 
     const unlistenStatus = listen<ProcessStatusPayload>("process-status", (ev) => {
       const s = ev.payload;
+      const curDir = activeProjectRef.current?.summary.projectDir;
+      if (s.projectDir && curDir && s.projectDir !== curDir) {
+        if (s.status !== "running") {
+          refreshProjects();
+        }
+        return;
+      }
       setLastProcessStatus(s);
       setStatusText(s.message);
       if (s.status === "running") {
         setRunningStage(s.stage);
+        setRunningEngine(s.engine ?? null);
       } else {
         setRunningStage(null);
+        setRunningEngine(null);
         if (s.stage === "env-setup") {
           setToolsProgress(null);
         }
         refreshProjects();
         if (s.status === "completed" && s.stage === "env-setup") {
           refreshToolchain();
+          probeAiEnv();
         }
         if (s.status === "completed" && s.stage === "train" && s.outputArtifact) {
           setActiveModelPath(s.outputArtifact);
         }
-        if (activeProject) {
+        if (curDir) {
           invoke<ProjectDetail>("get_project_detail_cmd", {
-            projectDir: activeProject.summary.projectDir,
+            projectDir: curDir,
           })
             .then(setActiveProject)
             .catch(() => {});
@@ -249,11 +297,13 @@ export function App() {
       unlistenProgress.then((f) => f());
       unlistenToolsProgress.then((f) => f());
       unlistenColmapProgress.then((f) => f());
+      unlistenGeoProgress.then((f) => f());
+      unlistenGeoSnapshot.then((f) => f());
       unlistenColmapSnapshot.then((f) => f());
       unlistenTrainSnapshot.then((f) => f());
       unlistenStatus.then((f) => f());
     };
-  }, [appendLog, refreshProjects, refreshToolchain, activeProject]);
+  }, [appendLog, probeAiEnv, refreshProjects, refreshToolchain]);
 
   const applyOpenedProject = (
     detail: ProjectDetail,
@@ -272,6 +322,7 @@ export function App() {
     setMetrics([]);
     setProgress(null);
     setColmapProgress(null);
+    setGeometryProgress(null);
     setColmapSnapshot(null);
     setTrainSnapshot(null);
     setLastProcessStatus(null);
@@ -288,9 +339,11 @@ export function App() {
         false
       );
     }
-    if (detail.summary.hasColmap) {
-      invoke<ColmapSparseSnapshot>("get_colmap_sparse_data", {
+    if (detail.summary.hasColmap || detail.summary.hasGeometry) {
+      invoke<ColmapSparseSnapshot>("get_geometry_sparse_data", {
         projectDir: detail.summary.projectDir,
+        runId: detail.activeGeometryRunId || null,
+        modelPlyPath: null,
       })
         .then(setColmapSnapshot)
         .catch(() => {});
@@ -468,12 +521,15 @@ export function App() {
         <ProjectWorkspace
           project={activeProject}
           toolchain={toolchain}
+          aiEnv={aiEnv}
           staticPort={staticPort}
           runningStage={runningStage}
+          runningEngine={runningEngine}
           statusText={statusText}
           logs={logs}
           progress={progress}
           colmapProgress={colmapProgress}
+          geometryProgress={geometryProgress}
           colmapSnapshot={colmapSnapshot}
           trainSnapshot={trainSnapshot}
           lastProcessStatus={lastProcessStatus}
@@ -486,7 +542,10 @@ export function App() {
           onProcessTabChange={handleProcessTabChange}
           activeModelPath={activeModelPath}
           onModelPathChange={handleModelPathChange}
+          onSelectGeometrySnapshot={setColmapSnapshot}
           onRefreshProject={refreshActiveProject}
+          onOpenToolsModal={() => setShowToolsModal(true)}
+          onStopProcess={handleStop}
           onClearLogs={() => setLogs([])}
           onSystemLog={appendSystemLog}
           onResetMetrics={() => {
@@ -497,6 +556,7 @@ export function App() {
           onResetColmap={() => {
             setColmapSnapshot(null);
             setColmapProgress(null);
+            setGeometryProgress(null);
           }}
         />
       )}
@@ -504,11 +564,14 @@ export function App() {
       {showToolsModal && (
         <ToolsModal
           toolchain={toolchain}
+          aiEnv={aiEnv}
+          probingAi={probingAi}
           runningStage={runningStage}
           toolsProgress={toolsProgress}
           statusText={statusText}
           setupLogs={logs.filter((l) => l.stage === "env-setup")}
           onRefresh={refreshToolchain}
+          onProbeAi={probeAiEnv}
           onStop={handleStop}
           onClose={() => setShowToolsModal(false)}
           onLog={appendSystemLog}

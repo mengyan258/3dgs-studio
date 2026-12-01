@@ -10,12 +10,14 @@ import {
   Maximize2,
   Sparkles,
 } from "lucide-react";
-import { ColmapProgressPayload, ColmapSparseSnapshot } from "../types";
+import { ColmapProgressPayload, ColmapSparseSnapshot, GeometryProgressPayload } from "../types";
 
 interface Props {
   snapshot: ColmapSparseSnapshot | null;
   progress: ColmapProgressPayload | null;
+  geometryProgress?: GeometryProgressPayload | null;
   isRunning: boolean;
+  runningEngine?: "colmap" | "vggt" | string | null;
   hasColmap: boolean;
   keepImageCount: number;
   colmapStatus?: "running" | "completed" | "failed" | "cancelled" | null;
@@ -24,7 +26,9 @@ interface Props {
 export const ColmapViewport: React.FC<Props> = ({
   snapshot,
   progress,
+  geometryProgress,
   isRunning,
+  runningEngine,
   hasColmap,
   keepImageCount,
   colmapStatus,
@@ -342,14 +346,18 @@ export const ColmapViewport: React.FC<Props> = ({
       ? (snapshot.registeredImages / snapshot.totalImages) * 100
       : 0;
   const regLevel = regRate >= 80 ? "ok" : regRate >= 50 ? "warn" : "bad";
+  const errAvail = snapshot ? snapshot.reprojErrorAvailable : false;
   const errLevel =
-    !snapshot
+    !snapshot || !errAvail
       ? "dim"
       : snapshot.meanReprojError <= 1.0
       ? "ok"
       : snapshot.meanReprojError <= 2.0
       ? "warn"
       : "bad";
+  const activeEngine = runningEngine || geometryProgress?.engine || snapshot?.engine || "colmap";
+  const isVggt = activeEngine === "vggt";
+  const activeGeoProg = geometryProgress;
 
   return (
     <div className="colmap-viewport-root">
@@ -362,7 +370,9 @@ export const ColmapViewport: React.FC<Props> = ({
             {snapshot.stage === "final" ? (
               <>
                 <CheckCircle2 size={14} className="q-icon-ok" />
-                <span>稀疏重建完成 · 质量检查</span>
+                <span>
+                  {snapshot.engine === "vggt" ? "VGGT AI 几何" : "COLMAP 稀疏重建"} · 质量检查 (相对尺度)
+                </span>
               </>
             ) : (
               <>
@@ -373,19 +383,21 @@ export const ColmapViewport: React.FC<Props> = ({
           </div>
           <div className="quality-metrics-grid">
             <div className="q-metric">
-              <span className="q-label">相机注册率</span>
+              <span className="q-label">
+                {snapshot.engine === "vggt" ? "预测覆盖帧数" : "SfM 匹配注册率"}
+              </span>
               <strong className={`q-val q-${regLevel}`}>
                 {snapshot.registeredImages}/{snapshot.totalImages} ({regRate.toFixed(0)}%)
               </strong>
             </div>
             <div className="q-metric">
-              <span className="q-label">稀疏点云数</span>
+              <span className="q-label">初始点云数</span>
               <strong className="q-val">{snapshot.pointCount.toLocaleString()}</strong>
             </div>
             <div className="q-metric">
               <span className="q-label">重投影误差</span>
               <strong className={`q-val q-${errLevel}`}>
-                {snapshot.meanReprojError.toFixed(2)} px
+                {errAvail ? `${snapshot.meanReprojError.toFixed(2)} px` : "不可用"}
               </strong>
             </div>
           </div>
@@ -425,44 +437,65 @@ export const ColmapViewport: React.FC<Props> = ({
       </div>
 
       {/* Bottom Floating Phase Progress / Completion Bar */}
-      {(isRunning || (colmapStatus === "completed" && progress?.phase === "done" && !dismissedDoneBanner)) && (
+      {(isRunning ||
+        (colmapStatus === "completed" &&
+          (progress?.phase === "done" || activeGeoProg?.phase === "done") &&
+          !dismissedDoneBanner)) && (
         <div className={`colmap-phase-overlay ${!isRunning ? "phase-done-banner" : ""}`}>
           <div className="phase-steps" style={{ justifyContent: "space-between" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span
-                className={`phase-pill ${
-                  !isRunning || (progress && progress.overallPercent >= 25)
-                    ? "done"
-                    : progress?.phase === "feature_extraction"
-                    ? "active"
-                    : ""
-                }`}
-              >
-                1. 特征提取
-              </span>
-              <span
-                className={`phase-pill ${
-                  !isRunning || (progress && progress.overallPercent >= 50)
-                    ? "done"
-                    : progress?.phase === "feature_matching"
-                    ? "active"
-                    : ""
-                }`}
-              >
-                2. 特征匹配
-              </span>
-              <span
-                className={`phase-pill ${
-                  !isRunning || progress?.phase === "done"
-                    ? "done"
-                    : progress?.phase === "mapper"
-                    ? "active"
-                    : ""
-                }`}
-              >
-                3. 稀疏三维生长
-              </span>
-            </div>
+            {isVggt ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {["load_model", "infer", "ba", "export", "validate"].map((st, i) => {
+                  const labels = ["1. 加载模型", "2. 几何推理", "3. BA(可选)", "4. 导出", "5. 校验"];
+                  const done = !isRunning || activeGeoProg?.phase === "done";
+                  const active = isRunning && activeGeoProg?.phase === st;
+                  return (
+                    <span
+                      key={st}
+                      className={`phase-pill ${done ? "done" : active ? "active" : ""}`}
+                    >
+                      {labels[i]}
+                    </span>
+                  );
+                })}
+              </div>
+            ) : (
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span
+                  className={`phase-pill ${
+                    !isRunning || (progress && progress.overallPercent >= 25)
+                      ? "done"
+                      : progress?.phase === "feature_extraction"
+                      ? "active"
+                      : ""
+                  }`}
+                >
+                  1. 特征提取
+                </span>
+                <span
+                  className={`phase-pill ${
+                    !isRunning || (progress && progress.overallPercent >= 50)
+                      ? "done"
+                      : progress?.phase === "feature_matching"
+                      ? "active"
+                      : ""
+                  }`}
+                >
+                  2. 特征匹配
+                </span>
+                <span
+                  className={`phase-pill ${
+                    !isRunning || progress?.phase === "done"
+                      ? "done"
+                      : progress?.phase === "mapper"
+                      ? "active"
+                      : ""
+                  }`}
+                >
+                  3. 稀疏三维生长
+                </span>
+              </div>
+            )}
             {!isRunning && (
               <button
                 className="mini-btn"
@@ -476,20 +509,37 @@ export const ColmapViewport: React.FC<Props> = ({
           <div className="phase-meta">
             <span>
               {!isRunning && snapshot
-                ? `重建已完成：成功注册 ${snapshot.registeredImages}/${snapshot.totalImages} 帧（其余未匹配帧已跳过），可检查上方质量后启动 Step B`
-                : progress?.phaseLabel ?? "准备中..."}
+                ? `几何重建已完成：${snapshot.registeredImages}/${snapshot.totalImages} 帧 · ${snapshot.pointCount.toLocaleString()} 点，可检查报告后进入训练或 Mask`
+                : activeGeoProg?.phaseLabel ?? progress?.phaseLabel ?? "准备中..."}
             </span>
-            {isRunning && progress && progress.total > 0 && (
+            {isRunning && !isVggt && progress && progress.total > 0 && (
               <span>
                 {progress.processed} / {progress.total} ({progress.phasePercent.toFixed(0)}%)
               </span>
             )}
-            {progress && <span>耗时 {progress.elapsedSecs.toFixed(0)}s</span>}
+            {isRunning && isVggt && activeGeoProg?.peakVramMb && (
+              <span>显存峰值 {activeGeoProg.peakVramMb.toFixed(0)} MB</span>
+            )}
+            {(activeGeoProg || progress) && (
+              <span>耗时 {(activeGeoProg?.elapsedSecs ?? progress?.elapsedSecs ?? 0).toFixed(0)}s</span>
+            )}
           </div>
           <div className="progress-track">
             <div
-              className={`progress-fill ${isRunning && !progress ? "indeterminate" : ""}`}
-              style={!isRunning ? { width: "100%" } : progress ? { width: `${progress.overallPercent}%` } : undefined}
+              className={`progress-fill ${
+                isRunning && (activeGeoProg?.indeterminate || (!activeGeoProg && !progress))
+                  ? "indeterminate"
+                  : ""
+              }`}
+              style={
+                !isRunning
+                  ? { width: "100%" }
+                  : activeGeoProg && !activeGeoProg.indeterminate
+                  ? { width: `${activeGeoProg.overallPercent}%` }
+                  : progress
+                  ? { width: `${progress.overallPercent}%` }
+                  : undefined
+              }
             />
           </div>
         </div>
@@ -501,8 +551,8 @@ export const ColmapViewport: React.FC<Props> = ({
           <Camera size={32} style={{ opacity: 0.45 }} />
           <div>
             {hasColmap
-              ? "正在加载已有 COLMAP 稀疏点云与相机轨迹..."
-              : `点击左侧「运行 COLMAP 稀疏重建」后，将在此实时生长 ${keepImageCount} 帧相机轨迹与稀疏点云`}
+              ? "正在加载已有几何重建点云与相机轨迹..."
+              : `选择 COLMAP 或 VGGT 并点击左侧运行重建后，将在此预览 ${keepImageCount} 帧相机轨迹与稀疏点云`}
           </div>
         </div>
       )}

@@ -21,10 +21,15 @@ pub struct ColmapCameraPose {
 pub struct ColmapSparseSnapshot {
     pub stage: String, // "snapshot" | "final"
     pub snapshot_id: String,
+    pub run_id: Option<String>,
+    pub project_dir: Option<String>,
+    pub engine: Option<String>,
     pub registered_images: usize,
     pub total_images: usize,
     pub point_count: usize,
     pub mean_reproj_error: f64,
+    pub reproj_error_available: bool,
+    pub reproj_error_source: String,
     pub cameras: Vec<ColmapCameraPose>,
     pub positions: Vec<f32>,
     pub colors: Vec<u8>,
@@ -220,7 +225,7 @@ fn parse_images_bin(
     Ok(poses)
 }
 
-fn parse_points3d_bin(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), String> {
+fn parse_points3d_bin(path: &Path) -> Result<(usize, f64, bool, Vec<f32>, Vec<u8>), String> {
     let file = File::open(path).map_err(|e| format!("打开 points3D.bin 失败: {e}"))?;
     let mut r = BufReader::new(file);
     let num_points = read_u64_le(&mut r).map_err(|e| format!("读取 points3D.bin 数量失败: {e}"))? as usize;
@@ -235,6 +240,7 @@ fn parse_points3d_bin(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), St
     let mut positions = Vec::with_capacity(cap * 3);
     let mut colors = Vec::with_capacity(cap * 3);
     let mut error_sum = 0.0f64;
+    let mut valid_err_cnt = 0usize;
 
     for idx in 0..num_points {
         let _point_id = read_u64_le(&mut r).map_err(|e| format!("读取 point3D_id 失败: {e}"))?;
@@ -252,8 +258,9 @@ fn parse_points3d_bin(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), St
         std::io::copy(&mut r.by_ref().take(skip_bytes), &mut std::io::sink())
             .map_err(|e| format!("跳过 track 失败: {e}"))?;
 
-        if error.is_finite() {
+        if track_len > 0 && error.is_finite() && error >= 0.0 {
             error_sum += error;
+            valid_err_cnt += 1;
         }
         if idx % stride == 0 && x.is_finite() && y.is_finite() && z.is_finite() {
             positions.push(x as f32);
@@ -265,12 +272,12 @@ fn parse_points3d_bin(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), St
         }
     }
 
-    let mean_error = if num_points > 0 {
-        error_sum / (num_points as f64)
+    let (mean_error, err_avail) = if valid_err_cnt > 0 {
+        (error_sum / (valid_err_cnt as f64), true)
     } else {
-        0.0
+        (0.0, false)
     };
-    Ok((num_points, mean_error, positions, colors))
+    Ok((num_points, mean_error, err_avail, positions, colors))
 }
 
 fn model_id_from_name(name: &str) -> i32 {
@@ -361,12 +368,13 @@ fn parse_images_txt(
     Ok(poses)
 }
 
-fn parse_points3d_txt(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), String> {
+fn parse_points3d_txt(path: &Path) -> Result<(usize, f64, bool, Vec<f32>, Vec<u8>), String> {
     let file = File::open(path).map_err(|e| format!("打开 points3D.txt 失败: {e}"))?;
     let mut positions = Vec::new();
     let mut colors = Vec::new();
     let mut count = 0usize;
     let mut error_sum = 0.0f64;
+    let mut valid_err_cnt = 0usize;
 
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -383,9 +391,11 @@ fn parse_points3d_txt(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), St
         let r: u8 = parts[4].parse().unwrap_or(200);
         let g: u8 = parts[5].parse().unwrap_or(200);
         let b: u8 = parts[6].parse().unwrap_or(200);
-        let err: f64 = parts[7].parse().unwrap_or(0.0);
-        if err.is_finite() {
+        let err: f64 = parts[7].parse().unwrap_or(-1.0);
+        let has_track = parts.len() >= 10;
+        if has_track && err.is_finite() && err >= 0.0 {
             error_sum += err;
+            valid_err_cnt += 1;
         }
         if x.is_finite() && y.is_finite() && z.is_finite() {
             positions.push(x);
@@ -397,8 +407,12 @@ fn parse_points3d_txt(path: &Path) -> Result<(usize, f64, Vec<f32>, Vec<u8>), St
             count += 1;
         }
     }
-    let mean_error = if count > 0 { error_sum / (count as f64) } else { 0.0 };
-    Ok((count, mean_error, positions, colors))
+    let (mean_error, err_avail) = if valid_err_cnt > 0 {
+        (error_sum / (valid_err_cnt as f64), true)
+    } else {
+        (0.0, false)
+    };
+    Ok((count, mean_error, err_avail, positions, colors))
 }
 
 pub fn parse_sparse_model_dir(
@@ -411,7 +425,7 @@ pub fn parse_sparse_model_dir(
     let images_bin = model_dir.join("images.bin");
     let points_bin = model_dir.join("points3D.bin");
 
-    let (cameras, poses, (point_count, mean_reproj_error, positions, colors)) =
+    let (cameras, poses, (point_count, mean_reproj_error, reproj_error_available, positions, colors)) =
         if cameras_bin.is_file() && images_bin.is_file() && points_bin.is_file() {
             let cams = parse_cameras_bin(&cameras_bin)?;
             let imgs = parse_images_bin(&images_bin, &cams)?;
@@ -442,10 +456,19 @@ pub fn parse_sparse_model_dir(
     Ok(ColmapSparseSnapshot {
         stage: stage.to_string(),
         snapshot_id: snapshot_id.to_string(),
+        run_id: None,
+        project_dir: None,
+        engine: None,
         registered_images,
         total_images: total,
         point_count,
         mean_reproj_error,
+        reproj_error_available,
+        reproj_error_source: if reproj_error_available {
+            "observations".to_string()
+        } else {
+            "unavailable".to_string()
+        },
         cameras: poses,
         positions,
         colors,
@@ -494,14 +517,13 @@ pub fn find_latest_snapshot_dir(snapshot_root: &Path) -> Option<(PathBuf, String
     candidates.pop()
 }
 
-pub fn load_project_sparse_snapshot(project_dir: &Path) -> Result<ColmapSparseSnapshot, String> {
-    let colmap_dir = project_dir.join("reconstruction/colmap");
-    let images_dir = colmap_dir.join("images");
+pub fn load_sparse_snapshot_from_dataset_dir(dataset_dir: &Path) -> Result<ColmapSparseSnapshot, String> {
+    let images_dir = dataset_dir.join("images");
     let total_images = std::fs::read_dir(&images_dir)
         .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
         .unwrap_or(0);
 
-    let sparse_root = colmap_dir.join("sparse");
+    let sparse_root = dataset_dir.join("sparse");
     if sparse_root.is_dir() {
         let mut best: Option<ColmapSparseSnapshot> = None;
         if let Ok(entries) = std::fs::read_dir(&sparse_root) {
@@ -533,13 +555,18 @@ pub fn load_project_sparse_snapshot(project_dir: &Path) -> Result<ColmapSparseSn
         }
         return parse_sparse_model_dir(&sparse_root, "final", "sparse", total_images);
     }
-    Err("尚未生成 COLMAP 稀疏重建结果".to_string())
+    Err("尚未生成稀疏几何重建结果".to_string())
 }
 
-pub fn promote_largest_sparse_model(project_dir: &Path) -> Result<ColmapSparseSnapshot, String> {
-    let best = load_project_sparse_snapshot(project_dir)?;
+#[allow(dead_code)]
+pub fn load_project_sparse_snapshot(project_dir: &Path) -> Result<ColmapSparseSnapshot, String> {
+    load_sparse_snapshot_from_dataset_dir(&project_dir.join("reconstruction/colmap"))
+}
+
+pub fn promote_largest_sparse_model_in_dir(dataset_dir: &Path) -> Result<ColmapSparseSnapshot, String> {
+    let best = load_sparse_snapshot_from_dataset_dir(dataset_dir)?;
     if best.snapshot_id != "0" && best.snapshot_id != "sparse" {
-        let sparse_root = project_dir.join("reconstruction/colmap/sparse");
+        let sparse_root = dataset_dir.join("sparse");
         let best_dir = sparse_root.join(&best.snapshot_id);
         let zero_dir = sparse_root.join("0");
         let tmp_dir = sparse_root.join("_swap_tmp");
@@ -559,4 +586,80 @@ pub fn promote_largest_sparse_model(project_dir: &Path) -> Result<ColmapSparseSn
         }
     }
     Ok(best)
+}
+
+#[allow(dead_code)]
+pub fn promote_largest_sparse_model(project_dir: &Path) -> Result<ColmapSparseSnapshot, String> {
+    promote_largest_sparse_model_in_dir(&project_dir.join("reconstruction/colmap"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_sample_bin_model(dir: &Path) {
+        use std::io::Write;
+        std::fs::create_dir_all(dir).unwrap();
+        // cameras.bin: 1 PINHOLE camera (id=1, model=1, w=640, h=480, params=[500,500,320,240])
+        let mut cam = std::fs::File::create(dir.join("cameras.bin")).unwrap();
+        cam.write_all(&1u64.to_le_bytes()).unwrap();
+        cam.write_all(&1u32.to_le_bytes()).unwrap();
+        cam.write_all(&1i32.to_le_bytes()).unwrap();
+        cam.write_all(&640u64.to_le_bytes()).unwrap();
+        cam.write_all(&480u64.to_le_bytes()).unwrap();
+        for v in [500.0f64, 500.0, 320.0, 240.0] {
+            cam.write_all(&v.to_le_bytes()).unwrap();
+        }
+
+        // images.bin: 1 image
+        let mut img = std::fs::File::create(dir.join("images.bin")).unwrap();
+        img.write_all(&1u64.to_le_bytes()).unwrap();
+        img.write_all(&1u32.to_le_bytes()).unwrap();
+        for v in [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+            img.write_all(&v.to_le_bytes()).unwrap();
+        }
+        img.write_all(&1u32.to_le_bytes()).unwrap();
+        img.write_all(b"frame_001.jpg\0").unwrap();
+        img.write_all(&0u64.to_le_bytes()).unwrap();
+
+        // points3D.bin: 1 point with 1 track
+        let mut pts = std::fs::File::create(dir.join("points3D.bin")).unwrap();
+        pts.write_all(&1u64.to_le_bytes()).unwrap();
+        pts.write_all(&1u64.to_le_bytes()).unwrap();
+        for v in [0.1f64, 0.2, 2.0] {
+            pts.write_all(&v.to_le_bytes()).unwrap();
+        }
+        pts.write_all(&[10u8, 20, 30]).unwrap();
+        pts.write_all(&0.5f64.to_le_bytes()).unwrap();
+        pts.write_all(&1u64.to_le_bytes()).unwrap();
+        pts.write_all(&1u32.to_le_bytes()).unwrap();
+        pts.write_all(&0u32.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn test_parse_sparse_bin_and_txt_and_subdirs() {
+        let base = std::env::temp_dir().join(format!("3dgs_colmap_parser_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Case 1: binary under sparse/0
+        let ds1 = base.join("ds1");
+        write_sample_bin_model(&ds1.join("sparse/0"));
+        let s1 = load_sparse_snapshot_from_dataset_dir(&ds1).unwrap();
+        assert_eq!(s1.registered_images, 1);
+        assert_eq!(s1.point_count, 1);
+        assert!(s1.reproj_error_available);
+        assert!((s1.mean_reproj_error - 0.5).abs() < 1e-6);
+
+        // Case 2: text directly under sparse/
+        let ds2 = base.join("ds2");
+        std::fs::create_dir_all(ds2.join("sparse")).unwrap();
+        std::fs::write(ds2.join("sparse/cameras.txt"), "1 PINHOLE 640 480 500 500 320 240\n").unwrap();
+        std::fs::write(ds2.join("sparse/images.txt"), "1 1 0 0 0 0 0 1 1 img.jpg\n0 0 -1\n").unwrap();
+        std::fs::write(ds2.join("sparse/points3D.txt"), "1 0 0 2 255 255 255 0\n").unwrap();
+        let s2 = load_sparse_snapshot_from_dataset_dir(&ds2).unwrap();
+        assert_eq!(s2.snapshot_id, "sparse");
+        assert!(!s2.reproj_error_available); // no track entries -> unavailable
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

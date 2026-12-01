@@ -29,7 +29,7 @@
     "active": true,
     "targets": "all",
     "resources": [
-      "tools"
+      "python"
     ],
     "icon": [
       "icons/icon.png",

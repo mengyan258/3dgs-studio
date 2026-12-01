@@ -1,10 +1,65 @@
+export interface ToolsConfig {
+  pythonPath: string | null;
+  vggtRepoPath: string | null;
+  vggtCheckpointPath: string | null;
+  vggtCheckpointSha256: string | null;
+  sam2CheckpointPath: string | null;
+  sam2CheckpointSha256: string | null;
+  aiCacheDir: string | null;
+  aiPackUrl?: string | null;
+  aiPackSha256?: string | null;
+}
+
 export interface ToolchainInfo {
   valid: boolean;
   canProcessData: boolean;
   toolsDir: string;
   brushPath: string | null;
+  brushVersion: string | null;
+  brushSha256: string | null;
+  brushPinnedMatch: boolean;
   ffmpegPath: string | null;
   colmapPath: string | null;
+  pythonPath: string | null;
+  aiCacheDir: string;
+}
+
+export interface GpuProbeInfo {
+  nvidiaSmiOk: boolean;
+  gpuName: string | null;
+  driverVersion: string | null;
+  vramTotalMb: number | null;
+  vramFreeMb: number | null;
+  platformSupportedForVggt: boolean;
+}
+
+export interface AiEnvReport {
+  checkedAt: string;
+  pythonPath: string | null;
+  pythonVersion: string | null;
+  pythonSource: string;
+  aiCacheDir: string;
+  gpu: GpuProbeInfo;
+  pytorchVersion: string | null;
+  cudaAvailable: boolean;
+  cudaVersion: string | null;
+  vggtAvailable: boolean;
+  vggtCommit: string | null;
+  vggtImportError: string | null;
+  pycolmapVersion: string | null;
+  lightglueAvailable: boolean;
+  vggtCheckpointPath: string | null;
+  vggtCheckpointExists: boolean;
+  vggtLicenseNote: string | null;
+  sam2Available: boolean;
+  sam2Commit: string | null;
+  sam2ImportError: string | null;
+  sam2CheckpointPath: string | null;
+  sam2CheckpointExists: boolean;
+  vggtReady: boolean;
+  sam2Ready: boolean;
+  recommendedMaxFrames: number;
+  diagnostics: string[];
 }
 
 export interface AppPaths {
@@ -23,6 +78,9 @@ export interface StudioProjectSummary {
   batchCount: number;
   keepImageCount: number;
   hasColmap: boolean;
+  hasGeometry: boolean;
+  activeGeometryRunId: string | null;
+  activeMaskSetId: string | null;
   modelCount: number;
   latestPly: string | null;
 }
@@ -46,16 +104,147 @@ export interface MediaItem {
   filePath: string;
   fileName: string;
   status: "keep" | "excluded" | "blur" | "duplicate";
+  frameIndex: number | null;
+  timestampSecs: number | null;
+  width: number | null;
+  height: number | null;
+  sharpnessScore: number | null;
+  dhash: string | null;
+  qualityNote: string | null;
   createdAt: string;
+}
+
+export interface MediaQualitySummary {
+  batchId: string;
+  analyzedCount: number;
+  blurCount: number;
+  duplicateCount: number;
+  lowTextureWarningCount: number;
+  sharpnessThreshold: number;
+}
+
+export interface KeyframeCandidate {
+  mediaId: number;
+  batchId: string;
+  fileName: string;
+  filePath: string;
+  frameIndex: number | null;
+  timestampSecs: number | null;
+  sharpnessScore: number | null;
+  lowTextureWarning: boolean;
+  reason: string;
+}
+
+export interface GeometryQualityReport {
+  schemaVersion: number;
+  runId: string;
+  engine: string;
+  usedBa: boolean;
+  scaleStatus: string;
+  registeredImages: number;
+  totalInputImages: number;
+  coverageRatio: number;
+  pointCount: number;
+  meanReprojError: number | null;
+  reprojErrorAvailable: boolean;
+  reprojErrorSource: string;
+  elapsedSecs: number;
+  peakVramMb: number | null;
+  trajectoryWarnings: string[];
+  validationStatus: string;
 }
 
 export interface ReconRun {
   id: string;
+  engine: "colmap" | "vggt" | string;
   stage: string;
-  status: string;
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | string;
   imageCount: number;
+  registeredImages: number;
+  pointCount: number;
   outputDir: string;
+  configJson: string | null;
+  inputHash: string | null;
+  artifactPath: string | null;
+  qualityJson: string | null;
+  isLegacy: boolean;
   createdAt: string;
+  updatedAt: string | null;
+}
+
+export interface InputManifestImage {
+  mediaId: number;
+  batchId: string;
+  originalFileName: string;
+  datasetFileName: string;
+  datasetStem: string;
+  sourcePath: string;
+  frameIndex: number | null;
+  timestampSecs: number | null;
+  width: number;
+  height: number;
+  sha256: string;
+  sharpnessScore: number | null;
+  dhash: string | null;
+}
+
+export interface MaskSet {
+  id: string;
+  name: string;
+  sourceType: string;
+  geometryRunId: string | null;
+  invertPolarity: boolean;
+  maskDir: string;
+  manifestPath: string;
+  manifestHash: string;
+  coveredCount: number;
+  totalCount: number;
+  toolInfoJson: string | null;
+  createdAt: string;
+}
+
+export interface MaskEntry {
+  mediaId: number | null;
+  batchId: string | null;
+  originalFileName: string | null;
+  datasetFileName: string;
+  datasetStem: string;
+  imagePath: string;
+  maskPath: string | null;
+  width: number;
+  height: number;
+  maskWidth: number | null;
+  maskHeight: number | null;
+  sha256: string | null;
+  sourceTag: string;
+}
+
+export interface MaskSetManifest {
+  schemaVersion: number;
+  maskSetId: string;
+  name: string;
+  sourceType: string;
+  geometryRunId: string | null;
+  invertPolarity: boolean;
+  entries: MaskEntry[];
+  unmatchedSourceFiles: string[];
+  createdAt: string;
+}
+
+export interface MaskCoverageReport {
+  maskSetId: string;
+  totalImages: number;
+  coveredImages: number;
+  missingStems: string[];
+  complete: boolean;
+}
+
+export interface Sam2PreviewResult {
+  maskPngPath: string;
+  score: number;
+  foregroundPixels: number;
+  width: number;
+  height: number;
 }
 
 export interface ModelVersion {
@@ -66,6 +255,10 @@ export interface ModelVersion {
   plyPath: string;
   totalSteps: number;
   finalLoss: number | null;
+  geometryRunId: string | null;
+  maskSetId: string | null;
+  datasetSummaryJson: string | null;
+  toolVersionsJson: string | null;
   createdAt: string;
 }
 
@@ -73,8 +266,11 @@ export interface ProjectDetail {
   summary: StudioProjectSummary;
   colmapDir: string;
   exportsDir: string;
+  activeGeometryRunId: string | null;
+  activeMaskSetId: string | null;
   batches: AssetBatch[];
   reconRuns: ReconRun[];
+  maskSets: MaskSet[];
   modelVersions: ModelVersion[];
 }
 
@@ -82,6 +278,7 @@ export type WorkspaceModule =
   | "overview"
   | "assets"
   | "colmap"
+  | "masks"
   | "train"
   | "scene"
   | "process"
@@ -125,6 +322,9 @@ export interface ProcessStatusPayload {
   exitCode: number | null;
   message: string;
   outputArtifact: string | null;
+  projectDir?: string | null;
+  runId?: string | null;
+  engine?: string | null;
 }
 
 export interface PlyBounds {
@@ -258,10 +458,15 @@ export interface ColmapCameraPose {
 export interface ColmapSparseSnapshot {
   stage: "snapshot" | "final" | string;
   snapshotId: string;
+  runId: string | null;
+  projectDir: string | null;
+  engine: string | null;
   registeredImages: number;
   totalImages: number;
   pointCount: number;
   meanReprojError: number;
+  reprojErrorAvailable: boolean;
+  reprojErrorSource: string;
   cameras: ColmapCameraPose[];
   positions: number[];
   colors: number[];
@@ -276,4 +481,20 @@ export interface ColmapProgressPayload {
   total: number;
   registeredImages: number;
   elapsedSecs: number;
+}
+
+export interface GeometryProgressPayload {
+  projectId: string;
+  runId: string;
+  engine: "colmap" | "vggt" | string;
+  phase: string;
+  phaseLabel: string;
+  phasePercent: number;
+  overallPercent: number;
+  processed: number;
+  total: number;
+  registeredImages: number;
+  elapsedSecs: number;
+  indeterminate: boolean;
+  peakVramMb: number | null;
 }

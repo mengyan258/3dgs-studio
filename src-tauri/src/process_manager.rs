@@ -1,14 +1,19 @@
-use crate::colmap_parser::{
-    find_latest_snapshot_dir, parse_sparse_model_dir, promote_largest_sparse_model,
-    ColmapProgressPayload,
-};
+use crate::colmap_parser::ColmapProgressPayload;
 use crate::env_detector::{
-    detect_toolchain, ensure_app_paths, find_newest_ply, validate_ascii_path,
+    detect_toolchain, ensure_app_paths, find_newest_ply, load_tools_config, probe_ai_environment,
+    resolve_ai_cache_dir, resolve_ai_python_path, resolve_python_script, sha256_file,
+    validate_ascii_path, PINNED_BRUSH_EXE_SHA256, PINNED_BRUSH_URL, PINNED_BRUSH_VERSION,
+    PINNED_BRUSH_ZIP_SHA256,
 };
 use crate::job_object::JobObject;
+use crate::masks::{materialize_training_input_dataset, register_generated_mask_dir};
 use crate::project_store::{
-    allocate_next_training_version, collect_keep_images_for_colmap, record_recon_run,
-    register_extracted_frames, register_model_version,
+    allocate_next_training_version, open_project_db, register_extracted_frames,
+    register_model_version,
+};
+use crate::reconstruction::{
+    colmap::execute_colmap_run, resolve_geometry_run_dataset_dir, vggt::execute_vggt_run,
+    GeometryProgressPayload, GeometryRunRequest,
 };
 use crate::training_engine::{BrushEngine, TrainingEngine, TrainingEngineConfig};
 use regex::Regex;
@@ -52,6 +57,9 @@ pub struct ProcessStatusPayload {
     pub exit_code: Option<i32>,
     pub message: String,
     pub output_artifact: Option<String>,
+    pub project_dir: Option<String>,
+    pub run_id: Option<String>,
+    pub engine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,12 +105,39 @@ pub struct TrainRequest {
     pub project_dir: String,
     #[allow(dead_code)]
     pub engine: Option<String>, // "brush"
+    pub geometry_run_id: Option<String>,
+    pub mask_set_id: Option<String>,
+    pub use_masks: Option<bool>,
     pub max_iterations: u64,
     pub max_resolution: Option<u32>,
     pub max_splats: Option<u64>,
     pub export_every: Option<u64>,
     pub with_viewer: bool,
     pub extra_args: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sam2PromptFrameSpec {
+    pub media_id: Option<i64>,
+    pub dataset_stem: Option<String>,
+    pub ordered_index: Option<usize>,
+    pub object_id: Option<i32>,
+    pub points: Vec<serde_json::Value>,
+    pub box_coords: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sam2PropagateRequest {
+    pub project_dir: String,
+    pub geometry_run_id: String,
+    pub batch_id: String,
+    pub name: Option<String>,
+    pub exclude_object: bool,
+    pub prompt_frames: Vec<Sam2PromptFrameSpec>,
+    pub range_start: Option<usize>,
+    pub range_end: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,8 +150,20 @@ pub struct ToolsSetupRequest {
     pub use_mirror: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallAiPackRequest {
+    pub mode: String, // "online_url" | "offline_archive" | "offline_dir"
+    pub source: String,
+    pub expected_sha256: Option<String>,
+    pub use_mirror: bool,
+}
+
 struct ActiveProcess {
     stage: String,
+    project_dir: Option<String>,
+    run_id: Option<String>,
+    engine: Option<String>,
     job: Option<JobObject>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
@@ -129,6 +176,13 @@ pub struct ProcessManager {
 impl ProcessManager {
     pub async fn is_running(&self) -> bool {
         self.active.lock().await.is_some()
+    }
+
+    pub(crate) async fn set_active_job(&self, job: Option<JobObject>) {
+        let mut guard = self.active.lock().await;
+        if let Some(active) = guard.as_mut() {
+            active.job = job;
+        }
     }
 
     pub async fn stop(&self, app: Option<&AppHandle>) -> Result<bool, String> {
@@ -158,6 +212,9 @@ impl ProcessManager {
                         exit_code: None,
                         message: "任务已由用户手动停止".to_string(),
                         output_artifact: None,
+                        project_dir: proc_info.project_dir,
+                        run_id: proc_info.run_id,
+                        engine: proc_info.engine,
                     },
                 );
             }
@@ -205,6 +262,9 @@ impl ProcessManager {
             let mut guard = self.active.lock().await;
             *guard = Some(ActiveProcess {
                 stage: "extract-frames".to_string(),
+                project_dir: Some(req.project_dir.clone()),
+                run_id: None,
+                engine: None,
                 job: None,
                 cancel_tx: Some(cancel_tx),
             });
@@ -218,11 +278,15 @@ impl ProcessManager {
                 exit_code: None,
                 message: format!("正在为批次 {} 抽取视频帧...", req.batch_id),
                 output_artifact: None,
+                project_dir: Some(req.project_dir.clone()),
+                run_id: None,
+                engine: None,
             },
         );
 
         let manager_clone = self.clone();
         let app_clone = app.clone();
+        let proj_dir_str = req.project_dir.clone();
 
         tokio::spawn(async move {
             let result = execute_extract_frames(
@@ -259,6 +323,9 @@ impl ProcessManager {
                             exit_code: Some(0),
                             message: format!("抽帧完成 ({count} 张)"),
                             output_artifact: Some(extracted_dir.to_string_lossy().to_string()),
+                            project_dir: Some(proj_dir_str),
+                            run_id: None,
+                            engine: None,
                         },
                     );
                 }
@@ -280,6 +347,9 @@ impl ProcessManager {
                             exit_code: Some(1),
                             message: format!("抽帧失败: {err}"),
                             output_artifact: None,
+                            project_dir: Some(proj_dir_str),
+                            run_id: None,
+                            engine: None,
                         },
                     );
                 }
@@ -294,13 +364,48 @@ impl ProcessManager {
         app: AppHandle,
         req: ColmapRequest,
     ) -> Result<(), String> {
-        validate_ascii_path(&req.project_dir)?;
+        let geo_req = GeometryRunRequest {
+            project_dir: req.project_dir,
+            engine: "colmap".to_string(),
+            selected_media_ids: None,
+            camera_type: req.camera_type,
+            matcher_type: req.matcher_type,
+            use_gpu_colmap: Some(req.use_gpu_colmap),
+            use_ba: None,
+            max_frames: None,
+            seed: None,
+            conf_thres: None,
+            max_points: None,
+            max_reproj_error: None,
+            vis_thresh: None,
+            query_frame_num: None,
+            max_query_pts: None,
+            shared_camera: None,
+            save_depth_diag: None,
+        };
+        self.run_geometry_reconstruction(app, geo_req).await
+    }
 
-        let tc = detect_toolchain();
-        let colmap_exe = PathBuf::from(
-            tc.colmap_path
-                .ok_or_else(|| "未检测到 colmap.exe，请在「工具链设置」中自动下载".to_string())?,
-        );
+    pub async fn run_geometry_reconstruction(
+        &self,
+        app: AppHandle,
+        req: GeometryRunRequest,
+    ) -> Result<(), String> {
+        validate_ascii_path(&req.project_dir)?;
+        let engine_norm = if req.engine.eq_ignore_ascii_case("vggt") {
+            "vggt"
+        } else {
+            "colmap"
+        };
+
+        let colmap_exe_opt = if engine_norm == "colmap" {
+            let tc = detect_toolchain();
+            Some(PathBuf::from(tc.colmap_path.ok_or_else(|| {
+                "未检测到 colmap.exe，请在「工具链设置」中自动下载".to_string()
+            })?))
+        } else {
+            None
+        };
 
         {
             let guard = self.active.lock().await;
@@ -313,7 +418,10 @@ impl ProcessManager {
         {
             let mut guard = self.active.lock().await;
             *guard = Some(ActiveProcess {
-                stage: "colmap".to_string(),
+                stage: engine_norm.to_string(),
+                project_dir: Some(req.project_dir.clone()),
+                run_id: None,
+                engine: Some(engine_norm.to_string()),
                 job: None,
                 cancel_tx: Some(cancel_tx),
             });
@@ -322,28 +430,42 @@ impl ProcessManager {
         let _ = app.emit(
             "process-status",
             ProcessStatusPayload {
-                stage: "colmap".to_string(),
+                stage: engine_norm.to_string(),
                 status: "running".to_string(),
                 exit_code: None,
-                message: "正在运行 COLMAP 相机位姿估计与稀疏重建...".to_string(),
+                message: if engine_norm == "vggt" {
+                    "正在运行 VGGT AI 几何重建...".to_string()
+                } else {
+                    "正在运行 COLMAP 相机位姿估计与稀疏重建...".to_string()
+                },
                 output_artifact: None,
+                project_dir: Some(req.project_dir.clone()),
+                run_id: None,
+                engine: Some(engine_norm.to_string()),
             },
         );
 
         let manager_clone = self.clone();
         let app_clone = app.clone();
+        let proj_str = req.project_dir.clone();
+        let stage_str = engine_norm.to_string();
 
         tokio::spawn(async move {
             let project_dir = PathBuf::from(&req.project_dir);
-            let result = execute_colmap_steps(
-                &manager_clone,
-                &app_clone,
-                &colmap_exe,
-                &project_dir,
-                &req,
-                &mut cancel_rx,
-            )
-            .await;
+            let result = if engine_norm == "vggt" {
+                execute_vggt_run(&manager_clone, &app_clone, &project_dir, &req, &mut cancel_rx)
+                    .await
+            } else {
+                execute_colmap_run(
+                    &manager_clone,
+                    &app_clone,
+                    colmap_exe_opt.as_ref().unwrap(),
+                    &project_dir,
+                    &req,
+                    &mut cancel_rx,
+                )
+                .await
+            };
 
             {
                 let mut guard = manager_clone.active.lock().await;
@@ -351,62 +473,59 @@ impl ProcessManager {
             }
 
             match result {
-                Ok(Some((colmap_dir, img_count))) => {
-                    record_recon_run(&project_dir, "colmap", "completed", img_count, &colmap_dir);
+                Ok(Some((run_id, run_dir, report, _snap))) => {
                     let _ = app_clone.emit(
                         "process-log",
                         ProcessLogPayload {
-                            stage: "colmap".to_string(),
+                            stage: stage_str.clone(),
                             stream: "system".to_string(),
                             line: format!(
-                                "[Studio] 🎉 COLMAP 稀疏重建完成（使用 {img_count} 张已保留图片），现在可多次启动不同参数的 Brush 训练！"
+                                "[Studio] 🎉 几何重建 {run_id} ({engine_norm}) 完成：有效相机 {}/{}，初始点数 {}，已设为当前训练输入！",
+                                report.registered_images, report.total_input_images, report.point_count
                             ),
                         },
                     );
                     let _ = app_clone.emit(
                         "process-status",
                         ProcessStatusPayload {
-                            stage: "colmap".to_string(),
+                            stage: stage_str,
                             status: "completed".to_string(),
                             exit_code: Some(0),
-                            message: "COLMAP 位姿恢复完成".to_string(),
-                            output_artifact: Some(colmap_dir.to_string_lossy().to_string()),
+                            message: format!(
+                                "{} 重建完成 ({}/{} 相机, {} 点)",
+                                engine_norm.to_uppercase(),
+                                report.registered_images,
+                                report.total_input_images,
+                                report.point_count
+                            ),
+                            output_artifact: Some(run_dir.to_string_lossy().to_string()),
+                            project_dir: Some(proj_str),
+                            run_id: Some(run_id),
+                            engine: Some(engine_norm.to_string()),
                         },
                     );
                 }
-                Ok(None) => {
-                    record_recon_run(
-                        &project_dir,
-                        "colmap",
-                        "cancelled",
-                        0,
-                        &project_dir.join("reconstruction/colmap"),
-                    );
-                }
+                Ok(None) => {}
                 Err(err) => {
-                    record_recon_run(
-                        &project_dir,
-                        "colmap",
-                        "failed",
-                        0,
-                        &project_dir.join("reconstruction/colmap"),
-                    );
                     let _ = app_clone.emit(
                         "process-log",
                         ProcessLogPayload {
-                            stage: "colmap".to_string(),
+                            stage: stage_str.clone(),
                             stream: "system".to_string(),
-                            line: format!("[Studio] COLMAP 失败: {err}"),
+                            line: format!("[Studio] {engine_norm} 几何重建失败: {err}"),
                         },
                     );
                     let _ = app_clone.emit(
                         "process-status",
                         ProcessStatusPayload {
-                            stage: "colmap".to_string(),
+                            stage: stage_str,
                             status: "failed".to_string(),
                             exit_code: Some(1),
-                            message: format!("COLMAP 失败: {err}"),
+                            message: err,
                             output_artifact: None,
+                            project_dir: Some(proj_str),
+                            run_id: None,
+                            engine: Some(engine_norm.to_string()),
                         },
                     );
                 }
@@ -419,42 +538,65 @@ impl ProcessManager {
     pub async fn run_train(&self, app: AppHandle, req: TrainRequest) -> Result<(), String> {
         validate_ascii_path(&req.project_dir)?;
         let project_dir = PathBuf::from(&req.project_dir);
-        let colmap_dir = project_dir.join("reconstruction/colmap");
-        let has_sparse = colmap_dir.join("transforms.json").exists()
-            || colmap_dir.join("sparse/0/cameras.bin").exists()
-            || colmap_dir.join("sparse/0/cameras.txt").exists()
-            || colmap_dir.join("sparse/cameras.bin").exists()
-            || colmap_dir.join("sparse/cameras.txt").exists();
-        if !has_sparse {
-            return Err("未找到有效的 COLMAP 稀疏重建结果，请先成功执行相机位姿重建".to_string());
-        }
-        if !colmap_dir.join("transforms.json").exists() {
-            let proj_for_promote = project_dir.clone();
-            if let Ok(Ok(snap)) =
-                tokio::task::spawn_blocking(move || promote_largest_sparse_model(&proj_for_promote))
-                    .await
-            {
-                if snap.snapshot_id != "0" && snap.snapshot_id != "sparse" {
-                    emit_stage_log(
-                        &app,
-                        "train",
-                        format!(
-                            "[Studio] 已将最大 COLMAP 子模型 sparse/{}（{} 帧）设为 sparse/0 供 Brush 训练",
-                            snap.snapshot_id, snap.registered_images
-                        ),
-                    );
+
+        // Resolve geometry run + active mask set up front before spawning
+        let (geo_run, _geo_ds_dir) =
+            resolve_geometry_run_dataset_dir(&project_dir, req.geometry_run_id.as_deref())?;
+        let effective_mask_set_id: Option<String> = if req.use_masks.unwrap_or(false) {
+            if let Some(ref mid) = req.mask_set_id {
+                if mid.trim().is_empty() {
+                    None
+                } else {
+                    Some(mid.trim().to_string())
                 }
+            } else {
+                let conn = open_project_db(&project_dir)?;
+                crate::project_store::get_project_setting(&conn, "active_mask_set_id")
             }
-        }
+        } else {
+            None
+        };
 
         let engine = BrushEngine;
         let exe = engine.validate()?;
+        let tc = detect_toolchain();
+
+        {
+            let guard = self.active.lock().await;
+            if guard.is_some() {
+                return Err("已有正在运行的任务，请先停止当前任务".to_string());
+            }
+        }
 
         let (version_id, version_name, run_dir, model_dir) =
             allocate_next_training_version(&project_dir)?;
 
+        // Materialize isolated & frozen models/<version>/input-dataset/ (images + sparse/0 + masks)
+        let (input_dataset_dir, dataset_summary_val) = match materialize_training_input_dataset(
+            &project_dir,
+            &model_dir,
+            &geo_run.id,
+            effective_mask_set_id.as_deref(),
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&model_dir);
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return Err(e);
+            }
+        };
+        let dataset_summary_json = serde_json::to_string(&dataset_summary_val).ok();
+        let tool_versions_json = serde_json::to_string(&serde_json::json!({
+            "brushVersion": tc.brush_version,
+            "brushSha256": tc.brush_sha256,
+            "brushPinnedMatch": tc.brush_pinned_match,
+            "geometryEngine": geo_run.engine,
+            "geometryRunId": geo_run.id,
+        }))
+        .ok();
+
         let cfg = TrainingEngineConfig {
-            data_dir: colmap_dir,
+            data_dir: input_dataset_dir,
             export_dir: model_dir.clone(),
             total_steps: req.max_iterations,
             export_every: req.export_every,
@@ -464,13 +606,6 @@ impl ProcessManager {
             extra_args: req.extra_args.clone(),
         };
         let args = engine.build_args(&cfg);
-
-        {
-            let guard = self.active.lock().await;
-            if guard.is_some() {
-                return Err("已有正在运行的任务，请先停止当前任务".to_string());
-            }
-        }
 
         let mut cmd = Command::new(&exe);
         cmd.args(&args)
@@ -502,7 +637,11 @@ impl ProcessManager {
             ProcessLogPayload {
                 stage: "train".to_string(),
                 stream: "system".to_string(),
-                line: format!("[Studio] 启动训练版本 {version_name} ({version_id}): {cmd_preview}"),
+                line: format!(
+                    "[Studio] 启动训练版本 {version_name} ({version_id}, 几何={}, Mask={}): {cmd_preview}",
+                    geo_run.id,
+                    effective_mask_set_id.as_deref().unwrap_or("未启用")
+                ),
             },
         );
 
@@ -529,6 +668,9 @@ impl ProcessManager {
             let mut guard = self.active.lock().await;
             *guard = Some(ActiveProcess {
                 stage: "train".to_string(),
+                project_dir: Some(req.project_dir.clone()),
+                run_id: Some(version_id.clone()),
+                engine: Some(engine.id().to_string()),
                 job,
                 cancel_tx: Some(cancel_tx),
             });
@@ -542,6 +684,9 @@ impl ProcessManager {
                 exit_code: None,
                 message: format!("正在训练 {version_name} (Brush)..."),
                 output_artifact: Some(model_dir.to_string_lossy().to_string()),
+                project_dir: Some(req.project_dir.clone()),
+                run_id: Some(version_id.clone()),
+                engine: Some(engine.id().to_string()),
             },
         );
 
@@ -569,6 +714,9 @@ impl ProcessManager {
         let manager_clone = self.clone();
         let app_wait = app.clone();
         let engine_id = engine.id().to_string();
+        let frozen_geo_id = geo_run.id.clone();
+        let frozen_mask_id = effective_mask_set_id.clone();
+        let proj_str_for_done = req.project_dir.clone();
 
         // Watch model_dir for intermediate scene_{iter}.ply snapshots and push to live 3D viewport
         let watch_app = app.clone();
@@ -591,7 +739,6 @@ impl ProcessManager {
                         if already_sent {
                             continue;
                         }
-                        // Confirm file write finished (size & mtime stable across 350ms)
                         tokio::time::sleep(Duration::from_millis(350)).await;
                         if let Ok(meta2) = std::fs::metadata(&ply_str) {
                             let m2 = meta2.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -668,6 +815,10 @@ impl ProcessManager {
                                 Path::new(ply_str),
                                 total_hint,
                                 final_loss,
+                                Some(&frozen_geo_id),
+                                frozen_mask_id.as_deref(),
+                                dataset_summary_json.as_deref(),
+                                tool_versions_json.as_deref(),
                             );
                         }
                         let _ = app_wait.emit(
@@ -678,6 +829,9 @@ impl ProcessManager {
                                 exit_code: code,
                                 message: format!("训练 {version_name} 完成"),
                                 output_artifact: newest_ply,
+                                project_dir: Some(proj_str_for_done),
+                                run_id: Some(version_id),
+                                engine: Some(engine_id),
                             },
                         );
                     } else {
@@ -689,6 +843,9 @@ impl ProcessManager {
                                 exit_code: code,
                                 message: format!("训练异常退出 (code: {:?})", code),
                                 output_artifact: None,
+                                project_dir: Some(proj_str_for_done),
+                                run_id: Some(version_id),
+                                engine: Some(engine_id),
                             },
                         );
                     }
@@ -702,10 +859,253 @@ impl ProcessManager {
                             exit_code: None,
                             message: format!("进程等待失败: {e}"),
                             output_artifact: None,
+                            project_dir: Some(proj_str_for_done),
+                            run_id: Some(version_id),
+                            engine: Some(engine_id),
                         },
                     );
                 }
                 None => {}
+            }
+        });
+
+        Ok(())
+    }
+
+    pub async fn run_sam2_propagate(
+        &self,
+        app: AppHandle,
+        req: Sam2PropagateRequest,
+    ) -> Result<(), String> {
+        validate_ascii_path(&req.project_dir)?;
+        let project_dir = PathBuf::from(&req.project_dir);
+
+        let cfg = load_tools_config();
+        let (python_exe, _) = resolve_ai_python_path(&cfg)
+            .ok_or_else(|| "未配置独立 AI Python 环境，请在「工具链设置」中配置 Python 路径".to_string())?;
+        let sam2_script = resolve_python_script("sam2_adapter.py")
+            .ok_or_else(|| "未找到 sam2_adapter.py 脚本".to_string())?;
+        let cache_dir = resolve_ai_cache_dir(&cfg);
+        let _ = std::fs::create_dir_all(&cache_dir);
+
+        let (_ds_dir, geo_images) =
+            crate::masks::resolve_geometry_run_dataset_images(&project_dir, &req.geometry_run_id)?;
+        let batch_frames: Vec<_> = geo_images
+            .into_iter()
+            .filter(|im| im.batch_id == req.batch_id || req.batch_id == "__all__")
+            .collect();
+        if batch_frames.is_empty() {
+            return Err(format!("几何版本中未找到批次 {} 的图片", req.batch_id));
+        }
+
+        {
+            let guard = self.active.lock().await;
+            if guard.is_some() {
+                return Err("已有正在运行的任务，请先停止当前任务".to_string());
+            }
+        }
+
+        let mask_set_num = {
+            let conn = open_project_db(&project_dir)?;
+            conn.query_row("SELECT COUNT(*) FROM mask_sets", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                + 1
+        };
+        let mask_set_id = format!("mask_{:03}_sam2", mask_set_num);
+        let mask_set_dir = project_dir.join("masks/sets").join(&mask_set_id);
+        let masks_out_dir = mask_set_dir.join("masks");
+        std::fs::create_dir_all(&masks_out_dir)
+            .map_err(|e| format!("创建 SAM 2 Mask 目录失败: {e}"))?;
+
+        let spec_path = mask_set_dir.join("sam2_spec.json");
+        let frames_json: Vec<serde_json::Value> = batch_frames
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "mediaId": f.media_id,
+                    "batchId": f.batch_id,
+                    "datasetStem": f.dataset_stem,
+                    "sourcePath": f.source_path,
+                    "frameIndex": f.frame_index,
+                    "timestampSecs": f.timestamp_secs,
+                })
+            })
+            .collect();
+        let prompt_frames_json: Vec<serde_json::Value> = req
+            .prompt_frames
+            .iter()
+            .map(|pf| {
+                serde_json::json!({
+                    "mediaId": pf.media_id,
+                    "datasetStem": pf.dataset_stem,
+                    "orderedIndex": pf.ordered_index,
+                    "objectId": pf.object_id.unwrap_or(1),
+                    "points": pf.points,
+                    "box": pf.box_coords,
+                })
+            })
+            .collect();
+        let spec_json = serde_json::json!({
+            "frames": frames_json,
+            "promptFrames": prompt_frames_json,
+            "rangeStart": req.range_start,
+            "rangeEnd": req.range_end,
+        });
+        std::fs::write(
+            &spec_path,
+            serde_json::to_string_pretty(&spec_json).unwrap_or_default(),
+        )
+        .map_err(|e| format!("写入 SAM 2 请求描述失败: {e}"))?;
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        {
+            let mut guard = self.active.lock().await;
+            *guard = Some(ActiveProcess {
+                stage: "sam2".to_string(),
+                project_dir: Some(req.project_dir.clone()),
+                run_id: Some(mask_set_id.clone()),
+                engine: Some("sam2".to_string()),
+                job: None,
+                cancel_tx: Some(cancel_tx),
+            });
+        }
+
+        let _ = app.emit(
+            "process-status",
+            ProcessStatusPayload {
+                stage: "sam2".to_string(),
+                status: "running".to_string(),
+                exit_code: None,
+                message: "正在运行 SAM 2 视频对象分割与传播...".to_string(),
+                output_artifact: None,
+                project_dir: Some(req.project_dir.clone()),
+                run_id: Some(mask_set_id.clone()),
+                engine: Some("sam2".to_string()),
+            },
+        );
+
+        let manager_clone = self.clone();
+        let app_clone = app.clone();
+        let proj_str = req.project_dir.clone();
+        let geo_id = req.geometry_run_id.clone();
+        let set_name = req
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("SAM 2 视频分割 ({})", req.batch_id));
+
+        tokio::spawn(async move {
+            let mut args = vec![
+                sam2_script.to_string_lossy().to_string(),
+                "propagate-video".to_string(),
+                "--spec-json".to_string(),
+                spec_path.to_string_lossy().to_string(),
+                "--output-dir".to_string(),
+                masks_out_dir.to_string_lossy().to_string(),
+                "--project-id".to_string(),
+                project_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("project")
+                    .to_string(),
+                "--run-id".to_string(),
+                mask_set_id.clone(),
+                "--cache-dir".to_string(),
+                cache_dir.to_string_lossy().to_string(),
+            ];
+            if !req.exclude_object {
+                args.push("--keep-object".to_string());
+            }
+            if let Some(ref ckpt) = cfg.sam2_checkpoint_path {
+                if !ckpt.trim().is_empty() {
+                    args.push("--checkpoint".to_string());
+                    args.push(ckpt.clone());
+                }
+            }
+            if let Some(ref sha) = cfg.sam2_checkpoint_sha256 {
+                if !sha.trim().is_empty() {
+                    args.push("--checkpoint-sha256".to_string());
+                    args.push(sha.clone());
+                }
+            }
+
+            let res = run_step_command(
+                &manager_clone,
+                &app_clone,
+                "sam2",
+                &python_exe,
+                &args,
+                &mut cancel_rx,
+            )
+            .await;
+
+            {
+                let mut guard = manager_clone.active.lock().await;
+                *guard = None;
+            }
+
+            match res {
+                Ok(true) => {
+                    match register_generated_mask_dir(
+                        &project_dir,
+                        &geo_id,
+                        &set_name,
+                        "sam2",
+                        &mask_set_id,
+                        &mask_set_dir,
+                        None,
+                    ) {
+                        Ok(ms) => {
+                            let _ = app_clone.emit(
+                                "process-status",
+                                ProcessStatusPayload {
+                                    stage: "sam2".to_string(),
+                                    status: "completed".to_string(),
+                                    exit_code: Some(0),
+                                    message: format!(
+                                        "SAM 2 Mask 生成完成 ({}/{} 张)",
+                                        ms.covered_count, ms.total_count
+                                    ),
+                                    output_artifact: Some(ms.id),
+                                    project_dir: Some(proj_str),
+                                    run_id: Some(mask_set_id),
+                                    engine: Some("sam2".to_string()),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            let _ = app_clone.emit(
+                                "process-status",
+                                ProcessStatusPayload {
+                                    stage: "sam2".to_string(),
+                                    status: "failed".to_string(),
+                                    exit_code: Some(1),
+                                    message: format!("登记 SAM 2 Mask 集合失败: {e}"),
+                                    output_artifact: None,
+                                    project_dir: Some(proj_str),
+                                    run_id: Some(mask_set_id),
+                                    engine: Some("sam2".to_string()),
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = app_clone.emit(
+                        "process-status",
+                        ProcessStatusPayload {
+                            stage: "sam2".to_string(),
+                            status: "failed".to_string(),
+                            exit_code: Some(1),
+                            message: format!("SAM 2 分割传播失败: {e}"),
+                            output_artifact: None,
+                            project_dir: Some(proj_str),
+                            run_id: Some(mask_set_id),
+                            engine: Some("sam2".to_string()),
+                        },
+                    );
+                }
             }
         });
 
@@ -733,6 +1133,9 @@ impl ProcessManager {
             let mut guard = self.active.lock().await;
             *guard = Some(ActiveProcess {
                 stage: "env-setup".to_string(),
+                project_dir: None,
+                run_id: None,
+                engine: None,
                 job: None,
                 cancel_tx: Some(cancel_tx),
             });
@@ -746,6 +1149,9 @@ impl ProcessManager {
                 exit_code: None,
                 message: "正在自动下载并配置 Brush 工具链...".to_string(),
                 output_artifact: None,
+                project_dir: None,
+                run_id: None,
+                engine: None,
             },
         );
 
@@ -777,6 +1183,9 @@ impl ProcessManager {
                             exit_code: Some(0),
                             message: "Brush 工具链下载与配置完成".to_string(),
                             output_artifact: Some(tools_dir.to_string_lossy().to_string()),
+                            project_dir: None,
+                            run_id: None,
+                            engine: None,
                         },
                     );
                 }
@@ -798,6 +1207,150 @@ impl ProcessManager {
                             exit_code: Some(1),
                             message: format!("工具链下载失败: {err}"),
                             output_artifact: None,
+                            project_dir: None,
+                            run_id: None,
+                            engine: None,
+                        },
+                    );
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    pub async fn run_install_ai_pack(
+        &self,
+        app: AppHandle,
+        req: InstallAiPackRequest,
+    ) -> Result<(), String> {
+        let source_trimmed = req.source.trim().to_string();
+        if source_trimmed.is_empty() {
+            return Err("请提供 AI 引擎包路径或下载地址".to_string());
+        }
+        match req.mode.as_str() {
+            "online_url" => {
+                if !(source_trimmed.starts_with("https://") || source_trimmed.starts_with("http://")) {
+                    return Err("在线地址必须以 http:// 或 https:// 开头".to_string());
+                }
+            }
+            "offline_archive" => {
+                if !Path::new(&source_trimmed).is_file() {
+                    return Err(format!("离线压缩包不存在: {source_trimmed}"));
+                }
+            }
+            "offline_dir" => {
+                if !Path::new(&source_trimmed).is_dir() {
+                    return Err(format!("离线目录不存在: {source_trimmed}"));
+                }
+            }
+            other => return Err(format!("不支持的 AI 引擎安装模式: {other}")),
+        }
+
+        {
+            let guard = self.active.lock().await;
+            if guard.is_some() {
+                return Err("已有正在运行的任务，请先停止当前任务".to_string());
+            }
+        }
+
+        let paths = ensure_app_paths();
+        let tools_dir = PathBuf::from(&paths.tools_dir);
+        std::fs::create_dir_all(&tools_dir)
+            .map_err(|e| format!("创建工具目录失败 ({}): {e}", tools_dir.display()))?;
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        {
+            let mut guard = self.active.lock().await;
+            *guard = Some(ActiveProcess {
+                stage: "env-setup".to_string(),
+                project_dir: None,
+                run_id: None,
+                engine: None,
+                job: None,
+                cancel_tx: Some(cancel_tx),
+            });
+        }
+
+        let start_msg = match req.mode.as_str() {
+            "online_url" => "正在在线下载并配置 AI 引擎包...",
+            "offline_archive" => "正在解压并导入本地离线 AI 引擎包...",
+            _ => "正在导入本地离线 AI 引擎目录...",
+        };
+
+        let _ = app.emit(
+            "process-status",
+            ProcessStatusPayload {
+                stage: "env-setup".to_string(),
+                status: "running".to_string(),
+                exit_code: None,
+                message: start_msg.to_string(),
+                output_artifact: None,
+                project_dir: None,
+                run_id: None,
+                engine: None,
+            },
+        );
+
+        let manager_clone = self.clone();
+        let app_clone = app.clone();
+        let normalized_req = InstallAiPackRequest {
+            source: source_trimmed,
+            ..req
+        };
+
+        tokio::spawn(async move {
+            let result = execute_install_ai_pack_steps(
+                &manager_clone,
+                &app_clone,
+                &tools_dir,
+                &normalized_req,
+                &mut cancel_rx,
+            )
+            .await;
+
+            {
+                let mut guard = manager_clone.active.lock().await;
+                *guard = None;
+            }
+
+            match result {
+                Ok(true) => {
+                    let _ = app_clone.emit(
+                        "process-status",
+                        ProcessStatusPayload {
+                            stage: "env-setup".to_string(),
+                            status: "completed".to_string(),
+                            exit_code: Some(0),
+                            message: "AI 引擎包安装与校验完成".to_string(),
+                            output_artifact: Some(tools_dir.to_string_lossy().to_string()),
+                            project_dir: None,
+                            run_id: None,
+                            engine: None,
+                        },
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = app_clone.emit(
+                        "process-log",
+                        ProcessLogPayload {
+                            stage: "env-setup".to_string(),
+                            stream: "system".to_string(),
+                            line: format!("[AI-Pack] 失败: {err}"),
+                        },
+                    );
+                    let _ = app_clone.emit(
+                        "process-status",
+                        ProcessStatusPayload {
+                            stage: "env-setup".to_string(),
+                            status: "failed".to_string(),
+                            exit_code: Some(1),
+                            message: format!("AI 引擎安装失败: {err}"),
+                            output_artifact: None,
+                            project_dir: None,
+                            run_id: None,
+                            engine: None,
                         },
                     );
                 }
@@ -826,7 +1379,7 @@ pub fn spawn_brush_viewer_detached(target_path: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
-fn emit_stage_log(app: &AppHandle, stage: &str, msg: impl Into<String>) {
+pub(crate) fn emit_stage_log(app: &AppHandle, stage: &str, msg: impl Into<String>) {
     let _ = app.emit(
         "process-log",
         ProcessLogPayload {
@@ -838,15 +1391,17 @@ fn emit_stage_log(app: &AppHandle, stage: &str, msg: impl Into<String>) {
 }
 
 #[derive(Clone)]
-struct ColmapPhaseCtx {
-    phase: String,
-    phase_label: String,
-    total_images: usize,
-    start_time: Instant,
-    registered_count: Arc<Mutex<usize>>,
+pub(crate) struct ColmapPhaseCtx {
+    pub project_id: String,
+    pub run_id: String,
+    pub phase: String,
+    pub phase_label: String,
+    pub total_images: usize,
+    pub start_time: Instant,
+    pub registered_count: Arc<Mutex<usize>>,
 }
 
-async fn run_step_command(
+pub(crate) async fn run_step_command(
     manager: &ProcessManager,
     app: &AppHandle,
     stage: &str,
@@ -857,7 +1412,7 @@ async fn run_step_command(
     run_step_command_with_colmap(manager, app, stage, program, args, cancel_rx, None).await
 }
 
-async fn run_step_command_with_colmap(
+pub(crate) async fn run_step_command_with_colmap(
     manager: &ProcessManager,
     app: &AppHandle,
     stage: &str,
@@ -1051,276 +1606,8 @@ async fn execute_extract_frames(
         return Ok(None);
     }
 
-    let count = register_extracted_frames(&project_dir, &req.batch_id, &extracted_dir)?;
+    let count = register_extracted_frames(&project_dir, &req.batch_id, &extracted_dir, Some(fps))?;
     Ok(Some((extracted_dir, count)))
-}
-
-async fn execute_colmap_steps(
-    manager: &ProcessManager,
-    app: &AppHandle,
-    colmap: &Path,
-    project_dir: &Path,
-    req: &ColmapRequest,
-    cancel_rx: &mut oneshot::Receiver<()>,
-) -> Result<Option<(PathBuf, usize)>, String> {
-    let (images_dir, img_count) = collect_keep_images_for_colmap(project_dir)?;
-    let colmap_dir = project_dir.join("reconstruction/colmap");
-    let db_path = colmap_dir.join("database.db");
-    let sparse_dir = colmap_dir.join("sparse");
-    let snapshots_dir = colmap_dir.join("snapshots");
-    if db_path.exists() {
-        let _ = std::fs::remove_file(&db_path);
-    }
-    if sparse_dir.exists() {
-        let _ = std::fs::remove_dir_all(&sparse_dir);
-    }
-    if snapshots_dir.exists() {
-        let _ = std::fs::remove_dir_all(&snapshots_dir);
-    }
-    std::fs::create_dir_all(&sparse_dir)
-        .map_err(|e| format!("无法创建 sparse 目录: {e}"))?;
-    std::fs::create_dir_all(&snapshots_dir)
-        .map_err(|e| format!("无法创建 snapshots 目录: {e}"))?;
-
-    let start_time = Instant::now();
-    let registered_count = Arc::new(Mutex::new(0usize));
-
-    let camera_model = match req.camera_type.as_deref() {
-        Some("fisheye") => "OPENCV_FISHEYE",
-        _ => "OPENCV",
-    };
-
-    emit_stage_log(
-        app,
-        "colmap",
-        format!("[Studio] 1/3 特征提取 (共 {img_count} 张已保留图片, camera={camera_model})..."),
-    );
-    let _ = app.emit(
-        "colmap-progress",
-        ColmapProgressPayload {
-            phase: "feature_extraction".to_string(),
-            phase_label: "1/3 特征提取".to_string(),
-            phase_percent: 0.0,
-            overall_percent: 0.0,
-            processed: 0,
-            total: img_count,
-            registered_images: 0,
-            elapsed_secs: 0.0,
-        },
-    );
-    let mut feat_args = vec![
-        "feature_extractor".to_string(),
-        "--database_path".to_string(),
-        db_path.to_string_lossy().to_string(),
-        "--image_path".to_string(),
-        images_dir.to_string_lossy().to_string(),
-        "--ImageReader.single_camera".to_string(),
-        "1".to_string(),
-        "--ImageReader.camera_model".to_string(),
-        camera_model.to_string(),
-    ];
-    if !req.use_gpu_colmap {
-        feat_args.push("--FeatureExtraction.use_gpu".to_string());
-        feat_args.push("0".to_string());
-    }
-    let feat_ctx = ColmapPhaseCtx {
-        phase: "feature_extraction".to_string(),
-        phase_label: "1/3 特征提取".to_string(),
-        total_images: img_count,
-        start_time,
-        registered_count: registered_count.clone(),
-    };
-    if !run_step_command_with_colmap(
-        manager,
-        app,
-        "colmap",
-        colmap,
-        &feat_args,
-        cancel_rx,
-        Some(feat_ctx),
-    )
-    .await?
-    {
-        let _ = std::fs::remove_dir_all(&snapshots_dir);
-        return Ok(None);
-    }
-
-    let matcher_cmd = match req.matcher_type.as_deref() {
-        Some("sequential") => "sequential_matcher",
-        _ => "exhaustive_matcher",
-    };
-    emit_stage_log(
-        app,
-        "colmap",
-        format!("[Studio] 2/3 特征匹配 ({matcher_cmd})..."),
-    );
-    let _ = app.emit(
-        "colmap-progress",
-        ColmapProgressPayload {
-            phase: "feature_matching".to_string(),
-            phase_label: "2/3 特征匹配".to_string(),
-            phase_percent: 0.0,
-            overall_percent: 25.0,
-            processed: 0,
-            total: img_count,
-            registered_images: 0,
-            elapsed_secs: start_time.elapsed().as_secs_f64(),
-        },
-    );
-    let mut match_args = vec![
-        matcher_cmd.to_string(),
-        "--database_path".to_string(),
-        db_path.to_string_lossy().to_string(),
-    ];
-    if !req.use_gpu_colmap {
-        match_args.push("--FeatureMatching.use_gpu".to_string());
-        match_args.push("0".to_string());
-    }
-    let match_ctx = ColmapPhaseCtx {
-        phase: "feature_matching".to_string(),
-        phase_label: "2/3 特征匹配".to_string(),
-        total_images: img_count,
-        start_time,
-        registered_count: registered_count.clone(),
-    };
-    if !run_step_command_with_colmap(
-        manager,
-        app,
-        "colmap",
-        colmap,
-        &match_args,
-        cancel_rx,
-        Some(match_ctx),
-    )
-    .await?
-    {
-        let _ = std::fs::remove_dir_all(&snapshots_dir);
-        return Ok(None);
-    }
-
-    emit_stage_log(
-        app,
-        "colmap",
-        "[Studio] 3/3 稀疏三维重建 (mapper，已开启实时快照推送)...",
-    );
-    let _ = app.emit(
-        "colmap-progress",
-        ColmapProgressPayload {
-            phase: "mapper".to_string(),
-            phase_label: "3/3 稀疏重建".to_string(),
-            phase_percent: 0.0,
-            overall_percent: 50.0,
-            processed: 0,
-            total: img_count,
-            registered_images: 0,
-            elapsed_secs: start_time.elapsed().as_secs_f64(),
-        },
-    );
-
-    let watcher_app = app.clone();
-    let watcher_dir = snapshots_dir.clone();
-    let watcher_handle = tokio::spawn(async move {
-        let mut last_seen: Option<(String, SystemTime)> = None;
-        loop {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            if let Some((snap_dir, snap_id, mtime)) = find_latest_snapshot_dir(&watcher_dir) {
-                let changed = match &last_seen {
-                    Some((prev_id, prev_t)) => prev_id != &snap_id || *prev_t != mtime,
-                    None => true,
-                };
-                if changed {
-                    let id_clone = snap_id.clone();
-                    let parsed = tokio::task::spawn_blocking(move || {
-                        parse_sparse_model_dir(&snap_dir, "snapshot", &id_clone, img_count)
-                    })
-                    .await;
-                    if let Ok(Ok(snapshot)) = parsed {
-                        last_seen = Some((snap_id, mtime));
-                        let _ = watcher_app.emit("colmap-snapshot", snapshot);
-                    }
-                }
-            }
-        }
-    });
-
-    let mapper_args = vec![
-        "mapper".to_string(),
-        "--database_path".to_string(),
-        db_path.to_string_lossy().to_string(),
-        "--image_path".to_string(),
-        images_dir.to_string_lossy().to_string(),
-        "--output_path".to_string(),
-        sparse_dir.to_string_lossy().to_string(),
-        "--Mapper.snapshot_path".to_string(),
-        snapshots_dir.to_string_lossy().to_string(),
-        "--Mapper.snapshot_frames_freq".to_string(),
-        "5".to_string(),
-    ];
-    let mapper_ctx = ColmapPhaseCtx {
-        phase: "mapper".to_string(),
-        phase_label: "3/3 稀疏重建".to_string(),
-        total_images: img_count,
-        start_time,
-        registered_count: registered_count.clone(),
-    };
-    let mapper_res = run_step_command_with_colmap(
-        manager,
-        app,
-        "colmap",
-        colmap,
-        &mapper_args,
-        cancel_rx,
-        Some(mapper_ctx),
-    )
-    .await;
-
-    watcher_handle.abort();
-    let _ = std::fs::remove_dir_all(&snapshots_dir);
-
-    if !mapper_res? {
-        return Ok(None);
-    }
-
-    let proj_clone = project_dir.to_path_buf();
-    let final_snap = tokio::task::spawn_blocking(move || promote_largest_sparse_model(&proj_clone))
-        .await
-        .map_err(|e| format!("解析 COLMAP 产物任务异常: {e}"))?
-        .map_err(|_| {
-            "COLMAP 未能成功生成稀疏点云与相机位姿（常见原因：初始图像对匹配不足、纯旋转无平移或画面模糊；建议切换为 exhaustive 匹配策略或提高抽帧密度后重试）".to_string()
-        })?;
-
-    if final_snap.snapshot_id != "0" && final_snap.snapshot_id != "sparse" {
-        emit_stage_log(
-            app,
-            "colmap",
-            format!(
-                "[Studio] 检测到最大子模型为 sparse/{}（{} 帧, {} 点），已自动设为 sparse/0 主模型",
-                final_snap.snapshot_id, final_snap.registered_images, final_snap.point_count
-            ),
-        );
-    }
-
-    if final_snap.registered_images == 0 {
-        return Err("COLMAP 注册相机数为 0，无法继续进行 3DGS 训练".to_string());
-    }
-
-    let reg = final_snap.registered_images;
-    let _ = app.emit("colmap-snapshot", final_snap);
-    let _ = app.emit(
-        "colmap-progress",
-        ColmapProgressPayload {
-            phase: "done".to_string(),
-            phase_label: "重建完成".to_string(),
-            phase_percent: 100.0,
-            overall_percent: 100.0,
-            processed: reg,
-            total: img_count,
-            registered_images: reg,
-            elapsed_secs: start_time.elapsed().as_secs_f64(),
-        },
-    );
-
-    Ok(Some((colmap_dir, img_count)))
 }
 
 fn ps_download_helper(tool_label: &str, url: &str, mirror: bool, out_zip: &Path, out_dir: &Path) -> String {
@@ -1399,12 +1686,13 @@ async fn execute_tools_setup_steps(
         emit_stage_log(
             app,
             "env-setup",
-            "[ToolsSetup] 正在从 GitHub Releases 下载 Brush (Windows x64)...",
+            &format!(
+                "[ToolsSetup] 正在从 GitHub Releases 下载锁定版本 Brush {PINNED_BRUSH_VERSION} (Windows x64)..."
+            ),
         );
         let brush_dir = tools_dir.join("brush");
         let zip_path = tools_dir.join("brush.zip");
-        let raw_url = "https://github.com/ArthurBrussee/brush/releases/latest/download/brush-app-x86_64-pc-windows-msvc.zip";
-        let ps_script = ps_download_helper("Brush", raw_url, req.use_mirror, &zip_path, &brush_dir);
+        let ps_script = ps_download_helper("Brush", PINNED_BRUSH_URL, req.use_mirror, &zip_path, &brush_dir);
         let args = vec![
             "-NoProfile".to_string(),
             "-ExecutionPolicy".to_string(),
@@ -1415,10 +1703,21 @@ async fn execute_tools_setup_steps(
         if !run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await? {
             return Ok(false);
         }
-        if detect_toolchain().brush_path.is_none() {
-            return Err("Brush 解压后未检测到 brush_app.exe / brush.exe，请检查网络或关闭镜像重试".to_string());
+        let tc_after = detect_toolchain();
+        let brush_path = tc_after.brush_path.ok_or_else(|| {
+            "Brush 解压后未检测到 brush_app.exe / brush.exe，请检查网络或关闭镜像重试".to_string()
+        })?;
+        let actual_sha = sha256_file(Path::new(&brush_path))?;
+        if !actual_sha.eq_ignore_ascii_case(PINNED_BRUSH_EXE_SHA256) {
+            return Err(format!(
+                "Brush 可执行文件 SHA-256 校验失败: 期望 {PINNED_BRUSH_EXE_SHA256} (zip {PINNED_BRUSH_ZIP_SHA256})，实际 {actual_sha}"
+            ));
         }
-        emit_stage_log(app, "env-setup", "[ToolsSetup] ✅ Brush 下载并解压完成");
+        emit_stage_log(
+            app,
+            "env-setup",
+            format!("[ToolsSetup] ✅ Brush {PINNED_BRUSH_VERSION} 下载并校验完成 (sha256: {actual_sha})"),
+        );
     }
 
     if req.download_ffmpeg {
@@ -1494,6 +1793,401 @@ async fn execute_tools_setup_steps(
         }
         emit_stage_log(app, "env-setup", "[ToolsSetup] ✅ COLMAP 下载并解压完成");
     }
+
+    Ok(true)
+}
+
+#[derive(Debug, Clone)]
+struct AiPackLayout {
+    python_dir: Option<(PathBuf, &'static str)>,
+    checkpoints_dir: Option<PathBuf>,
+    root_pt_files: Vec<PathBuf>,
+    manifest_file: Option<PathBuf>,
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn resolve_ai_pack_layout(root: &Path) -> Result<AiPackLayout, String> {
+    if !root.is_dir() {
+        return Err(format!("AI 引擎源目录不存在: {}", root.display()));
+    }
+    let mut cur = root.to_path_buf();
+    for _ in 0..3 {
+        let has_known = cur.join("ai_python").is_dir()
+            || cur.join("ai_venv").is_dir()
+            || cur.join("ai_cache").is_dir()
+            || cur.join("checkpoints").is_dir()
+            || cur.join("tools").is_dir()
+            || cur.join("ai_pack_manifest.json").is_file();
+        if has_known {
+            if cur.join("tools").is_dir()
+                && (cur.join("tools/ai_python").is_dir()
+                    || cur.join("tools/ai_venv").is_dir()
+                    || cur.join("tools/ai_cache").is_dir())
+            {
+                cur = cur.join("tools");
+            }
+            break;
+        }
+        let entries: Vec<PathBuf> = std::fs::read_dir(&cur)
+            .map_err(|e| format!("读取 AI 引擎目录失败: {e}"))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let dirs: Vec<&PathBuf> = entries.iter().filter(|p| p.is_dir()).collect();
+        let has_pt = entries.iter().any(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "pt" | "pth" | "safetensors"))
+                    .unwrap_or(false)
+        });
+        if has_pt || dirs.len() != 1 || entries.len() != 1 {
+            break;
+        }
+        cur = dirs[0].clone();
+    }
+
+    let python_dir = if cur.join("ai_python").is_dir() {
+        Some((cur.join("ai_python"), "ai_python"))
+    } else if cur.join("ai_venv").is_dir() {
+        Some((cur.join("ai_venv"), "ai_venv"))
+    } else {
+        None
+    };
+
+    let checkpoints_dir = if cur.join("ai_cache/checkpoints").is_dir() {
+        Some(cur.join("ai_cache/checkpoints"))
+    } else if cur.join("checkpoints").is_dir() {
+        Some(cur.join("checkpoints"))
+    } else {
+        None
+    };
+
+    let mut root_pt_files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&cur) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if matches!(ext.to_ascii_lowercase().as_str(), "pt" | "pth" | "safetensors") {
+                        root_pt_files.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest_file = cur.join("ai_pack_manifest.json");
+    let manifest_file = manifest_file.is_file().then_some(manifest_file);
+
+    if python_dir.is_none() && checkpoints_dir.is_none() && root_pt_files.is_empty() {
+        return Err(
+            "未识别到有效的 AI 引擎包内容（需包含 ai_python/、ai_venv/、ai_cache/checkpoints/ 或 .pt 权重文件）"
+                .to_string(),
+        );
+    }
+
+    Ok(AiPackLayout {
+        python_dir,
+        checkpoints_dir,
+        root_pt_files,
+        manifest_file,
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目标目录失败 ({}): {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| format!("读取源目录失败 ({}): {e}", src.display()))?
+        .flatten()
+    {
+        let s = entry.path();
+        let d = dst.join(entry.file_name());
+        if s.is_dir() {
+            copy_dir_recursive(&s, &d)?;
+        } else if s.is_file() {
+            std::fs::copy(&s, &d)
+                .map_err(|e| format!("复制文件失败 ({} -> {}): {e}", s.display(), d.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn install_ai_pack_layout_into_tools(
+    layout: &AiPackLayout,
+    tools_dir: &Path,
+    prefer_move: bool,
+) -> Result<(), String> {
+    if let Some((ref src_py, target_name)) = layout.python_dir {
+        let target_py = tools_dir.join(target_name);
+        let backup_py = tools_dir.join(format!("_{target_name}_backup_tmp"));
+        if backup_py.exists() {
+            let _ = std::fs::remove_dir_all(&backup_py);
+        }
+        let had_old = target_py.exists();
+        if had_old {
+            std::fs::rename(&target_py, &backup_py)
+                .map_err(|e| format!("备份旧 AI Python 目录失败（可能仍有进程占用）: {e}"))?;
+        }
+
+        let install_res = if prefer_move {
+            std::fs::rename(src_py, &target_py).or_else(|_| copy_dir_recursive(src_py, &target_py))
+        } else {
+            copy_dir_recursive(src_py, &target_py)
+        };
+
+        if let Err(err) = install_res {
+            if target_py.exists() {
+                let _ = std::fs::remove_dir_all(&target_py);
+            }
+            if had_old && backup_py.exists() {
+                let _ = std::fs::rename(&backup_py, &target_py);
+            }
+            return Err(err);
+        }
+
+        if had_old && backup_py.exists() {
+            let _ = std::fs::remove_dir_all(&backup_py);
+        }
+    }
+
+    let target_ckpt_dir = tools_dir.join("ai_cache").join("checkpoints");
+    if let Some(ref src_ckpts) = layout.checkpoints_dir {
+        copy_dir_recursive(src_ckpts, &target_ckpt_dir)?;
+    }
+    if !layout.root_pt_files.is_empty() {
+        std::fs::create_dir_all(&target_ckpt_dir)
+            .map_err(|e| format!("创建权重目录失败: {e}"))?;
+        for pt in &layout.root_pt_files {
+            if let Some(name) = pt.file_name() {
+                std::fs::copy(pt, target_ckpt_dir.join(name))
+                    .map_err(|e| format!("复制权重文件失败 ({}): {e}", pt.display()))?;
+            }
+        }
+    }
+
+    if let Some(ref manifest) = layout.manifest_file {
+        let _ = std::fs::copy(manifest, tools_dir.join("ai_pack_manifest.json"));
+    }
+
+    Ok(())
+}
+
+fn ps_ai_pack_download_script(url: &str, use_mirror: bool, out_pkg: &Path) -> String {
+    let mirror_url = if use_mirror && url.starts_with("https://github.com/") {
+        format!("https://ghfast.top/{url}")
+    } else {
+        String::new()
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Add-Type -AssemblyName System.Net.Http; \
+         function Download-AiPack($u, $dest) {{ \
+           if (Test-Path $dest) {{ Remove-Item -Force $dest }}; \
+           $client = New-Object System.Net.Http.HttpClient; \
+           $client.Timeout = [TimeSpan]::FromMinutes(180); \
+           $client.DefaultRequestHeaders.UserAgent.ParseAdd('3DGS-Studio/1.0'); \
+           $resp = $client.GetAsync($u, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result; \
+           $resp.EnsureSuccessStatusCode() | Out-Null; \
+           $ctype = ''; if ($resp.Content.Headers.ContentType) {{ $ctype = $resp.Content.Headers.ContentType.MediaType }}; \
+           if ($ctype -like 'text/html*') {{ throw \"下载链接返回了 HTML 页面而非压缩包 ($u)\" }}; \
+           $total = $resp.Content.Headers.ContentLength; \
+           $inStream = $resp.Content.ReadAsStreamAsync().Result; \
+           $outStream = [System.IO.File]::Create($dest); \
+           $buf = New-Object byte[] 262144; \
+           $readTotal = [long]0; \
+           $sw = [System.Diagnostics.Stopwatch]::StartNew(); \
+           while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{ \
+             $outStream.Write($buf, 0, $n); \
+             $readTotal += $n; \
+             if ($sw.ElapsedMilliseconds -ge 350) {{ \
+               $dlMb = [math]::Round($readTotal / 1MB, 1); \
+               if ($total -and $total -gt 0) {{ \
+                 $totMb = [math]::Round($total / 1MB, 1); \
+                 $pct = [math]::Min(100, [math]::Round(($readTotal * 100.0) / $total, 1)); \
+                 Write-Output \"PROGRESS:AI-Pack:downloading:${{pct}}:${{dlMb}}:${{totMb}}\"; \
+               }} else {{ \
+                 Write-Output \"PROGRESS:AI-Pack:downloading:0:${{dlMb}}:\"; \
+               }} \
+               $sw.Restart(); \
+             }} \
+           }} \
+           $outStream.Close(); $inStream.Close(); $client.Dispose(); \
+           $dlMb = [math]::Round($readTotal / 1MB, 1); \
+           Write-Output \"PROGRESS:AI-Pack:done:100:${{dlMb}}:${{dlMb}}\"; \
+         }}; \
+         $mUrl = {}; $rUrl = {}; $dest = {}; \
+         if ($mUrl) {{ try {{ Download-AiPack $mUrl $dest }} catch {{ Write-Host \"[Mirror Fallback] $_\"; Download-AiPack $rUrl $dest }} }} else {{ Download-AiPack $rUrl $dest }}",
+        ps_quote(&mirror_url),
+        ps_quote(url),
+        ps_quote(&out_pkg.to_string_lossy()),
+    )
+}
+
+fn ps_ai_pack_extract_script(archive: &Path, staging_dir: &Path) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $a = {}; $d = {}; \
+         if (Test-Path $d) {{ Remove-Item -Recurse -Force $d }}; \
+         New-Item -ItemType Directory -Force -Path $d | Out-Null; \
+         Write-Output 'PROGRESS:AI-Pack:extracting:100:0:0'; \
+         $entries = & tar -tf $a 2>$null; \
+         if ($LASTEXITCODE -eq 0 -and $entries) {{ \
+           foreach ($e in $entries) {{ \
+             $line = [string]$e; \
+             if ($line -match '(^|[\\\\/])\\.\\.([\\\\/]|$)' -or $line -match '^([A-Za-z]:|[\\\\/])') {{ \
+               throw \"压缩包包含不安全路径（Zip Slip 拦截）: $line\"; \
+             }} \
+           }} \
+         }}; \
+         try {{ & tar -xf $a -C $d; if ($LASTEXITCODE -ne 0) {{ throw 'tar failed' }} }} catch {{ \
+           if ($a -match '\\.zip$') {{ Expand-Archive -Path $a -DestinationPath $d -Force }} else {{ throw \"解压失败，请确认压缩包格式为 .zip 或 .tar.gz: $_\" }} \
+         }}; \
+         Write-Output 'PROGRESS:AI-Pack:done:100:0:0'",
+        ps_quote(&archive.to_string_lossy()),
+        ps_quote(&staging_dir.to_string_lossy()),
+    )
+}
+
+async fn execute_install_ai_pack_steps(
+    manager: &ProcessManager,
+    app: &AppHandle,
+    tools_dir: &Path,
+    req: &InstallAiPackRequest,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<bool, String> {
+    let ps_exe = PathBuf::from("powershell");
+    let staging_dir = tools_dir.join("_ai_pack_staging");
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+
+    let downloaded_temp: Option<PathBuf> = if req.mode == "online_url" {
+        let ext = if req.source.to_ascii_lowercase().contains(".tar.gz") {
+            ".tar.gz"
+        } else if req.source.to_ascii_lowercase().contains(".tgz") {
+            ".tgz"
+        } else {
+            ".zip"
+        };
+        let tmp_pkg = tools_dir.join(format!("_ai_pack_download{ext}"));
+        emit_stage_log(
+            app,
+            "env-setup",
+            format!("[AI-Pack] 正在从 {} 下载 AI 引擎包...", req.source),
+        );
+        let dl_script = ps_ai_pack_download_script(&req.source, req.use_mirror, &tmp_pkg);
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            dl_script,
+        ];
+        if !run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await? {
+            let _ = std::fs::remove_file(&tmp_pkg);
+            return Ok(false);
+        }
+        Some(tmp_pkg)
+    } else {
+        None
+    };
+
+    if req.mode == "online_url" || req.mode == "offline_archive" {
+        let archive_path = downloaded_temp
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&req.source));
+
+        if let Some(expected) = req
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            emit_stage_log(app, "env-setup", "[AI-Pack] 正在校验压缩包 SHA-256...");
+            let arch_owned = archive_path.to_path_buf();
+            let actual = tokio::task::spawn_blocking(move || sha256_file(&arch_owned))
+                .await
+                .map_err(|e| format!("校验任务异常: {e}"))??;
+            if !actual.eq_ignore_ascii_case(expected) {
+                if let Some(ref tmp) = downloaded_temp {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Err(format!(
+                    "AI 引擎包 SHA-256 校验失败: 期望 {expected}，实际 {actual}"
+                ));
+            }
+            emit_stage_log(app, "env-setup", format!("[AI-Pack] SHA-256 校验通过: {actual}"));
+        }
+
+        emit_stage_log(
+            app,
+            "env-setup",
+            format!("[AI-Pack] 正在解压 {} 到暂存目录...", archive_path.display()),
+        );
+        let extract_script = ps_ai_pack_extract_script(archive_path, &staging_dir);
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            extract_script,
+        ];
+        let extract_ok = run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await;
+        if let Some(ref tmp) = downloaded_temp {
+            let _ = std::fs::remove_file(tmp);
+        }
+        if !extract_ok? {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Ok(false);
+        }
+
+        let staging_clone = staging_dir.clone();
+        let tools_clone = tools_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let layout = resolve_ai_pack_layout(&staging_clone)?;
+            install_ai_pack_layout_into_tools(&layout, &tools_clone, true)?;
+            let _ = std::fs::remove_dir_all(&staging_clone);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("部署任务异常: {e}"))??;
+    } else {
+        emit_stage_log(
+            app,
+            "env-setup",
+            format!("[AI-Pack] 正在从目录 {} 导入 AI 引擎与权重...", req.source),
+        );
+        let src_dir = PathBuf::from(&req.source);
+        let tools_clone = tools_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let layout = resolve_ai_pack_layout(&src_dir)?;
+            install_ai_pack_layout_into_tools(&layout, &tools_clone, false)
+        })
+        .await
+        .map_err(|e| format!("目录导入任务异常: {e}"))??;
+    }
+
+    emit_stage_log(app, "env-setup", "[AI-Pack] 正在探测更新后的 AI 环境...");
+    let report = tokio::task::spawn_blocking(probe_ai_environment)
+        .await
+        .map_err(|e| format!("AI 探测任务异常: {e}"))?;
+
+    emit_stage_log(
+        app,
+        "env-setup",
+        format!(
+            "[AI-Pack] ✅ 部署完成: Python={}, VGGT={}, SAM2={}, VGGT权重={}",
+            report.python_path.as_deref().unwrap_or("未检测到"),
+            if report.vggt_ready { "就绪" } else { "未就绪" },
+            if report.sam2_ready { "就绪" } else { "未就绪" },
+            if report.vggt_checkpoint_exists { "存在" } else { "缺失" },
+        ),
+    );
 
     Ok(true)
 }
@@ -1590,6 +2284,24 @@ async fn stream_reader<R: AsyncRead + Unpin>(
                     }
                 } else if let Some(ctx) = &colmap_ctx {
                     if let Some(progress) = parse_colmap_line(trimmed, ctx).await {
+                        let _ = app.emit(
+                            "geometry-progress",
+                            GeometryProgressPayload {
+                                project_id: ctx.project_id.clone(),
+                                run_id: ctx.run_id.clone(),
+                                engine: "colmap".to_string(),
+                                phase: progress.phase.clone(),
+                                phase_label: progress.phase_label.clone(),
+                                phase_percent: progress.phase_percent,
+                                overall_percent: progress.overall_percent,
+                                processed: progress.processed,
+                                total: progress.total,
+                                registered_images: progress.registered_images,
+                                elapsed_secs: progress.elapsed_secs,
+                                indeterminate: false,
+                                peak_vram_mb: None,
+                            },
+                        );
                         let _ = app.emit("colmap-progress", progress);
                     }
                 }
@@ -1791,5 +2503,35 @@ mod tests {
         assert!((p1.loss.unwrap() - 0.0234).abs() < 1e-6);
         assert!((p1.psnr.unwrap() - 27.81).abs() < 1e-6);
         assert_eq!(p1.eta.as_deref(), Some("0:03:12"));
+    }
+
+    #[test]
+    fn test_resolve_ai_pack_layout_and_install_preserves_other_tools() {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_aipack_test_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pack_root = base.join("pack_wrapper/tools");
+        let tools_dir = base.join("app_tools");
+        std::fs::create_dir_all(pack_root.join("ai_python")).unwrap();
+        std::fs::write(pack_root.join("ai_python/python.exe"), b"py").unwrap();
+        std::fs::create_dir_all(pack_root.join("ai_cache/checkpoints")).unwrap();
+        std::fs::write(pack_root.join("ai_cache/checkpoints/vggt_1b_model.pt"), b"w").unwrap();
+        std::fs::create_dir_all(tools_dir.join("brush")).unwrap();
+        std::fs::write(tools_dir.join("brush/brush_app.exe"), b"brush").unwrap();
+
+        let layout = resolve_ai_pack_layout(&base.join("pack_wrapper")).unwrap();
+        assert!(layout.python_dir.is_some());
+        assert!(layout.checkpoints_dir.is_some());
+        install_ai_pack_layout_into_tools(&layout, &tools_dir, true).unwrap();
+
+        assert!(tools_dir.join("ai_python/python.exe").is_file());
+        assert!(tools_dir.join("ai_cache/checkpoints/vggt_1b_model.pt").is_file());
+        assert!(tools_dir.join("brush/brush_app.exe").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
