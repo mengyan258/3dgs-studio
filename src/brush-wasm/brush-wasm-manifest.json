@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "engine": "brush-js (WebGPU)",
+  "crateName": "brush-js",
+  "crateVersion": "1.0.0",
+  "upstreamRepo": "https://github.com/ArthurBrussee/brush",
+  "upstreamCommit": "d43bd1e6b232c4d85112bdf7ad1c317b3973915e",
+  "upstreamCommitDate": "2026-11-22 16:18:39 +0100",
+  "upstreamCommitSubject": "Bump Rust to 1.100, rerun, glam and CI actions (#566)",
+  "localPatches": [
+    {
+      "path": "apps/brush-js/Cargo.toml",
+      "summary": "Add brush-serde dependency for binary PLY export"
+    },
+    {
+      "path": "apps/brush-js/src/lib.rs",
+      "summary": "Expose BrushMessage.upAxis/sceneScale getters, BrushSplats.exportPly(), and BrushApp.startTrainingFromUrl()"
+    },
+    {
+      "path": "Cargo.toml / Cargo.lock",
+      "summary": "Patch cubecl (303a491e) locally for brush-serde and browser WebGPU timestamp quantization"
+    },
+    {
+      "path": "cubecl-wgpu/src/compute/timings.rs & cubecl-runtime/src/tune/tuner.rs",
+      "summary": "Handle browser WebGPU 100us quantized equal timestamps (raw_end == raw_start -> 1ns span) and avoid autotune panic when all candidates are unmeasured"
+    }
+  ],
+  "buildMethod": {
+    "tool": "wasm-pack",
+    "toolVersion": "0.15.1",
+    "rustcVersion": "1.99.1 (58cf8f9c3 2026-10-13)",
+    "target": "wasm32-unknown-unknown",
+    "profile": "release",
+    "bundlerTarget": "bundler",
+    "command": "wasm-pack build apps/brush-js --target bundler --release --out-dir ../../src/brush-wasm",
+    "wasmOptFlags": [
+      "-Oz",
+      "--converge",
+      "--enable-bulk-memory",
+      "--enable-nontrapping-float-to-int"
+    ]
+  },
+  "files": {
+    "brush_js_bg.wasm": {
+      "sizeBytes": 37365342,
+      "sha256": "821fa051509a7c79ca6e74325c9701513c117c2a88554c5465c72887b8ec388c"
+    },
+    "brush_js_bg.js": {
+      "sizeBytes": 83343,
+      "sha256": "109e57c03bee5736eb4c9392c89831f2a3211523d3f61840bb202906a20a37c3"
+    },
+    "brush_js.js": {
+      "sizeBytes": 373,
+      "sha256": "ec95a8241b266d14348c007e25ccdb2bb256346a2d03fefb32e7173c8b32c84a"
+    }
+  }
+}

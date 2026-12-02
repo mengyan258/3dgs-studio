@@ -6,7 +6,7 @@ use crate::reconstruction::artifact::{
     resolve_sparse_model_files, sha256_bytes, InputManifest, InputManifestImage,
 };
 use crate::reconstruction::resolve_dataset_dir_for_run;
-use image::{GrayImage, ImageBuffer, Luma};
+use image::{ImageDecoder, GrayImage, ImageBuffer, Luma};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -671,23 +671,56 @@ pub fn clone_mask_set_with_edit(
     save_mask_manifest_and_register(project_dir, &new_dir, &manifest, None)
 }
 
+/// Create a brand-new immutable Mask Set version with toggled polarity,
+/// preserving the original Mask Set and all historical model references intact.
 pub fn toggle_mask_set_polarity(project_dir: &Path, mask_set_id: &str, invert: bool) -> Result<MaskSet, String> {
-    let manifest = load_mask_set_manifest(project_dir, mask_set_id)?;
-    let ms = get_mask_set(project_dir, mask_set_id)?;
-    let mut updated = manifest;
-    updated.invert_polarity = invert;
-    let json = serde_json::to_string_pretty(&updated)
-        .map_err(|e| format!("序列化 Mask manifest 失败: {e}"))?;
-    std::fs::write(&ms.manifest_path, &json)
-        .map_err(|e| format!("更新 Mask manifest 失败: {e}"))?;
-    let hash = sha256_bytes(json.as_bytes());
-    let conn = open_project_db(project_dir)?;
-    conn.execute(
-        "UPDATE mask_sets SET invert_polarity = ?1, manifest_hash = ?2 WHERE id = ?3",
-        params![if invert { 1i64 } else { 0i64 }, hash, mask_set_id],
-    )
-    .map_err(|e| format!("更新 Mask 极性失败: {e}"))?;
-    get_mask_set(project_dir, mask_set_id)
+    let base_manifest = load_mask_set_manifest(project_dir, mask_set_id)?;
+    let base_ms = get_mask_set(project_dir, mask_set_id)?;
+    if base_manifest.invert_polarity == invert {
+        return Ok(base_ms);
+    }
+
+    let (new_id, new_dir) = allocate_mask_set_dir(project_dir, "invert")?;
+    let masks_out_dir = new_dir.join("masks");
+    let mut new_entries = Vec::with_capacity(base_manifest.entries.len());
+
+    for entry in &base_manifest.entries {
+        if let Some(ref src_p_str) = entry.mask_path {
+            let src_p = Path::new(src_p_str);
+            if src_p.is_file() {
+                let dest_mask = masks_out_dir.join(format!("{}.png", entry.dataset_stem));
+                std::fs::copy(src_p, &dest_mask)
+                    .map_err(|e| format!("复制 Mask 文件失败 ({}): {e}", entry.dataset_stem))?;
+                let sha = sha256_file(&dest_mask).ok();
+                new_entries.push(MaskEntry {
+                    mask_path: Some(dest_mask.to_string_lossy().to_string()),
+                    sha256: sha,
+                    ..entry.clone()
+                });
+                continue;
+            }
+        }
+        new_entries.push(entry.clone());
+    }
+
+    let new_name = if invert {
+        format!("{} (反相)", base_manifest.name)
+    } else {
+        format!("{} (还原正相)", base_manifest.name)
+    };
+
+    let manifest = MaskSetManifest {
+        schema_version: 1,
+        mask_set_id: new_id,
+        name: new_name,
+        source_type: "inverted".to_string(),
+        geometry_run_id: base_manifest.geometry_run_id,
+        invert_polarity: invert,
+        entries: new_entries,
+        unmatched_source_files: base_manifest.unmatched_source_files,
+        created_at: now_iso(),
+    };
+    save_mask_manifest_and_register(project_dir, &new_dir, &manifest, base_ms.tool_info_json)
 }
 
 /// Register masks produced in `out_masks_dir` (e.g. by SAM 2) into a new immutable `MaskSet`.
@@ -885,7 +918,24 @@ pub fn materialize_training_input_dataset(
             if ms.invert_polarity {
                 normalize_and_write_mask_png(src_mask, &dst_mask, tw, th, true)?;
             } else {
-                normalize_and_write_mask_png(src_mask, &dst_mask, tw, th, false)?;
+                let is_ready_l8_png = src_mask
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("png"))
+                    .unwrap_or(false)
+                    && image::ImageReader::open(src_mask)
+                        .ok()
+                        .and_then(|r| r.into_decoder().ok())
+                        .map(|d| d.color_type() == image::ColorType::L8)
+                        .unwrap_or(false);
+                if is_ready_l8_png {
+                    if std::fs::hard_link(src_mask, &dst_mask).is_err() {
+                        std::fs::copy(src_mask, &dst_mask)
+                            .map_err(|e| format!("复制 Mask 文件失败: {e}"))?;
+                    }
+                } else {
+                    normalize_and_write_mask_png(src_mask, &dst_mask, tw, th, false)?;
+                }
             }
         }
 
@@ -1016,18 +1066,65 @@ mod tests {
         assert!(blocked.is_err());
         assert!(blocked.unwrap_err().contains("MASK_MISSING"));
 
-        // Fill missing frames with white & enable polarity inversion
+        // Fill missing frames with white & enable polarity inversion -> MUST create a new immutable version
         let filled = create_white_filled_mask_set(&proj_dir, &ms.id, "geo_001_vggt").unwrap();
         assert_eq!(filled.covered_count, 2);
-        let inverted = toggle_mask_set_polarity(&proj_dir, &filled.id, true).unwrap();
+        assert!(!filled.invert_polarity);
+        let filled_hash_before = filled.manifest_hash.clone();
 
+        // Materialize model_dir with filled (non-inverted)
+        let (input_ds_filled, _summary_filled) =
+            materialize_training_input_dataset(&proj_dir, &model_dir, "geo_001_vggt", Some(&filled.id)).unwrap();
+        let filled_m1_before = image::open(input_ds_filled.join("masks/batch_001_img.png"))
+            .unwrap()
+            .to_luma8();
+        assert_eq!(filled_m1_before.get_pixel(0, 0)[0], 0);
+
+        // Inverting polarity must generate a new MaskSet ID and leave `filled` untouched
+        let inverted = toggle_mask_set_polarity(&proj_dir, &filled.id, true).unwrap();
+        assert_ne!(inverted.id, filled.id);
+        assert!(inverted.invert_polarity);
+        assert_ne!(inverted.mask_dir, filled.mask_dir);
+
+        let filled_after = get_mask_set(&proj_dir, &filled.id).unwrap();
+        assert!(!filled_after.invert_polarity);
+        assert_eq!(filled_after.manifest_hash, filled_hash_before);
+
+        let model_dir_inv = proj_dir.join("models/version_002");
+        std::fs::create_dir_all(&model_dir_inv).unwrap();
         let (input_ds, _summary) =
-            materialize_training_input_dataset(&proj_dir, &model_dir, "geo_001_vggt", Some(&inverted.id)).unwrap();
+            materialize_training_input_dataset(&proj_dir, &model_dir_inv, "geo_001_vggt", Some(&inverted.id)).unwrap();
         let out_m1 = image::open(input_ds.join("masks/batch_001_img.png")).unwrap().to_luma8();
         let out_m2 = image::open(input_ds.join("masks/batch_002_img.png")).unwrap().to_luma8();
         assert_eq!((out_m1.width(), out_m1.height()), (8, 6));
         assert_eq!(out_m1.get_pixel(0, 0)[0], 255); // inverted from 0 -> 255
         assert_eq!(out_m2.get_pixel(0, 0)[0], 0);   // inverted from 255 -> 0
+
+        // Editing a frame must also generate a new MaskSet version and leave previous versions unchanged
+        let mut png_bytes = Vec::new();
+        let edit_img: GrayImage = ImageBuffer::from_pixel(8, 6, Luma([128u8]));
+        edit_img
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let edited = clone_mask_set_with_edit(
+            &proj_dir,
+            Some(&inverted.id),
+            "geo_001_vggt",
+            "batch_001_img",
+            &png_bytes,
+            None,
+        )
+        .unwrap();
+        assert_ne!(edited.id, inverted.id);
+        assert_ne!(edited.id, filled.id);
+        assert!(edited.invert_polarity);
+        let inverted_after = get_mask_set(&proj_dir, &inverted.id).unwrap();
+        assert_eq!(inverted_after.manifest_hash, inverted.manifest_hash);
+        // Historical model_dir input-dataset remains intact
+        let filled_m1_still = image::open(input_ds_filled.join("masks/batch_001_img.png"))
+            .unwrap()
+            .to_luma8();
+        assert_eq!(filled_m1_still.get_pixel(0, 0)[0], 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

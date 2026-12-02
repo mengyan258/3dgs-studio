@@ -106,3 +106,36 @@
 - **实测结果**：
   - 退出码：`0`，耗时 `9.79s`
   - 预测分数 `0.9453125`，输出 `L` 单通道灰度 PNG（`2160×3840`，像素值仅含 `[0, 255]`），排除前景像素 `634,337`（占比 `7.65%`）。
+
+## 3. `brush-js` WebGPU 训练迁移与端到端实机验收 (2026-12-02)
+
+### 3.1 内置 WASM 制品与运行时校验基线
+
+- **WASM 引擎清单**（[brush-wasm-manifest.json](file:///D:/cxkf/rust/project/3DGS/src/brush-wasm/brush-wasm-manifest.json)）：
+  - Crate：`brush-js 1.0.0`（WebGPU），上游 `ArthurBrussee/brush` 提交 `d43bd1e6b232c4d85112bdf7ad1c317b3973915e`
+  - 构建方式：`wasm-pack build apps/brush-js --target bundler --release --out-dir ../../src/brush-wasm`（`wasm-pack 0.15.1`、`rustc 1.99.1`、`wasm-opt -Oz --converge`）
+  - `brush_js_bg.wasm`：`37,365,342` bytes，固定 SHA-256 = `821fa051509a7c79ca6e74325c9701513c117c2a88554c5465c72887b8ec388c`
+  - `brush_js_bg.js`：`83,343` bytes，SHA-256 = `109e57c03bee5736eb4c9392c89831f2a3211523d3f61840bb202906a20a37c3`
+  - `brush_js.js`：`373` bytes，SHA-256 = `ec95a8241b266d14348c007e25ccdb2bb256346a2d03fefb32e7173c8b32c84a`
+- **校验行为**：
+  - 开发态（`tauri::is_dev()`）直接对磁盘 `src/brush-wasm/brush_js_bg.wasm` 计算 SHA-256；发布包（非 `dev` 模式）通过 `AppHandle::asset_resolver()` 解压并计算内嵌 `brush_js_bg-*.wasm` 资产的真实 SHA-256；若运行时无法读取到 WASM 字节，返回 `brushSha256 = null`、`brushPinnedMatch = false`，不再通过比对编译期常量误报“已校验”。
+  - `train_config.json` 持久化在准备阶段（`prepare_web_train`）、配置解析阶段（`update_web_train_config`）与完成阶段（`complete_web_train`）均严格传播 I/O 错误，前端不再吞掉配置保存失败异常。
+
+### 3.2 `demo2` 完整 WebGPU 训练端到端实测结果 (`version_006` / `run_006`)
+
+- **运行方式**：在 Tauri 2 WebView2 桌面端真实工作台界面打开项目 `demo2`（[demo2](file:///D:/cxkf/rust/project/3DGS/src-tauri/target/debug/projects/demo2)），基于几何版本 `geo_007_vggt`（24 帧，前馈 VGGT 重建）启动 WebGPU 训练至自然收敛并完成 PLY 导出与数据库落盘。
+- **WebGPU 适配器与数据切分**：
+  - `webGpuAdapter`：`vendor = "nvidia"`，`architecture = "lovelace"`（RTX 4060 Laptop GPU）
+  - 数据集切分：`24` 帧 → `21` 训练视角 / `3` 验证视角（`eval-split-every = 10`）
+- **训练参数**：
+  - `total-train-iters = 1000`、`max-resolution = 1920`、`max-splats = 10000000`、`sh-degree = 3`、`eval-every = 500`、`eval-split-every = 10`、`seed = 42`
+- **实测训练与评估指标**：
+  - Eval @ Step `500`：`PSNR = 14.20 dB`，`SSIM = 0.801`
+  - Eval @ Step `1000`：`PSNR = 15.79 dB`（精确值 `15.78815746307373`），`SSIM = 0.822`（精确值 `0.8217723369598389`）
+  - 训练耗时：`532.58s`（~1.88 it/s，含 1920px 分辨率下 WebGPU/CubeCL 首轮着色器编译与每 200 步 Refine）
+  - 最终高斯点数：`15,621`（`finalShDegree = 3`，`sceneScale = 0.23978564143180847`）
+- **产物与配置落盘校验**：
+  - 导出模型：`models/version_006/point_cloud.ply`（`format binary_little_endian 1.0`，`element vertex 15621`，`SH degree: 3`，大小 `3,688,139` bytes / `3.52 MB`）
+  - 模型 SHA-256：`f65691f3aab4af3ad141418421947ac71fe0a483a3ee50cbfb96e2808af70954`
+  - 训练配置：已同时写入 [training/run_006/train_config.json](file:///D:/cxkf/rust/project/3DGS/src-tauri/target/debug/projects/demo2/training/run_006/train_config.json) 与 [models/version_006/train_config.json](file:///D:/cxkf/rust/project/3DGS/src-tauri/target/debug/projects/demo2/models/version_006/train_config.json)（`status = "completed"`，完整记录 `initialBrushConfig`、`resolvedBrushConfig`、`requestedParams`、`brushWasm`、`webGpuAdapter`、`elapsedSecs`、`finalSplatCount`、`lastPsnr`、`lastSsim`、`plySha256`、`plySizeBytes`）
+  - 项目数据库：`project.db` `model_versions` 表新增 `version_006`（`name = "V6"`，`engine = "brush-webgpu"`，`total_steps = 1000`，`geometry_run_id = "geo_007_vggt"`）。

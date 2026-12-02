@@ -4,6 +4,7 @@ import type {
   BrushMessage,
   Training as BrushTrainingType,
 } from "../brush-wasm/brush_js";
+import brushWasmManifest from "../brush-wasm/brush-wasm-manifest.json";
 import {
   MetricPoint,
   ProcessLogPayload,
@@ -59,6 +60,12 @@ export interface BrushTrainerCallbacks {
 
 interface SharedRuntime {
   adapter: GPUAdapter;
+  adapterInfo: {
+    vendor?: string;
+    architecture?: string;
+    device?: string;
+    description?: string;
+  };
   device: GPUDevice;
   app: BrushAppType;
 }
@@ -129,7 +136,23 @@ export async function getSharedBrushRuntime(): Promise<SharedRuntime> {
       const mod = await loadBrushModule();
       const app = new mod.BrushApp();
       app.initExisting(adapter, device, device.queue);
-      return { adapter, device, app };
+      const rawInfo = (
+        adapter as unknown as {
+          info?: {
+            vendor?: string;
+            architecture?: string;
+            device?: string;
+            description?: string;
+          };
+        }
+      ).info;
+      const adapterInfo = {
+        vendor: rawInfo?.vendor,
+        architecture: rawInfo?.architecture,
+        device: rawInfo?.device,
+        description: rawInfo?.description,
+      };
+      return { adapter, adapterInfo, device, app };
     })().catch((err) => {
       sharedRuntimePromise = null;
       throw err;
@@ -260,8 +283,8 @@ class BrushTrainerController {
             message: reason,
           },
         });
-      } catch {
-        // ignore
+      } catch (err) {
+        this.emitLog(`[brush-js Error] 清理已取消训练会话失败: ${String(err)}`, "stderr");
       }
     }
   }
@@ -295,6 +318,22 @@ class BrushTrainerController {
     });
 
     let session: WebTrainSession | null = null;
+    const trainStartedMs = performance.now();
+    const requestedParams = {
+      geometryRunId: params.geometryRunId,
+      maskSetId: params.maskSetId,
+      useMasks: params.useMasks,
+      maxIterations: params.maxIterations,
+      maxResolution: params.maxResolution,
+      maxSplats: params.maxSplats,
+      shDegree: params.shDegree,
+      evalEvery: params.evalEvery,
+      evalSplitEvery: params.evalSplitEvery,
+      extraArgs: params.extraArgs,
+    };
+    let capturedInitialConfig: Record<string, unknown> | null = null;
+    let capturedResolvedConfig: Record<string, unknown> | null = null;
+
     try {
       const runtime = await getSharedBrushRuntime();
       const mod = await loadBrushModule();
@@ -306,6 +345,8 @@ class BrushTrainerController {
           geometryRunId: params.geometryRunId,
           maskSetId: params.maskSetId,
           useMasks: params.useMasks,
+          requestedParams,
+          webgpuAdapter: runtime.adapterInfo,
         },
       });
       this.activeSession = session;
@@ -327,10 +368,13 @@ class BrushTrainerController {
         throw new Error("训练已取消");
       }
 
+      const currentSession = session;
+      let configPersistError: Error | null = null;
       const training = runtime.app.startTrainingFromUrl(
         datasetUrl,
         async (initialConfig: Record<string, unknown>) => {
           if (this.cancelRequested) return null;
+          capturedInitialConfig = { ...initialConfig };
           const nextConfig: Record<string, unknown> = {
             ...initialConfig,
             "total-train-iters": params.maxIterations,
@@ -345,15 +389,47 @@ class BrushTrainerController {
             nextConfig["eval-split-every"] = params.evalSplitEvery;
           }
           applyExtraCliArgs(nextConfig, params.extraArgs);
+          capturedResolvedConfig = { ...nextConfig };
+          try {
+            await invoke("update_web_train_config", {
+              req: {
+                runDir: currentSession.runDir,
+                modelDir: currentSession.modelDir,
+                requestedParams,
+                initialBrushConfig: capturedInitialConfig,
+                resolvedBrushConfig: capturedResolvedConfig,
+                webgpuAdapter: runtime.adapterInfo,
+              },
+            });
+          } catch (persistErr) {
+            const msg = `保存训练配置失败: ${String(persistErr)}`;
+            configPersistError = new Error(msg);
+            this.emitLog(`[brush-js Error] ${msg}`, "stderr");
+            return null;
+          }
           this.emitLog(
-            `[brush-js] 训练参数: steps=${nextConfig["total-train-iters"]}, maxRes=${nextConfig["max-resolution"]}, maxSplats=${nextConfig["max-splats"]}, sh=${nextConfig["sh-degree"]}`
+            `[brush-js] 训练参数: steps=${nextConfig["total-train-iters"]}, maxRes=${nextConfig["max-resolution"]}, maxSplats=${nextConfig["max-splats"]}, sh=${nextConfig["sh-degree"]}, evalSplit=${nextConfig["eval-split-every"] ?? "off"}`
           );
+          this.updateState({ phaseLabel: "正在加载图像、点云并编译 WebGPU 着色器..." });
           return nextConfig;
         }
       );
 
       this.activeTraining = training;
-      await this.pumpLoop(training, session, mod.BrushMessageKind, params.maxIterations);
+      await this.pumpLoop(
+        training,
+        session,
+        mod.BrushMessageKind,
+        params.maxIterations,
+        () => ({
+          requestedParams,
+          initialBrushConfig: capturedInitialConfig,
+          resolvedBrushConfig: capturedResolvedConfig,
+          webGpuAdapter: runtime.adapterInfo,
+          elapsedSecs: Number(((performance.now() - trainStartedMs) / 1000).toFixed(2)),
+        }),
+        () => configPersistError
+      );
     } catch (err) {
       const msg = String(err);
       if (!this.cancelRequested) {
@@ -371,7 +447,9 @@ class BrushTrainerController {
               status: "failed",
               message: `WebGPU 训练失败: ${msg}`,
             },
-          }).catch(() => {});
+          }).catch((abortErr) => {
+            this.emitLog(`[brush-js Error] 清理失败训练会话失败: ${String(abortErr)}`, "stderr");
+          });
         }
       }
       if (this.activeTraining) {
@@ -399,9 +477,18 @@ class BrushTrainerController {
     training: BrushTrainingType,
     session: WebTrainSession,
     Kind: typeof import("../brush-wasm/brush_js").BrushMessageKind,
-    totalSteps: number
+    totalSteps: number,
+    getRunMetadata: () => {
+      requestedParams: Record<string, unknown>;
+      initialBrushConfig: Record<string, unknown> | null;
+      resolvedBrushConfig: Record<string, unknown> | null;
+      webGpuAdapter: Record<string, unknown>;
+      elapsedSecs: number;
+    },
+    getConfigPersistError: () => Error | null
   ) {
     const STEPS_PER_BATCH = 5;
+    let isFirstBatch = true;
     let lastSampleTime = performance.now();
     let lastSampleIter = 0;
     let finishedNormally = false;
@@ -417,7 +504,13 @@ class BrushTrainerController {
         return;
       }
 
-      const msgs = await training.trainSteps(STEPS_PER_BATCH);
+      const batchSteps = isFirstBatch ? 1 : STEPS_PER_BATCH;
+      isFirstBatch = false;
+      const msgs = await training.trainSteps(batchSteps);
+      const persistErr = getConfigPersistError();
+      if (persistErr) {
+        throw persistErr;
+      }
       if (this.cancelRequested || this.activeTraining !== training) {
         return;
       }
@@ -469,6 +562,9 @@ class BrushTrainerController {
       throw new Error("训练结束但未生成任何高斯点 (splats 为空)");
     }
 
+    const metaSnapshot = getRunMetadata();
+    const finalSplatCount = splats.numSplats;
+    const finalShDegree = splats.shDegree;
     const plyBytes = await splats.exportPly();
     splats.free();
 
@@ -491,19 +587,58 @@ class BrushTrainerController {
       `[brush-js] 已保存模型 (${(plyBytes.byteLength / (1024 * 1024)).toFixed(2)} MB): ${session.plyPath}`
     );
 
+    const trainConfigRecord = {
+      requestedParams: metaSnapshot.requestedParams,
+      initialBrushConfig: metaSnapshot.initialBrushConfig,
+      resolvedBrushConfig: metaSnapshot.resolvedBrushConfig,
+      webGpuAdapter: metaSnapshot.webGpuAdapter,
+      elapsedSecs: metaSnapshot.elapsedSecs,
+      finalSplatCount,
+      finalShDegree,
+      trainViews: this.state.trainViews,
+      evalViews: this.state.evalViews,
+      sceneScale: this.state.sceneScale,
+      upAxis: this.state.upAxis,
+      lastPsnr: this.state.lastPsnr,
+      lastSsim: this.state.lastSsim,
+    };
+
+    let mergedToolVersions: Record<string, unknown> = {};
+    if (session.toolVersionsJson) {
+      try {
+        mergedToolVersions = JSON.parse(session.toolVersionsJson) as Record<string, unknown>;
+      } catch {
+        mergedToolVersions = {};
+      }
+    }
+    mergedToolVersions = {
+      ...mergedToolVersions,
+      brushVersion: `${brushWasmManifest.crateName} ${brushWasmManifest.crateVersion} (WebGPU / ${brushWasmManifest.upstreamCommit.slice(0, 7)})`,
+      brushWasm: brushWasmManifest,
+      webGpuAdapter: metaSnapshot.webGpuAdapter,
+      requestedParams: metaSnapshot.requestedParams,
+      resolvedBrushConfig: metaSnapshot.resolvedBrushConfig,
+      elapsedSecs: metaSnapshot.elapsedSecs,
+      finalSplatCount,
+      lastPsnr: this.state.lastPsnr,
+      lastSsim: this.state.lastSsim,
+    };
+
     await invoke("complete_web_train", {
       req: {
         projectDir: this.lastProjectDir,
         versionId: session.versionId,
         versionName: session.versionName,
         runDir: session.runDir,
+        modelDir: session.modelDir,
         plyPath: session.plyPath,
         totalSteps: this.lastIter || totalSteps,
         finalLoss: null,
         geometryRunId: session.geometryRunId,
         maskSetId: session.maskSetId,
         datasetSummaryJson: session.datasetSummaryJson,
-        toolVersionsJson: session.toolVersionsJson,
+        toolVersionsJson: JSON.stringify(mergedToolVersions),
+        trainConfig: trainConfigRecord,
       },
     });
 

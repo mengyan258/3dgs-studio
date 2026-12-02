@@ -239,14 +239,14 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
       gridRef.current = null;
       threeSceneRef.current = null;
       if (viewerRef.current) {
+        const v = viewerRef.current;
+        viewerRef.current = null;
         try {
-          viewerRef.current.dispose();
+          Promise.resolve(v.dispose()).catch(() => {});
         } catch {
           // ignore
         }
-        viewerRef.current = null;
       }
-      container.innerHTML = "";
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeModelPath, staticPort, coordMode, flipX180, reloadNonce]);

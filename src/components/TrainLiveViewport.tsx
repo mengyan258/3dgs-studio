@@ -405,12 +405,11 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         disposed = true;
         if (detachWalk) detachWalk();
         try {
-          viewer.dispose();
+          Promise.resolve(viewer.dispose()).catch(() => {});
         } catch {
           // ignore
         }
         plyViewerRef.current = null;
-        container.innerHTML = "";
       };
     }
 
@@ -461,13 +460,12 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       if (detachWalk) detachWalk();
       if (plyViewerRef.current) {
         try {
-          plyViewerRef.current.dispose();
+          Promise.resolve(plyViewerRef.current.dispose()).catch(() => {});
         } catch {
           // ignore
         }
         plyViewerRef.current = null;
       }
-      container.innerHTML = "";
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showLiveWebGpu, activePlyPath, staticPort, coordMode, flipX180, reloadNonce, colmapSnapshot]);

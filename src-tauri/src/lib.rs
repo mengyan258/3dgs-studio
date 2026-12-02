@@ -10,9 +10,9 @@ mod static_server;
 
 use colmap_parser::ColmapSparseSnapshot;
 use env_detector::{
-    detect_toolchain, ensure_app_paths, find_newest_ply, load_tools_config, probe_ai_environment,
-    resolve_ai_cache_dir, resolve_ai_python_path, resolve_python_script, save_tools_config,
-    validate_ascii_path, AiEnvReport, AppPaths, ToolchainInfo, ToolsConfig,
+    detect_toolchain_with_app, ensure_app_paths, find_newest_ply, load_tools_config,
+    probe_ai_environment, resolve_ai_cache_dir, resolve_ai_python_path, resolve_python_script,
+    save_tools_config, validate_ascii_path, AiEnvReport, AppPaths, ToolchainInfo, ToolsConfig,
 };
 use masks::{
     check_mask_set_coverage, clone_mask_set_with_edit, create_white_filled_mask_set,
@@ -26,7 +26,7 @@ use ply_processor::{
 use process_manager::{
     ColmapRequest, ExtractFramesRequest, InstallAiPackRequest, ProcessManager,
     Sam2PropagateRequest, ToolsSetupRequest, WebTrainAbortRequest, WebTrainCompleteRequest,
-    WebTrainPrepareRequest, WebTrainSession,
+    WebTrainConfigUpdateRequest, WebTrainPrepareRequest, WebTrainSession,
 };
 use project_store::{
     allocate_next_processed_version, analyze_batch_media_quality, batch_update_media_status,
@@ -55,8 +55,8 @@ fn get_app_paths() -> AppPaths {
 }
 
 #[tauri::command]
-fn get_toolchain_info() -> ToolchainInfo {
-    detect_toolchain()
+fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
+    detect_toolchain_with_app(Some(&app))
 }
 
 #[tauri::command]
@@ -447,6 +447,14 @@ async fn prepare_web_train(
 }
 
 #[tauri::command]
+async fn update_web_train_config(
+    state: State<'_, AppState>,
+    req: WebTrainConfigUpdateRequest,
+) -> Result<(), String> {
+    state.process_manager.update_web_train_config(req).await
+}
+
+#[tauri::command]
 async fn complete_web_train(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -702,6 +710,7 @@ pub fn run() {
             start_geometry_reconstruction,
             start_sam2_propagate,
             prepare_web_train,
+            update_web_train_config,
             complete_web_train,
             abort_web_train,
             start_tools_setup,

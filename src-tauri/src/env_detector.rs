@@ -5,8 +5,59 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
-pub const PINNED_BRUSH_EXE_SHA256: &str =
-    "37e46cbf808b9983dd15a5f9a25328dbe43e7e06d53c4f59fbeaeb10e3a5b34a";
+pub const PINNED_BRUSH_WASM_SHA256: &str =
+    "821fa051509a7c79ca6e74325c9701513c117c2a88554c5465c72887b8ec388c";
+
+const BRUSH_WASM_MANIFEST_RAW: &str =
+    include_str!("../../src/brush-wasm/brush-wasm-manifest.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushWasmFileEntry {
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushWasmPatchEntry {
+    pub path: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushWasmBuildMethod {
+    pub tool: String,
+    pub tool_version: String,
+    pub rustc_version: String,
+    pub target: String,
+    pub profile: String,
+    pub bundler_target: String,
+    pub command: String,
+    pub wasm_opt_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushWasmManifest {
+    pub schema_version: u32,
+    pub engine: String,
+    pub crate_name: String,
+    pub crate_version: String,
+    pub upstream_repo: String,
+    pub upstream_commit: String,
+    pub upstream_commit_date: String,
+    pub upstream_commit_subject: String,
+    pub local_patches: Vec<BrushWasmPatchEntry>,
+    pub build_method: BrushWasmBuildMethod,
+    pub files: std::collections::BTreeMap<String, BrushWasmFileEntry>,
+}
+
+pub fn load_brush_wasm_manifest() -> BrushWasmManifest {
+    serde_json::from_str(BRUSH_WASM_MANIFEST_RAW)
+        .expect("embedded brush-wasm-manifest.json must be valid JSON")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -32,6 +83,7 @@ pub struct ToolchainInfo {
     pub brush_version: Option<String>,
     pub brush_sha256: Option<String>,
     pub brush_pinned_match: bool,
+    pub brush_wasm: BrushWasmManifest,
     pub ffmpeg_path: Option<String>,
     pub colmap_path: Option<String>,
     pub python_path: Option<String>,
@@ -259,6 +311,11 @@ pub fn resolve_python_script(script_name: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("无法打开文件计算 SHA-256 ({}): {e}", path.display()))?;
@@ -369,35 +426,54 @@ pub fn find_tool_executable(names: &[&str]) -> Option<PathBuf> {
     find_in_path(names)
 }
 
-fn query_brush_version(exe: &Path) -> Option<String> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--version").stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+fn verify_brush_wasm_source(
+    expected_wasm_sha: &str,
+    disk_wasm_path: Option<&Path>,
+    bundled_wasm: Option<(String, Vec<u8>)>,
+) -> (Option<String>, Option<String>, bool) {
+    if let Some((asset_key, bytes)) = bundled_wasm {
+        let actual_sha = sha256_bytes(&bytes);
+        let matched = actual_sha.eq_ignore_ascii_case(expected_wasm_sha)
+            && actual_sha.eq_ignore_ascii_case(PINNED_BRUSH_WASM_SHA256);
+        let path_label = format!("builtin://{}", asset_key.trim_start_matches('/'));
+        return (Some(path_label), Some(actual_sha), matched);
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    if let Some(wasm_p) = disk_wasm_path {
+        if wasm_p.is_file() {
+            if let Ok(actual_sha) = sha256_file(wasm_p) {
+                let matched = actual_sha.eq_ignore_ascii_case(expected_wasm_sha)
+                    && actual_sha.eq_ignore_ascii_case(PINNED_BRUSH_WASM_SHA256);
+                return (
+                    Some("builtin://src/brush-wasm/brush_js_bg.wasm".to_string()),
+                    Some(actual_sha),
+                    matched,
+                );
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    // Never fall back to comparing two compiled-in preset hashes when no runtime WASM was read.
+    (None, None, false)
 }
 
-pub fn detect_toolchain() -> ToolchainInfo {
+fn read_bundled_brush_wasm(app: &tauri::AppHandle) -> Option<(String, Vec<u8>)> {
+    let resolver = app.asset_resolver();
+    let wasm_key = resolver
+        .iter()
+        .find_map(|(key, _)| {
+            if key.contains("brush_js_bg") && key.ends_with(".wasm") {
+                Some(key.into_owned())
+            } else {
+                None
+            }
+        })?;
+    let asset = resolver.get(wasm_key.clone())?;
+    Some((wasm_key, asset.bytes))
+}
+
+pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInfo {
     let paths = ensure_app_paths();
     let cfg = load_tools_config();
     let ai_cache_dir = resolve_ai_cache_dir(&cfg);
-    let brush_names: &[&str] = if cfg!(windows) {
-        &["brush_app.exe", "brush.exe"]
-    } else {
-        &["brush_app", "brush"]
-    };
     let ffmpeg_names: &[&str] = if cfg!(windows) { &["ffmpeg.exe"] } else { &["ffmpeg"] };
     let colmap_names: &[&str] = if cfg!(windows) {
         &["colmap.exe", "COLMAP.bat"]
@@ -405,36 +481,60 @@ pub fn detect_toolchain() -> ToolchainInfo {
         &["colmap"]
     };
 
-    let brush = find_tool_executable(brush_names);
     let ffmpeg = find_tool_executable(ffmpeg_names);
     let colmap = find_tool_executable(colmap_names);
     let python = resolve_ai_python_path(&cfg).map(|(p, _)| p);
 
-    let (brush_version, brush_sha256, brush_pinned_match) = if let Some(ref b) = brush {
-        let ver = query_brush_version(b);
-        let sha = sha256_file(b).ok();
-        let matched = sha
-            .as_deref()
-            .map(|s| s.eq_ignore_ascii_case(PINNED_BRUSH_EXE_SHA256))
-            .unwrap_or(false);
-        (ver, sha, matched)
+    let brush_wasm = load_brush_wasm_manifest();
+    let short_commit = &brush_wasm.upstream_commit[..brush_wasm.upstream_commit.len().min(7)];
+    let expected_wasm_sha = brush_wasm
+        .files
+        .get("brush_js_bg.wasm")
+        .map(|f| f.sha256.clone())
+        .unwrap_or_else(|| PINNED_BRUSH_WASM_SHA256.to_string());
+
+    let dev_wasm_path = if tauri::is_dev() {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|root| root.join("src/brush-wasm/brush_js_bg.wasm"))
     } else {
-        (Some("brush-js (WebGPU)".to_string()), None, true)
+        None
     };
+    let bundled_wasm = if !tauri::is_dev() {
+        app.and_then(read_bundled_brush_wasm)
+    } else {
+        None
+    };
+
+    let (brush_path, brush_sha256, brush_pinned_match) = verify_brush_wasm_source(
+        &expected_wasm_sha,
+        dev_wasm_path.as_deref(),
+        bundled_wasm,
+    );
+
+    let brush_version = Some(format!(
+        "{} {} (WebGPU / {})",
+        brush_wasm.crate_name, brush_wasm.crate_version, short_commit
+    ));
 
     ToolchainInfo {
         valid: true,
         can_process_data: ffmpeg.is_some() && colmap.is_some(),
         tools_dir: paths.tools_dir,
-        brush_path: brush.map(|p| p.to_string_lossy().to_string()),
+        brush_path,
         brush_version,
         brush_sha256,
         brush_pinned_match,
+        brush_wasm,
         ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
         colmap_path: colmap.map(|p| p.to_string_lossy().to_string()),
         python_path: python.map(|p| p.to_string_lossy().to_string()),
         ai_cache_dir: ai_cache_dir.to_string_lossy().to_string(),
     }
+}
+
+pub fn detect_toolchain() -> ToolchainInfo {
+    detect_toolchain_with_app(None)
 }
 
 pub fn probe_nvidia_gpu() -> GpuProbeInfo {
@@ -774,5 +874,68 @@ mod tests {
                 "tools search dir must never hardcode external D:\\cxkf\\tools: {s}"
             );
         }
+    }
+
+    #[test]
+    fn test_brush_wasm_manifest_matches_disk_files() {
+        let manifest = load_brush_wasm_manifest();
+        assert_eq!(manifest.upstream_commit.len(), 40);
+        assert!(!manifest.build_method.command.is_empty());
+        let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("src/brush-wasm");
+        assert!(wasm_dir.is_dir());
+        for (name, entry) in &manifest.files {
+            let p = wasm_dir.join(name);
+            assert!(p.is_file(), "missing brush-wasm artifact: {}", p.display());
+            let size = std::fs::metadata(&p).unwrap().len();
+            assert_eq!(size, entry.size_bytes, "size mismatch for {name}");
+            let actual_sha = sha256_file(&p).unwrap();
+            assert_eq!(
+                actual_sha.to_ascii_lowercase(),
+                entry.sha256.to_ascii_lowercase(),
+                "sha256 mismatch for {name}"
+            );
+        }
+        let wasm_entry = manifest.files.get("brush_js_bg.wasm").unwrap();
+        assert_eq!(
+            wasm_entry.sha256.to_ascii_lowercase(),
+            PINNED_BRUSH_WASM_SHA256.to_ascii_lowercase()
+        );
+    }
+
+    #[test]
+    fn test_verify_brush_wasm_source_never_falsely_passes_without_runtime_bytes() {
+        let missing_path = PathBuf::from(r"D:\nonexistent_3dgs_test_dir\brush_js_bg.wasm");
+        let (path_label, sha, matched) =
+            verify_brush_wasm_source(PINNED_BRUSH_WASM_SHA256, Some(&missing_path), None);
+        assert!(path_label.is_none());
+        assert!(sha.is_none());
+        assert!(!matched);
+
+        let (path_label2, sha2, matched2) =
+            verify_brush_wasm_source(PINNED_BRUSH_WASM_SHA256, None, None);
+        assert!(path_label2.is_none());
+        assert!(sha2.is_none());
+        assert!(!matched2);
+    }
+
+    #[test]
+    fn test_verify_brush_wasm_source_checks_bundled_bytes_against_pinned_hash() {
+        let tampered = b"not-a-valid-wasm-payload".to_vec();
+        let expected_tampered_sha = sha256_bytes(&tampered);
+        // Even if expected_wasm_sha matched the tampered payload, PINNED_BRUSH_WASM_SHA256 mismatch must fail.
+        let (path_label, sha, matched) = verify_brush_wasm_source(
+            &expected_tampered_sha,
+            None,
+            Some(("/assets/brush_js_bg-test.wasm".to_string(), tampered)),
+        );
+        assert_eq!(
+            path_label.as_deref(),
+            Some("builtin://assets/brush_js_bg-test.wasm")
+        );
+        assert_eq!(sha.as_deref(), Some(expected_tampered_sha.as_str()));
+        assert!(!matched);
     }
 }

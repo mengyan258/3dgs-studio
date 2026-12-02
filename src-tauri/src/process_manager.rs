@@ -98,6 +98,19 @@ pub struct WebTrainPrepareRequest {
     pub geometry_run_id: Option<String>,
     pub mask_set_id: Option<String>,
     pub use_masks: Option<bool>,
+    pub requested_params: Option<serde_json::Value>,
+    pub webgpu_adapter: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTrainConfigUpdateRequest {
+    pub run_dir: String,
+    pub model_dir: String,
+    pub requested_params: Option<serde_json::Value>,
+    pub initial_brush_config: Option<serde_json::Value>,
+    pub resolved_brush_config: serde_json::Value,
+    pub webgpu_adapter: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +135,7 @@ pub struct WebTrainCompleteRequest {
     pub version_id: String,
     pub version_name: String,
     pub run_dir: String,
+    pub model_dir: Option<String>,
     pub ply_path: String,
     pub total_steps: u64,
     pub final_loss: Option<f64>,
@@ -129,6 +143,7 @@ pub struct WebTrainCompleteRequest {
     pub mask_set_id: Option<String>,
     pub dataset_summary_json: Option<String>,
     pub tool_versions_json: Option<String>,
+    pub train_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -619,13 +634,43 @@ impl ProcessManager {
                 return Err(e);
             }
         };
+        let brush_wasm = crate::env_detector::load_brush_wasm_manifest();
+        let short_commit = &brush_wasm.upstream_commit[..brush_wasm.upstream_commit.len().min(7)];
+        let brush_version_str = format!(
+            "{} {} (WebGPU / {})",
+            brush_wasm.crate_name, brush_wasm.crate_version, short_commit
+        );
+
         let dataset_summary_json = serde_json::to_string(&dataset_summary_val).ok();
-        let tool_versions_json = serde_json::to_string(&serde_json::json!({
-            "brushVersion": "brush-js (WebGPU)",
+        let tool_versions_val = serde_json::json!({
+            "brushVersion": brush_version_str,
+            "brushWasm": brush_wasm,
+            "webGpuAdapter": req.webgpu_adapter,
             "geometryEngine": geo_run.engine,
             "geometryRunId": geo_run.id,
-        }))
-        .ok();
+            "maskSetId": effective_mask_set_id,
+            "requestedParams": req.requested_params,
+        });
+        let tool_versions_json = serde_json::to_string(&tool_versions_val).ok();
+
+        let initial_train_cfg = serde_json::json!({
+            "schemaVersion": 1,
+            "versionId": version_id,
+            "versionName": version_name,
+            "status": "prepared",
+            "geometryRunId": geo_run.id,
+            "geometryEngine": geo_run.engine,
+            "maskSetId": effective_mask_set_id,
+            "brushWasm": brush_wasm,
+            "webGpuAdapter": req.webgpu_adapter,
+            "requestedParams": req.requested_params,
+            "datasetSummary": dataset_summary_val,
+        });
+        if let Err(e) = write_train_config_files(&run_dir, Some(&model_dir), &initial_train_cfg) {
+            let _ = std::fs::remove_dir_all(&model_dir);
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(e);
+        }
 
         let ply_path = model_dir.join("point_cloud.ply");
 
@@ -682,6 +727,43 @@ impl ProcessManager {
         })
     }
 
+    pub async fn update_web_train_config(
+        &self,
+        req: WebTrainConfigUpdateRequest,
+    ) -> Result<(), String> {
+        let brush_wasm = crate::env_detector::load_brush_wasm_manifest();
+        let run_dir = PathBuf::from(&req.run_dir);
+        let model_dir = PathBuf::from(&req.model_dir);
+        let run_cfg_path = run_dir.join("train_config.json");
+
+        let mut base_obj = if run_cfg_path.exists() {
+            let raw = std::fs::read_to_string(&run_cfg_path)
+                .map_err(|e| format!("读取训练配置失败 ({}): {e}", run_cfg_path.display()))?;
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+                .map_err(|e| format!("解析训练配置失败 ({}): {e}", run_cfg_path.display()))?
+        } else {
+            serde_json::Map::new()
+        };
+        base_obj.insert("status".to_string(), serde_json::json!("running"));
+        base_obj.insert("brushWasm".to_string(), serde_json::json!(brush_wasm));
+        if let Some(adapter) = req.webgpu_adapter {
+            base_obj.insert("webGpuAdapter".to_string(), adapter);
+        }
+        if let Some(rp) = req.requested_params {
+            base_obj.insert("requestedParams".to_string(), rp);
+        }
+        if let Some(init_cfg) = req.initial_brush_config {
+            base_obj.insert("initialBrushConfig".to_string(), init_cfg);
+        }
+        base_obj.insert("resolvedBrushConfig".to_string(), req.resolved_brush_config);
+
+        write_train_config_files(
+            &run_dir,
+            Some(&model_dir),
+            &serde_json::Value::Object(base_obj),
+        )
+    }
+
     pub async fn complete_web_train(
         &self,
         app: AppHandle,
@@ -702,9 +784,60 @@ impl ProcessManager {
         if meta.len() == 0 {
             return Err("导出的 PLY 模型文件为空".to_string());
         }
+        let ply_sha256 = sha256_file(&ply_path).ok();
 
         let project_dir = PathBuf::from(&req.project_dir);
         let run_dir = PathBuf::from(&req.run_dir);
+        let model_dir = req
+            .model_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| ply_path.parent().map(|p| p.to_path_buf()));
+
+        let brush_wasm = crate::env_detector::load_brush_wasm_manifest();
+        let mut tool_val: serde_json::Map<String, serde_json::Value> = req
+            .tool_versions_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        tool_val.entry("brushWasm").or_insert_with(|| serde_json::json!(brush_wasm));
+        if let Some(ref tc) = req.train_config {
+            tool_val.insert("trainConfig".to_string(), tc.clone());
+        }
+        if let Some(ref sha) = ply_sha256 {
+            tool_val.insert("plySha256".to_string(), serde_json::json!(sha));
+        }
+        tool_val.insert("plySizeBytes".to_string(), serde_json::json!(meta.len()));
+        tool_val.insert("totalSteps".to_string(), serde_json::json!(req.total_steps));
+
+        let final_tool_versions_json =
+            serde_json::to_string(&serde_json::Value::Object(tool_val.clone())).ok();
+
+        let run_cfg_path = run_dir.join("train_config.json");
+        let mut cfg_obj = if run_cfg_path.exists() {
+            let raw = std::fs::read_to_string(&run_cfg_path)
+                .map_err(|e| format!("读取训练配置失败 ({}): {e}", run_cfg_path.display()))?;
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+                .map_err(|e| format!("解析训练配置失败 ({}): {e}", run_cfg_path.display()))?
+        } else {
+            serde_json::Map::new()
+        };
+        cfg_obj.insert("status".to_string(), serde_json::json!("completed"));
+        cfg_obj.insert("totalSteps".to_string(), serde_json::json!(req.total_steps));
+        cfg_obj.insert("plySizeBytes".to_string(), serde_json::json!(meta.len()));
+        if let Some(ref sha) = ply_sha256 {
+            cfg_obj.insert("plySha256".to_string(), serde_json::json!(sha));
+        }
+        if let Some(serde_json::Value::Object(tc_map)) = req.train_config {
+            for (k, v) in tc_map {
+                cfg_obj.insert(k, v);
+            }
+        }
+        write_train_config_files(
+            &run_dir,
+            model_dir.as_deref(),
+            &serde_json::Value::Object(cfg_obj),
+        )?;
 
         register_model_version(
             &project_dir,
@@ -718,7 +851,7 @@ impl ProcessManager {
             Some(&req.geometry_run_id),
             req.mask_set_id.as_deref(),
             req.dataset_summary_json.as_deref(),
-            req.tool_versions_json.as_deref(),
+            final_tool_versions_json.as_deref(),
         )?;
 
         let _ = app.emit(
@@ -2347,6 +2480,28 @@ pub fn parse_train_line(line: &str, total_steps_hint: u64) -> Option<TrainProgre
     })
 }
 
+fn write_train_config_files(
+    run_dir: &Path,
+    model_dir: Option<&Path>,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    let pretty = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("序列化训练配置失败: {e}"))?;
+    std::fs::create_dir_all(run_dir)
+        .map_err(|e| format!("创建训练运行目录失败 ({}): {e}", run_dir.display()))?;
+    let run_cfg_path = run_dir.join("train_config.json");
+    std::fs::write(&run_cfg_path, &pretty)
+        .map_err(|e| format!("写入训练配置失败 ({}): {e}", run_cfg_path.display()))?;
+    if let Some(md) = model_dir {
+        std::fs::create_dir_all(md)
+            .map_err(|e| format!("创建模型版本目录失败 ({}): {e}", md.display()))?;
+        let model_cfg_path = md.join("train_config.json");
+        std::fs::write(&model_cfg_path, &pretty)
+            .map_err(|e| format!("写入模型训练配置失败 ({}): {e}", model_cfg_path.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2391,6 +2546,37 @@ mod tests {
         assert!(tools_dir.join("ai_python/python.exe").is_file());
         assert!(tools_dir.join("ai_cache/checkpoints/vggt_1b_model.pt").is_file());
         assert!(tools_dir.join("brush/brush_app.exe").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_write_train_config_files_propagates_write_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_train_cfg_test_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run_dir = base.join("run_001");
+        let blocking_file = base.join("not_a_dir");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&blocking_file, b"occupied").unwrap();
+
+        let cfg = serde_json::json!({ "status": "running", "totalSteps": 100 });
+        // model_dir points to an existing regular file, so writing model_dir/train_config.json must fail.
+        let err = write_train_config_files(&run_dir, Some(&blocking_file), &cfg).unwrap_err();
+        assert!(
+            err.contains("模型") || err.contains("train_config.json"),
+            "unexpected error: {err}"
+        );
+
+        // When both run_dir and model_dir are valid directories, both files must be persisted.
+        let model_dir = base.join("version_001");
+        write_train_config_files(&run_dir, Some(&model_dir), &cfg).unwrap();
+        assert!(run_dir.join("train_config.json").is_file());
+        assert!(model_dir.join("train_config.json").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
     }

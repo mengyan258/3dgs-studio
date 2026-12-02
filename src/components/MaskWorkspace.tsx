@@ -94,6 +94,8 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskBufferCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
+  const prevActiveMaskSetIdRef = useRef<string | null>(project.activeMaskSetId);
+  const redrawCompositeRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (project.activeGeometryRunId && !selectedGeoRunId) {
@@ -104,11 +106,12 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
   }, [project.activeGeometryRunId, completedRuns, selectedGeoRunId]);
 
   useEffect(() => {
-    if (project.activeMaskSetId) {
+    if (project.activeMaskSetId && project.activeMaskSetId !== prevActiveMaskSetIdRef.current) {
       setSelectedMaskSetId(project.activeMaskSetId);
     } else if (!selectedMaskSetId && project.maskSets.length > 0) {
-      setSelectedMaskSetId(project.maskSets[0].id);
+      setSelectedMaskSetId(project.activeMaskSetId || project.maskSets[0].id);
     }
+    prevActiveMaskSetIdRef.current = project.activeMaskSetId;
   }, [project.activeMaskSetId, project.maskSets, selectedMaskSetId]);
 
   // Load geometry run images
@@ -239,15 +242,19 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
     }
   }, [showOverlay, previewInvert, currentPrompts]);
 
+  redrawCompositeRef.current = redrawComposite;
+
   // Load base image & mask buffer whenever selectedStem or mask entry changes
   useEffect(() => {
     setHasUnsavedCanvasEdit(false);
     setSam2PreviewUrl(null);
     if (!currentGeoImg || !staticPort) return;
 
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
+      if (cancelled) return;
       baseImgRef.current = img;
       const w = img.naturalWidth;
       const h = img.naturalHeight;
@@ -268,39 +275,58 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
           const mImg = new Image();
           mImg.crossOrigin = "anonymous";
           mImg.onload = () => {
+            if (cancelled) return;
             mctx.imageSmoothingEnabled = false;
             mctx.drawImage(mImg, 0, 0, w, h);
-            redrawComposite();
+            redrawCompositeRef.current();
           };
           mImg.src = `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
             maskFilePath
           )}&t=${Date.now()}`;
         } else {
-          redrawComposite();
+          redrawCompositeRef.current();
         }
       }
     };
     img.src = `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
       currentGeoImg.sourcePath
     )}`;
-  }, [currentGeoImg, currentMaskEntry?.maskPath, staticPort, redrawComposite]);
+    return () => {
+      cancelled = true;
+    };
+  }, [currentGeoImg?.sourcePath, currentMaskEntry?.maskPath, staticPort]);
 
   useEffect(() => {
     if (!sam2PreviewUrl) return;
+    let cancelled = false;
     const mImg = new Image();
     mImg.crossOrigin = "anonymous";
     mImg.onload = () => {
+      if (cancelled) return;
       const mbuf = maskBufferCanvasRef.current;
       if (!mbuf) return;
       const mctx = mbuf.getContext("2d");
       if (mctx) {
         mctx.imageSmoothingEnabled = false;
         mctx.drawImage(mImg, 0, 0, mbuf.width, mbuf.height);
-        redrawComposite();
+        if (previewInvert) {
+          const imgData = mctx.getImageData(0, 0, mbuf.width, mbuf.height);
+          const d = imgData.data;
+          for (let i = 0; i < d.length; i += 4) {
+            d[i] = 255 - d[i];
+            d[i + 1] = 255 - d[i + 1];
+            d[i + 2] = 255 - d[i + 2];
+          }
+          mctx.putImageData(imgData, 0, 0);
+        }
+        redrawCompositeRef.current();
       }
     };
     mImg.src = sam2PreviewUrl;
-  }, [sam2PreviewUrl, redrawComposite]);
+    return () => {
+      cancelled = true;
+    };
+  }, [sam2PreviewUrl, previewInvert]);
 
   useEffect(() => {
     redrawComposite();
@@ -404,13 +430,16 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
     if (!selectedMaskSetId || !activeMaskSet) return;
     try {
       const next = !activeMaskSet.invertPolarity;
-      await invoke<MaskSet>("toggle_mask_polarity_cmd", {
+      const newMs = await invoke<MaskSet>("toggle_mask_polarity_cmd", {
         projectDir: project.summary.projectDir,
         maskSetId: selectedMaskSetId,
         invert: next,
       });
+      setSelectedMaskSetId(newMs.id);
       onRefreshProject();
-      refreshMaskDetail();
+      onSystemLog(
+        `[Mask] 已生成反相新版本 ${newMs.name} (${newMs.id})，原版本 ${activeMaskSet.id} 已保留`
+      );
     } catch (err) {
       onSystemLog(`[Mask Polarity Error] ${String(err)}`);
     }
@@ -832,8 +861,12 @@ export const MaskWorkspace: React.FC<MaskWorkspaceProps> = ({
                   叠加红色遮罩
                 </label>
                 {activeMaskSet && (
-                  <button className="mini-btn" onClick={handleTogglePolarity}>
-                    极性: {activeMaskSet.invertPolarity ? "已反相" : "标准(黑忽略)"}
+                  <button
+                    className="mini-btn"
+                    onClick={handleTogglePolarity}
+                    title="反相极性并生成新的 Mask 版本，保留旧版本及历史模型引用"
+                  >
+                    反相存为新版本 ({activeMaskSet.invertPolarity ? "当前已反相" : "当前标准"})
                   </button>
                 )}
                 <button

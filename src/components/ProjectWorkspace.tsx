@@ -854,6 +854,49 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   <div className="version-list">
                     {project.modelVersions.map((v) => {
                       const completedGeos = project.reconRuns.filter((r) => r.status === "completed");
+                      let metaSummary: string | null = null;
+                      if (v.toolVersionsJson) {
+                        try {
+                          const tv = JSON.parse(v.toolVersionsJson) as {
+                            brushVersion?: string;
+                            brushWasm?: { upstreamCommit?: string };
+                            requestedParams?: {
+                              maxResolution?: number;
+                              shDegree?: number;
+                              maxSplats?: number;
+                              useMasks?: boolean;
+                            };
+                            resolvedBrushConfig?: Record<string, unknown>;
+                            finalSplatCount?: number;
+                            lastPsnr?: number | null;
+                            elapsedSecs?: number;
+                          };
+                          const parts: string[] = [];
+                          if (tv.brushVersion) parts.push(tv.brushVersion);
+                          else if (tv.brushWasm?.upstreamCommit) {
+                            parts.push(`brush-js @ ${tv.brushWasm.upstreamCommit.slice(0, 7)}`);
+                          }
+                          const res =
+                            tv.resolvedBrushConfig?.["max-resolution"] ??
+                            tv.requestedParams?.maxResolution;
+                          const sh =
+                            tv.resolvedBrushConfig?.["sh-degree"] ?? tv.requestedParams?.shDegree;
+                          if (res) parts.push(`res ${res}`);
+                          if (sh !== undefined) parts.push(`SH ${sh}`);
+                          if (tv.finalSplatCount) {
+                            parts.push(`${tv.finalSplatCount.toLocaleString()} splats`);
+                          }
+                          if (typeof tv.lastPsnr === "number") {
+                            parts.push(`PSNR ${tv.lastPsnr.toFixed(2)} dB`);
+                          }
+                          if (typeof tv.elapsedSecs === "number") {
+                            parts.push(`${tv.elapsedSecs.toFixed(1)}s`);
+                          }
+                          if (parts.length > 0) metaSummary = parts.join(" · ");
+                        } catch {
+                          metaSummary = null;
+                        }
+                      }
                       return (
                         <div key={v.id} className="version-row" style={{ flexWrap: "wrap", gap: 8 }}>
                           <div style={{ flex: 1, minWidth: 220 }}>
@@ -868,6 +911,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                               )}
                               {v.maskSetId && ` · Mask: ${v.maskSetId}`}
                             </div>
+                            {metaSummary && (
+                              <div className="version-sub" style={{ color: "#94a3b8" }}>
+                                {metaSummary}
+                              </div>
+                            )}
                             {!v.geometryRunId && completedGeos.length > 0 && (
                               <div style={{ display: "flex", gap: 4, marginTop: 4, alignItems: "center" }}>
                                 <select

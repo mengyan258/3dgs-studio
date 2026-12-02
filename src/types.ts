@@ -10,6 +10,41 @@ export interface ToolsConfig {
   aiPackSha256?: string | null;
 }
 
+export interface BrushWasmFileEntry {
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface BrushWasmPatchEntry {
+  path: string;
+  summary: string;
+}
+
+export interface BrushWasmBuildMethod {
+  tool: string;
+  toolVersion: string;
+  rustcVersion: string;
+  target: string;
+  profile: string;
+  bundlerTarget: string;
+  command: string;
+  wasmOptFlags: string[];
+}
+
+export interface BrushWasmManifest {
+  schemaVersion: number;
+  engine: string;
+  crateName: string;
+  crateVersion: string;
+  upstreamRepo: string;
+  upstreamCommit: string;
+  upstreamCommitDate: string;
+  upstreamCommitSubject: string;
+  localPatches: BrushWasmPatchEntry[];
+  buildMethod: BrushWasmBuildMethod;
+  files: Record<string, BrushWasmFileEntry>;
+}
+
 export interface ToolchainInfo {
   valid: boolean;
   canProcessData: boolean;
@@ -18,6 +53,7 @@ export interface ToolchainInfo {
   brushVersion: string | null;
   brushSha256: string | null;
   brushPinnedMatch: boolean;
+  brushWasm: BrushWasmManifest;
   ffmpegPath: string | null;
   colmapPath: string | null;
   pythonPath: string | null;
