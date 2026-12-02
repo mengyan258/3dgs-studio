@@ -84,6 +84,9 @@ pub struct ToolchainInfo {
     pub brush_sha256: Option<String>,
     pub brush_pinned_match: bool,
     pub brush_wasm: BrushWasmManifest,
+    pub native_engine_compiled: bool,
+    pub native_brush_commit: String,
+    pub native_cubecl_commit: String,
     pub ffmpeg_path: Option<String>,
     pub colmap_path: Option<String>,
     pub python_path: Option<String>,
@@ -516,6 +519,17 @@ pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInf
         "{} {} (WebGPU / {})",
         brush_wasm.crate_name, brush_wasm.crate_version, short_commit
     ));
+    let prov = crate::training::dataset::native_build_provenance();
+    let native_brush_commit = prov
+        .get("brushCommit")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let native_cubecl_commit = prov
+        .get("cubeclCommit")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
 
     ToolchainInfo {
         valid: true,
@@ -526,6 +540,9 @@ pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInf
         brush_sha256,
         brush_pinned_match,
         brush_wasm,
+        native_engine_compiled: cfg!(feature = "brush-native"),
+        native_brush_commit,
+        native_cubecl_commit,
         ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
         colmap_path: colmap.map(|p| p.to_string_lossy().to_string()),
         python_path: python.map(|p| p.to_string_lossy().to_string()),

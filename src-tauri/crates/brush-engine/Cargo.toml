@@ -1,0 +1,36 @@
+[package]
+name = "brush-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Embeddable native Rust 3DGS training engine built on Brush"
+license = "Apache-2.0"
+
+[dependencies]
+brush-process = { path = "../../vendor/brush/crates/brush-process", default-features = false }
+brush-render = { path = "../../vendor/brush/crates/brush-render" }
+brush-serde = { path = "../../vendor/brush/crates/brush-serde" }
+brush-dataset = { path = "../../vendor/brush/crates/brush-dataset" }
+brush-train = { path = "../../vendor/brush/crates/brush-train" }
+brush-vfs = { path = "../../vendor/brush/crates/brush-vfs" }
+brush-async = { path = "../../vendor/brush/crates/brush-async" }
+
+burn = { git = "https://github.com/tracel-ai/burn", rev = "bb4d9ddd57e5c4905061d8fe3c25d84e9811613b", default-features = false, features = [
+    "std",
+    "optim",
+    "extension",
+    "cubecl",
+    "fusion",
+] }
+burn-wgpu = { git = "https://github.com/tracel-ai/burn", rev = "bb4d9ddd57e5c4905061d8fe3c25d84e9811613b", features = [
+    "exclusive-memory-only",
+] }
+wgpu = { version = "30", default-features = false, features = ["naga-ir"] }
+glam = { version = "0.33", features = ["serde"] }
+clap = { version = "4.5.23", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "fs"] }
+tokio-stream = "0.1"
+log = "0.4"

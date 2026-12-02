@@ -34,10 +34,13 @@ import {
   LiveBrushState,
   WebGpuSupportInfo,
 } from "../brush/brushTrainer";
+import { createRenderOnlyWebGpuDevice, nativeTrainer } from "../brush/nativeTrainer";
 import { WebGpuSplatRenderer } from "../brush/webgpuSplatRenderer";
+import { TrainingEngineKind } from "../types";
 
 interface TrainLiveViewportProps {
   staticPort: number | null;
+  trainEngine: TrainingEngineKind;
   isTraining: boolean;
   hasColmap: boolean;
   progress: TrainProgressPayload | null;
@@ -52,6 +55,7 @@ interface TrainLiveViewportProps {
 
 export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   staticPort,
+  trainEngine,
   isTraining,
   hasColmap,
   progress,
@@ -77,14 +81,28 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   const [flipX180, setFlipX180] = useState(false);
   const [adaptiveSplat, setAdaptiveSplat] = useState(true);
   const [pointSizePx, setPointSizePx] = useState(3.5);
+  const [nativePreviewEnabled, setNativePreviewEnabled] = useState(true);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loadingPly, setLoadingPly] = useState(false);
   const [dismissedDoneBanner, setDismissedDoneBanner] = useState(false);
 
   const showLiveWebGpu = isTraining || liveBrushState.isTraining;
+  const isNativeMode = trainEngine === "brush-native";
   const activePlyPath = !showLiveWebGpu
     ? trainSnapshot?.plyPath || latestModelPly || ""
     : "";
+
+  useEffect(() => {
+    if (showLiveWebGpu && isNativeMode) {
+      void nativeTrainer.recoverState();
+      void nativeTrainer.setPreviewEnabled(nativePreviewEnabled);
+      return () => {
+        // Leaving or unmounting viewport only pauses preview snapshot production,
+        // never stops background native training.
+        void nativeTrainer.setPreviewEnabled(false);
+      };
+    }
+  }, [showLiveWebGpu, isNativeMode, nativePreviewEnabled]);
 
   useEffect(() => {
     if (showLiveWebGpu) {
@@ -182,10 +200,16 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
 
-    getSharedBrushRuntime()
-      .then((runtime) => {
+    const initDevice = isNativeMode
+      ? createRenderOnlyWebGpuDevice()
+      : getSharedBrushRuntime().then((runtime) => runtime.device);
+
+    let previewTimerId: number | null = null;
+
+    initDevice
+      .then((gpuDevice) => {
         if (disposed) return;
-        renderer = new WebGpuSplatRenderer(runtime.device, canvas);
+        renderer = new WebGpuSplatRenderer(gpuDevice, canvas);
         renderer.setOrientation(coordMode, flipX180);
         renderer.adaptiveSplatSize = adaptiveSplat;
         renderer.pointRadiusPx = pointSizePx;
@@ -197,6 +221,22 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           }
         }
         rendererRef.current = renderer;
+
+        if (isNativeMode) {
+          const pullNativePreview = async () => {
+            if (disposed || !renderer) return;
+            const frame = await nativeTrainer.fetchNextPreviewFrame();
+            if (!disposed && renderer && frame) {
+              renderer.bindCpuPreviewFrame(frame);
+            }
+            if (!disposed) {
+              previewTimerId = window.setTimeout(() => {
+                void pullNativePreview();
+              }, 350);
+            }
+          };
+          void pullNativePreview();
+        }
 
         const loop = (now: number) => {
           if (disposed || !renderer) return;
@@ -220,36 +260,38 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             }
           }
 
-          const activeTraining = brushTrainer.getCurrentTraining();
-          if (activeTraining) {
-            try {
-              const splats = activeTraining.currentSplats();
-              if (splats) {
-                if (splats.numSplats > 0) {
-                  const bufs = splats.buffers();
-                  if (bufs) {
-                    const shStride = (splats.shDegree + 1) * (splats.shDegree + 1) * 3;
-                    if (
-                      bufs.transforms !== lastBoundTransforms ||
-                      splats.numSplats !== lastBoundCount
-                    ) {
-                      lastBoundTransforms = bufs.transforms as GPUBuffer;
-                      lastBoundCount = splats.numSplats;
-                      renderer.bindSplats({
-                        transforms: bufs.transforms as GPUBuffer,
-                        shCoeffs: bufs.shCoeffs as GPUBuffer,
-                        rawOpacities: bufs.rawOpacities as GPUBuffer,
-                        count: splats.numSplats,
-                        shStride,
-                      });
+          if (!isNativeMode) {
+            const activeTraining = brushTrainer.getCurrentTraining();
+            if (activeTraining) {
+              try {
+                const splats = activeTraining.currentSplats();
+                if (splats) {
+                  if (splats.numSplats > 0) {
+                    const bufs = splats.buffers();
+                    if (bufs) {
+                      const shStride = (splats.shDegree + 1) * (splats.shDegree + 1) * 3;
+                      if (
+                        bufs.transforms !== lastBoundTransforms ||
+                        splats.numSplats !== lastBoundCount
+                      ) {
+                        lastBoundTransforms = bufs.transforms as GPUBuffer;
+                        lastBoundCount = splats.numSplats;
+                        renderer.bindSplats({
+                          transforms: bufs.transforms as GPUBuffer,
+                          shCoeffs: bufs.shCoeffs as GPUBuffer,
+                          rawOpacities: bufs.rawOpacities as GPUBuffer,
+                          count: splats.numSplats,
+                          shStride,
+                        });
+                      }
+                      bufs.free();
                     }
-                    bufs.free();
                   }
+                  splats.free();
                 }
-                splats.free();
+              } catch {
+                // Transient buffer swap or training ended
               }
-            } catch {
-              // Transient buffer swap or training ended
             }
           }
 
@@ -268,6 +310,9 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
+      if (previewTimerId !== null) {
+        window.clearTimeout(previewTimerId);
+      }
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointermove", onPointerMove);
@@ -282,7 +327,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showLiveWebGpu]);
+  }, [showLiveWebGpu, isNativeMode]);
 
   // Update sparse reference in live WebGPU renderer if it arrives late
   useEffect(() => {
@@ -506,9 +551,13 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           )}
           <span>
             {showLiveWebGpu
-              ? "brush-js WebGPU 零拷贝实时训练"
+              ? isNativeMode
+                ? "brush-native 原生 GPU 训练 (二进制预览)"
+                : "brush-js WebGPU 零拷贝实时训练"
               : activePlyPath
               ? "3DGS 训练结果预览"
+              : isNativeMode
+              ? "等待启动原生 Rust 训练"
               : "等待启动 WebGPU 训练"}
           </span>
           {webGpuSupport && (
@@ -553,7 +602,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           </div>
           <div className="q-metric">
             <span className="q-label">
-              {showLiveWebGpu ? "实时 GPU 缓冲" : "当前模型"}
+              {showLiveWebGpu ? (isNativeMode ? "原生后端状态" : "实时 GPU 缓冲") : "当前模型"}
             </span>
             <strong className="q-val" style={{ fontSize: 12 }}>
               {showLiveWebGpu
@@ -572,12 +621,25 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           <>
             <button
               className={`mini-btn ${liveBrushState.isPaused ? "active-pill" : ""}`}
-              onClick={() => brushTrainer.setPaused(!liveBrushState.isPaused)}
+              onClick={() =>
+                isNativeMode
+                  ? void nativeTrainer.setPaused(!liveBrushState.isPaused)
+                  : brushTrainer.setPaused(!liveBrushState.isPaused)
+              }
               title={liveBrushState.isPaused ? "恢复训练" : "暂停训练"}
             >
               {liveBrushState.isPaused ? <Play size={13} /> : <Pause size={13} />}
               {liveBrushState.isPaused ? "继续" : "暂停"}
             </button>
+            {isNativeMode && (
+              <button
+                className={`mini-btn ${nativePreviewEnabled ? "active-pill" : ""}`}
+                onClick={() => setNativePreviewEnabled((v) => !v)}
+                title="开启或关闭原生训练限频二进制预览读回（关闭可获得零读回基准吞吐）"
+              >
+                {nativePreviewEnabled ? "预览开启" : "预览已关"}
+              </button>
+            )}
             <button
               className={`mini-btn ${adaptiveSplat ? "active-pill" : ""}`}
               onClick={() => setAdaptiveSplat((v) => !v)}
@@ -639,16 +701,23 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             <AlertTriangle size={16} />
             <div>
               <strong>WebGPU 不可用：</strong>
-              {webGpuSupport.reason || "请升级 Edge WebView2 运行时或启用硬件 GPU 加速。"}
+              {isNativeMode
+                ? "当前 WebView2 无法渲染实时预览，但仍可启动原生 Rust GPU 训练。"
+                : webGpuSupport.reason || "请升级 Edge WebView2 运行时或启用硬件 GPU 加速。"}
             </div>
           </div>
         </div>
       )}
 
-      {!showLiveWebGpu && !activePlyPath && webGpuSupport?.supported !== false && (
+      {!showLiveWebGpu && !activePlyPath && (isNativeMode || webGpuSupport?.supported !== false) && (
         <div className="colmap-empty-overlay">
           {!hasColmap ? (
-            <p>请先在「03 相机位姿重建」完成几何重建，再启动 WebGPU 实时训练。</p>
+            <p>请先在「03 相机位姿重建」完成几何重建，再启动 3DGS 训练。</p>
+          ) : isNativeMode ? (
+            <p>
+              点击左侧 <strong>「启动原生训练」</strong>，<code>brush-native</code>{" "}
+              将在专用 Rust GPU 线程中执行训练并通过限频二进制快照提供实时预览（支持鼠标拖拽旋转/右键平移/WASD 漫游）。
+            </p>
           ) : (
             <p>
               点击左侧 <strong>「启动 WebGPU 训练」</strong>，<code>brush-js</code>{" "}

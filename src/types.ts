@@ -54,6 +54,9 @@ export interface ToolchainInfo {
   brushSha256: string | null;
   brushPinnedMatch: boolean;
   brushWasm: BrushWasmManifest;
+  nativeEngineCompiled?: boolean;
+  nativeBrushCommit?: string;
+  nativeCubeclCommit?: string;
   ffmpegPath: string | null;
   colmapPath: string | null;
   pythonPath: string | null;
@@ -546,4 +549,126 @@ export interface GeometryProgressPayload {
   elapsedSecs: number;
   indeterminate: boolean;
   peakVramMb: number | null;
+}
+
+export type TrainingEngineKind = "brush-native" | "brush-webgpu";
+
+export interface NativeDeviceInfo {
+  backend: string;
+  deviceDebug: string;
+  adapterName: string | null;
+  adapterBackend: string | null;
+  deviceType: string | null;
+  driverInfo: string | null;
+}
+
+export interface NativeEngineInfo {
+  compiled: boolean;
+  available: boolean;
+  engine: string;
+  reason: string | null;
+  brushCommit: string;
+  cubeclCommit: string;
+  targetOs: string;
+  targetArch: string;
+  cargoLockSha256: string;
+  device: NativeDeviceInfo | null;
+}
+
+export interface NativeTrainStartRequest {
+  projectDir: string;
+  geometryRunId: string | null;
+  maskSetId: string | null;
+  useMasks: boolean;
+  maxIterations: number;
+  maxResolution: number;
+  maxSplats: number;
+  shDegree: number;
+  evalEvery: number;
+  evalSplitEvery: number | null;
+  seed?: number | null;
+  extraArgs?: string;
+  previewEnabled?: boolean;
+  previewMaxPoints?: number;
+  previewMaxHz?: number;
+  previewMaxBytes?: number;
+}
+
+export interface NativeTrainSession {
+  sessionId: string;
+  versionId: string;
+  versionName: string;
+  runDir: string;
+  modelDir: string;
+  inputDatasetDir: string;
+  plyPath: string;
+  geometryRunId: string;
+  maskSetId: string | null;
+  status: string;
+  eventSeq: string;
+}
+
+export interface TrainingStateEvent {
+  sessionId: string;
+  projectDir: string;
+  runId: string;
+  versionId: string;
+  versionName: string;
+  engine: string;
+  eventSeq: string;
+  status:
+    | "preparing"
+    | "loading"
+    | "running"
+    | "pausing"
+    | "paused"
+    | "cancelling"
+    | "exporting"
+    | "completed"
+    | "cancelled"
+    | "failed"
+    | "interrupted"
+    | string;
+  phaseLabel: string;
+  message: string;
+  errorStage: string | null;
+  outputPlyPath: string | null;
+  iter: number;
+  totalIters: number;
+  percent: number;
+  splatCount: number;
+  shDegree: number;
+  sceneScale: number | null;
+  upAxis: [number, number, number] | null;
+  trainViews: number | null;
+  evalViews: number | null;
+  lastPsnr: number | null;
+  lastSsim: number | null;
+  iterMs: number | null;
+  stepsPerSec: number | null;
+  etaSecs: number | null;
+  elapsedMs: number;
+  lodProgress: [number, number] | null;
+  device: NativeDeviceInfo | null;
+  previewEnabled: boolean;
+  previewMaxPoints: number;
+  previewMaxHz: number;
+  previewMaxBytes: number;
+  lastPreviewSeq: number;
+}
+
+export interface ControlAck {
+  accepted: boolean;
+  sessionId: string;
+  status: string;
+  message: string;
+  state: TrainingStateEvent | null;
+}
+
+export interface PreviewConfig {
+  enabled: boolean;
+  maxPoints: number;
+  maxHz: number;
+  maxBytes: number;
+  shDegree: number;
 }

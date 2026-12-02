@@ -1,5 +1,6 @@
 import { ColmapSparseSnapshot, PlyBounds } from "../types";
 import { CoordMode, ViewPreset } from "../utils/splatViewerUtils";
+import { DecodedPreviewFrame } from "./previewProtocol";
 
 const SPLAT_SHADER = /* wgsl */ `
 struct Uniforms {
@@ -217,6 +218,14 @@ export class WebGpuSplatRenderer {
   private sparseBindGroup: GPUBindGroup | null = null;
   private sparseCount = 0;
 
+  private previewTransformsBuffer: GPUBuffer | null = null;
+  private previewShBuffer: GPUBuffer | null = null;
+  private previewOpacityBuffer: GPUBuffer | null = null;
+  private previewTransformsCap = 0;
+  private previewShCap = 0;
+  private previewOpacityCap = 0;
+  private previewPackedTransforms: Float32Array | null = null;
+
   private coordMode: CoordMode = "y-down";
   private flipX180 = false;
   pointRadiusPx = 3.5;
@@ -431,6 +440,119 @@ export class WebGpuSplatRenderer {
       }
     }
     this.currentSplat = b;
+  }
+
+  /**
+   * Upload a CPU-decoded binary preview snapshot into GPU storage buffers and bind it.
+   * Reallocates storage buffers whenever topology/count exceeds current capacity.
+   */
+  bindCpuPreviewFrame(frame: DecodedPreviewFrame): void {
+    const count = frame.header.pointCount;
+    if (count <= 0) {
+      this.currentSplat = null;
+      this.splatBindGroup = null;
+      return;
+    }
+
+    const neededTransformsFloats = count * 10;
+    if (!this.previewPackedTransforms || this.previewPackedTransforms.length < neededTransformsFloats) {
+      this.previewPackedTransforms = new Float32Array(neededTransformsFloats);
+    }
+    const packed = this.previewPackedTransforms;
+    const pos = frame.positions;
+    const rot = frame.rotationsXyzw;
+    const scales = frame.logScales;
+    for (let i = 0; i < count; i++) {
+      const tb = i * 10;
+      const p3 = i * 3;
+      const r4 = i * 4;
+      packed[tb] = pos[p3];
+      packed[tb + 1] = pos[p3 + 1];
+      packed[tb + 2] = pos[p3 + 2];
+      // Pack as [w, x, y, z] inside transforms[3..7] for internal consistency
+      packed[tb + 3] = rot[r4 + 3];
+      packed[tb + 4] = rot[r4];
+      packed[tb + 5] = rot[r4 + 1];
+      packed[tb + 6] = rot[r4 + 2];
+      packed[tb + 7] = scales[p3];
+      packed[tb + 8] = scales[p3 + 1];
+      packed[tb + 9] = scales[p3 + 2];
+    }
+
+    const tBytes = count * 10 * 4;
+    const shBytes = frame.shCoeffs.byteLength;
+    const opBytes = frame.rawOpacities.byteLength;
+    let buffersReallocated = false;
+
+    if (!this.previewTransformsBuffer || this.previewTransformsCap < tBytes) {
+      this.previewTransformsBuffer?.destroy();
+      this.previewTransformsCap = Math.max(tBytes, 1024);
+      this.previewTransformsBuffer = this.device.createBuffer({
+        size: this.previewTransformsCap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      buffersReallocated = true;
+    }
+    if (!this.previewShBuffer || this.previewShCap < shBytes) {
+      this.previewShBuffer?.destroy();
+      this.previewShCap = Math.max(shBytes, 1024);
+      this.previewShBuffer = this.device.createBuffer({
+        size: this.previewShCap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      buffersReallocated = true;
+    }
+    if (!this.previewOpacityBuffer || this.previewOpacityCap < opBytes) {
+      this.previewOpacityBuffer?.destroy();
+      this.previewOpacityCap = Math.max(opBytes, 1024);
+      this.previewOpacityBuffer = this.device.createBuffer({
+        size: this.previewOpacityCap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      buffersReallocated = true;
+    }
+
+    this.device.queue.writeBuffer(
+      this.previewTransformsBuffer,
+      0,
+      packed.buffer as ArrayBuffer,
+      0,
+      tBytes
+    );
+    this.device.queue.writeBuffer(
+      this.previewShBuffer,
+      0,
+      frame.shCoeffs.buffer as ArrayBuffer,
+      frame.shCoeffs.byteOffset,
+      shBytes
+    );
+    this.device.queue.writeBuffer(
+      this.previewOpacityBuffer,
+      0,
+      frame.rawOpacities.buffer as ArrayBuffer,
+      frame.rawOpacities.byteOffset,
+      opBytes
+    );
+
+    if (buffersReallocated || !this.splatBindGroup) {
+      this.splatBindGroup = this.device.createBindGroup({
+        layout: this.splatPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.splatUniformBuffer } },
+          { binding: 1, resource: { buffer: this.previewTransformsBuffer } },
+          { binding: 2, resource: { buffer: this.previewShBuffer } },
+          { binding: 3, resource: { buffer: this.previewOpacityBuffer } },
+        ],
+      });
+    }
+
+    this.currentSplat = {
+      transforms: this.previewTransformsBuffer,
+      shCoeffs: this.previewShBuffer,
+      rawOpacities: this.previewOpacityBuffer,
+      count,
+      shStride: frame.shStride,
+    };
   }
 
   frameBounds(
@@ -685,6 +807,13 @@ export class WebGpuSplatRenderer {
     this.sparseUniformBuffer.destroy();
     this.sparsePosBuffer?.destroy();
     this.sparseColBuffer?.destroy();
+    this.previewTransformsBuffer?.destroy();
+    this.previewShBuffer?.destroy();
+    this.previewOpacityBuffer?.destroy();
+    this.previewTransformsBuffer = null;
+    this.previewShBuffer = null;
+    this.previewOpacityBuffer = null;
+    this.previewPackedTransforms = null;
   }
 }
 

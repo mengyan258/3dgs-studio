@@ -1,0 +1,88 @@
+[package]
+authors = ["marcantoinem <marc-antoine.m@outlook.com>"]
+categories = ["science"]
+description = "CPU runtime for CubeCL"
+edition.workspace = true
+keywords = ["cpu"]
+license.workspace = true
+name = "cubecl-cpu"
+readme.workspace = true
+repository = "https://github.com/tracel-ai/cubecl/tree/main/crates/cubecl-cpu"
+rust-version.workspace = true
+version.workspace = true
+
+
+[lints]
+workspace = true
+
+
+[features]
+default = [
+    "std",
+    "persistence",
+    "cubecl-server/default",
+    "cubecl-common/default",
+    "cubecl-core/default",
+    "cubecl-llvm/default",
+]
+
+jitdump = ["cubecl-llvm/jitdump"]
+pliron-dump = ["cubecl-llvm/pliron-dump"]
+persistence = ["cubecl-server/persistence"]
+std = [
+    "cubecl-server/std",
+    "cubecl-common/std",
+    "cubecl-core/std",
+    "cubecl-llvm/std",
+]
+
+tracing = [
+    "cubecl-server/tracing",
+    "cubecl-common/tracing",
+    "cubecl-core/tracing",
+    "cubecl-llvm/tracing",
+]
+
+
+[dependencies]
+cubecl-common = { workspace = true, features = [
+    "std",
+] }
+cubecl-core = { workspace = true, features = [
+    "std",
+] }
+cubecl-environment = { workspace = true }
+cubecl-llvm = { workspace = true }
+cubecl-server = { workspace = true, features = [
+    "std",
+    "storage-bytes",
+] }
+cubecl-std = { workspace = true }
+
+bytemuck = { workspace = true }
+crossbeam-utils = "0.8.21"
+derive-new = { workspace = true }
+log = { workspace = true }
+pliron = { workspace = true, features = ["std"] }
+spin = { workspace = true, features = ["mutex", "spin_mutex"] }
+sysinfo = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+bytemuck = { workspace = true }
+winapi = { workspace = true }
+
+[dev-dependencies]
+# Reads the kernels the work recorded back, in the prune test.
+ciborium = { workspace = true, features = ["std"] }
+cubecl-core = { workspace = true, default-features = true, features = [
+    "export_tests",
+] }
+cubecl-std = { workspace = true, default-features = true, features = [
+    "export_tests",
+] }
+half = { workspace = true }
+paste = { workspace = true }
+test-log = { workspace = true, features = ["trace"] }

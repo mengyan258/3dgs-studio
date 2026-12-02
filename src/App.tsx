@@ -18,12 +18,14 @@ import {
   ColmapSparseSnapshot,
   GeometryProgressPayload,
   MetricPoint,
+  NativeEngineInfo,
   ProcessLogPayload,
   ProcessStatusPayload,
   ProjectDetail,
   StudioProjectSummary,
   ToolchainInfo,
   ToolsProgressPayload,
+  TrainingEngineKind,
   TrainProgressPayload,
   TrainSnapshotPayload,
   WorkspaceModule,
@@ -38,6 +40,7 @@ import {
   probeWebGpuSupport,
   WebGpuSupportInfo,
 } from "./brush/brushTrainer";
+import { getNativeEngineInfo, nativeTrainer } from "./brush/nativeTrainer";
 
 export function App() {
   const initialRouteRef = useRef(parseHashRoute());
@@ -85,6 +88,11 @@ export function App() {
   const [liveBrushState, setLiveBrushState] = useState<LiveBrushState>(() =>
     brushTrainer.getState()
   );
+  const [liveNativeState, setLiveNativeState] = useState<LiveBrushState>(() =>
+    nativeTrainer.getState()
+  );
+  const [trainEngine, setTrainEngine] = useState<TrainingEngineKind>("brush-webgpu");
+  const [nativeEngineInfo, setNativeEngineInfo] = useState<NativeEngineInfo | null>(null);
   const [webGpuSupport, setWebGpuSupport] = useState<WebGpuSupportInfo | null>(null);
 
   const appendLog = useCallback((entry: ProcessLogPayload) => {
@@ -146,6 +154,8 @@ export function App() {
     probeAiEnv();
     refreshProjects();
     probeWebGpuSupport().then(setWebGpuSupport).catch(() => {});
+    getNativeEngineInfo().then(setNativeEngineInfo).catch(() => {});
+    void nativeTrainer.recoverState();
 
     if (initialRoute.page === "workspace") {
       invoke<ProjectDetail>("open_project_cmd", { projectDir: initialRoute.dir })
@@ -290,6 +300,27 @@ export function App() {
       },
     });
 
+    const unsubNative = nativeTrainer.subscribe({
+      onStateChange: (nextState) => {
+        setLiveNativeState(nextState);
+      },
+      onProgress: (p, metric) => {
+        setProgress(p);
+        if (metric) {
+          setMetrics((prev) => {
+            const next = [...prev, metric];
+            return next.length > 500 ? next.slice(next.length - 500) : next;
+          });
+        }
+      },
+      onLog: (entry) => {
+        appendLog(entry);
+      },
+      onFinished: (plyPath) => {
+        setActiveModelPath(plyPath);
+      },
+    });
+
     const unlistenStatus = listen<ProcessStatusPayload>("process-status", (ev) => {
       const s = ev.payload;
       const curDir = activeProjectRef.current?.summary.projectDir;
@@ -340,6 +371,7 @@ export function App() {
       unlistenWebTrainCancel.then((f) => f());
       unlistenStatus.then((f) => f());
       unsubBrush();
+      unsubNative();
     };
   }, [appendLog, probeAiEnv, refreshProjects, refreshToolchain]);
 
@@ -467,6 +499,10 @@ export function App() {
 
   const handleStop = async () => {
     try {
+      if (runningEngine === "brush-native" || liveNativeState.isTraining) {
+        await nativeTrainer.cancelTraining("任务已由用户手动停止");
+        return;
+      }
       if (runningStage === "train" || liveBrushState.isTraining) {
         await brushTrainer.cancelTraining("任务已由用户手动停止");
         return;
@@ -476,6 +512,14 @@ export function App() {
       appendSystemLog(`[Stop Error] ${String(err)}`);
     }
   };
+
+  const activeTrainEngine: TrainingEngineKind = liveBrushState.isTraining
+    ? "brush-webgpu"
+    : liveNativeState.isTraining || runningEngine === "brush-native"
+    ? "brush-native"
+    : trainEngine;
+  const activeLiveBrushState =
+    activeTrainEngine === "brush-native" ? liveNativeState : liveBrushState;
 
   const allToolsReady = Boolean(toolchain?.valid && toolchain?.canProcessData);
 
@@ -567,7 +611,10 @@ export function App() {
           staticPort={staticPort}
           runningStage={runningStage}
           runningEngine={runningEngine}
-          liveBrushState={liveBrushState}
+          trainEngine={activeTrainEngine}
+          onTrainEngineChange={setTrainEngine}
+          nativeEngineInfo={nativeEngineInfo}
+          liveBrushState={activeLiveBrushState}
           webGpuSupport={webGpuSupport}
           statusText={statusText}
           logs={logs}

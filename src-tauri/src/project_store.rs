@@ -455,7 +455,8 @@ pub fn ensure_legacy_colmap_registered(project_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Called once at application startup to mark stale `running` geometry runs as `interrupted`.
+/// Called once at application startup to mark stale `running` geometry runs and
+/// unfinished native training runs as `interrupted` (or finish `completing` runs if PLY is valid).
 pub fn mark_all_projects_interrupted_runs_on_startup() {
     let projects = list_studio_projects();
     for proj in projects {
@@ -464,6 +465,120 @@ pub fn mark_all_projects_interrupted_runs_on_startup() {
             let _ = conn.execute(
                 "UPDATE recon_runs SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
                 params![now_iso()],
+            );
+        }
+        recover_stale_native_training_runs(&p);
+    }
+}
+
+fn recover_stale_native_training_runs(project_dir: &Path) {
+    let training_dir = project_dir.join("training");
+    let Ok(entries) = std::fs::read_dir(&training_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let run_dir = entry.path();
+        if !run_dir.is_dir() {
+            continue;
+        }
+        let cfg_path = run_dir.join("train_config.json");
+        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+        else {
+            continue;
+        };
+        if obj.get("engine").and_then(|v| v.as_str()) != Some("brush-native") {
+            continue;
+        }
+        let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let version_id = obj
+            .get("versionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let model_dir = version_id
+            .as_deref()
+            .map(|vid| project_dir.join("models").join(vid));
+
+        if status == "completing" {
+            let ply_path = obj
+                .get("plyPath")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .or_else(|| model_dir.as_ref().map(|d| d.join("point_cloud.ply")));
+            let version_name = obj
+                .get("versionName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("V?");
+            let total_steps = obj
+                .get("totalSteps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let geo_id = obj.get("geometryRunId").and_then(|v| v.as_str());
+            let mask_id = obj.get("maskSetId").and_then(|v| v.as_str());
+            let ds_json = obj.get("datasetSummaryJson").and_then(|v| v.as_str());
+            let tv_json = obj.get("toolVersionsJson").and_then(|v| v.as_str());
+
+            let recovered = match (version_id.as_deref(), ply_path.as_deref()) {
+                (Some(vid), Some(ply))
+                    if ply.is_file()
+                        && crate::ply_processor::inspect_ply_bounds(&ply.to_string_lossy())
+                            .is_ok_and(|b| b.vertex_count > 0) =>
+                {
+                    register_model_version(
+                        project_dir,
+                        vid,
+                        version_name,
+                        "brush-native",
+                        &run_dir,
+                        ply,
+                        total_steps,
+                        None,
+                        geo_id,
+                        mask_id,
+                        ds_json,
+                        tv_json,
+                    )
+                    .is_ok()
+                }
+                _ => false,
+            };
+
+            obj.insert(
+                "status".to_string(),
+                serde_json::json!(if recovered { "completed" } else { "interrupted" }),
+            );
+            obj.insert("recoveredAt".to_string(), serde_json::json!(now_iso()));
+            let _ = crate::training::dataset::write_train_config_files(
+                &run_dir,
+                model_dir.as_deref(),
+                &serde_json::Value::Object(obj),
+            );
+            continue;
+        }
+
+        if matches!(
+            status,
+            "prepared"
+                | "preparing"
+                | "loading"
+                | "running"
+                | "pausing"
+                | "paused"
+                | "cancelling"
+                | "exporting"
+        ) {
+            obj.insert("status".to_string(), serde_json::json!("interrupted"));
+            obj.insert("interruptedAt".to_string(), serde_json::json!(now_iso()));
+            obj.insert(
+                "message".to_string(),
+                serde_json::json!("应用上次退出时原生训练未完成，已标记为中断"),
+            );
+            let _ = crate::training::dataset::write_train_config_files(
+                &run_dir,
+                model_dir.as_deref(),
+                &serde_json::Value::Object(obj),
             );
         }
     }
@@ -1751,7 +1866,18 @@ pub fn register_model_version(
     let conn = open_project_db(project_dir)?;
     conn.execute(
         "INSERT INTO model_versions (id, name, engine, run_dir, ply_path, total_steps, final_loss, geometry_run_id, mask_set_id, dataset_summary_json, tool_versions_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           engine = excluded.engine,
+           run_dir = excluded.run_dir,
+           ply_path = excluded.ply_path,
+           total_steps = excluded.total_steps,
+           final_loss = excluded.final_loss,
+           geometry_run_id = COALESCE(excluded.geometry_run_id, model_versions.geometry_run_id),
+           mask_set_id = COALESCE(excluded.mask_set_id, model_versions.mask_set_id),
+           dataset_summary_json = COALESCE(excluded.dataset_summary_json, model_versions.dataset_summary_json),
+           tool_versions_json = COALESCE(excluded.tool_versions_json, model_versions.tool_versions_json)",
         params![
             version_id,
             version_name,
@@ -1863,6 +1989,105 @@ mod tests {
         assert_eq!(d2.active_geometry_run_id.as_deref(), Some("legacy_colmap"));
         // Old model version keeps NULL geometry_run_id (never guessed!)
         assert_eq!(d2.model_versions[0].geometry_run_id, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_native_startup_recovery_and_idempotent_registration() {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_native_recovery_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        ensure_project_subdirs(&base).unwrap();
+
+        // 1. Stale running native run -> marked interrupted
+        let run1 = base.join("training/run_001");
+        let mod1 = base.join("models/version_001");
+        std::fs::create_dir_all(&run1).unwrap();
+        std::fs::create_dir_all(&mod1).unwrap();
+        std::fs::write(
+            run1.join("train_config.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "engine": "brush-native",
+                "versionId": "version_001",
+                "versionName": "V1",
+                "status": "running",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Completing native run with valid PLY -> committed idempotently & marked completed
+        let run2 = base.join("training/run_002");
+        let mod2 = base.join("models/version_002");
+        std::fs::create_dir_all(&run2).unwrap();
+        std::fs::create_dir_all(&mod2).unwrap();
+        let ply2 = mod2.join("point_cloud.ply");
+        let mut ply_bytes = Vec::new();
+        ply_bytes.extend_from_slice(
+            b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        );
+        ply_bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        ply_bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        ply_bytes.extend_from_slice(&2.0f32.to_le_bytes());
+        std::fs::write(&ply2, &ply_bytes).unwrap();
+        std::fs::write(
+            run2.join("train_config.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "engine": "brush-native",
+                "versionId": "version_002",
+                "versionName": "V2",
+                "status": "completing",
+                "plyPath": ply2.to_string_lossy(),
+                "totalSteps": 100,
+                "geometryRunId": "geo_001_colmap"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        recover_stale_native_training_runs(&base);
+
+        let cfg1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(run1.join("train_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg1.get("status").and_then(|v| v.as_str()), Some("interrupted"));
+
+        let cfg2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(run2.join("train_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg2.get("status").and_then(|v| v.as_str()), Some("completed"));
+
+        // Re-running registration for version_002 must stay idempotent (only 1 row)
+        register_model_version(
+            &base,
+            "version_002",
+            "V2",
+            "brush-native",
+            &run2,
+            &ply2,
+            100,
+            None,
+            Some("geo_001_colmap"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let conn = open_project_db(&base).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_versions WHERE id = 'version_002'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
 
         let _ = std::fs::remove_dir_all(&base);
     }

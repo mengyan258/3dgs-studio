@@ -241,6 +241,14 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                 <code>{toolchain.brushWasm.buildMethod.command}</code>
               </div>
             )}
+            <div>
+              原生 Rust 训练引擎 (brush-native):{" "}
+              {toolchain?.nativeEngineCompiled
+                ? `已编译内置 (Brush ${toolchain.nativeBrushCommit?.slice(0, 7) ?? "—"} / CubeCL ${
+                    toolchain.nativeCubeclCommit?.slice(0, 7) ?? "—"
+                  })`
+                : "未启用 (需开启 brush-native feature 编译)"}
+            </div>
             <div>FFmpeg: {toolchain?.ffmpegPath || "未找到"}</div>
             <div>COLMAP: {toolchain?.colmapPath || "未找到"}</div>
           </div>

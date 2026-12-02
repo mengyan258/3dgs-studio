@@ -38,10 +38,12 @@ import {
   MediaItem,
   MediaQualitySummary,
   MetricPoint,
+  NativeEngineInfo,
   ProcessLogPayload,
   ProcessStatusPayload,
   ProjectDetail,
   ToolchainInfo,
+  TrainingEngineKind,
   TrainProgressPayload,
   TrainSnapshotPayload,
   WorkspaceModule,
@@ -52,6 +54,7 @@ import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
 import { ProcessTab } from "../utils/hashRouter";
 import { brushTrainer, LiveBrushState, WebGpuSupportInfo } from "../brush/brushTrainer";
+import { nativeTrainer } from "../brush/nativeTrainer";
 
 const SceneViewport = lazy(() =>
   import("./SceneViewport").then((m) => ({ default: m.SceneViewport }))
@@ -73,6 +76,9 @@ interface ProjectWorkspaceProps {
   staticPort: number | null;
   runningStage: string | null;
   runningEngine: string | null;
+  trainEngine: TrainingEngineKind;
+  onTrainEngineChange: (engine: TrainingEngineKind) => void;
+  nativeEngineInfo: NativeEngineInfo | null;
   liveBrushState: LiveBrushState;
   webGpuSupport: WebGpuSupportInfo | null;
   statusText: string;
@@ -120,6 +126,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   staticPort,
   runningStage,
   runningEngine,
+  trainEngine,
+  onTrainEngineChange,
+  nativeEngineInfo,
   liveBrushState,
   webGpuSupport,
   statusText,
@@ -692,15 +701,33 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   };
 
   const handleRunTrain = async () => {
-    if (!staticPort) {
-      const msg = "本地静态服务端口尚未就绪，请稍后重试";
-      setTrainErrorHint(msg);
-      onSystemLog(`[Train Error] ${msg}`);
-      return;
-    }
     onResetMetrics();
     setTrainErrorHint(null);
     try {
+      if (trainEngine === "brush-native") {
+        await nativeTrainer.startTraining({
+          projectDir: project.summary.projectDir,
+          geometryRunId: trainGeoRunId || null,
+          maskSetId: trainUseMasks && trainMaskSetId ? trainMaskSetId : null,
+          useMasks: trainUseMasks,
+          maxIterations,
+          maxResolution: maxResolution > 0 ? maxResolution : 1920,
+          maxSplats: maxSplats > 0 ? maxSplats : 10000000,
+          shDegree,
+          evalEvery: evalEvery > 0 ? evalEvery : 1000,
+          evalSplitEvery: evalSplitEvery > 0 ? evalSplitEvery : null,
+          extraArgs,
+        });
+        return;
+      }
+
+      if (!staticPort) {
+        const msg = "本地静态服务端口尚未就绪，请稍后重试";
+        setTrainErrorHint(msg);
+        onSystemLog(`[Train Error] ${msg}`);
+        return;
+      }
+
       await brushTrainer.startTraining({
         projectDir: project.summary.projectDir,
         staticPort,
@@ -1779,6 +1806,31 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   </p>
 
                   <div className="field">
+                    <label>训练引擎</label>
+                    <select
+                      value={trainEngine}
+                      disabled={!!runningStage || liveBrushState.isTraining}
+                      onChange={(e) => onTrainEngineChange(e.target.value as TrainingEngineKind)}
+                    >
+                      <option value="brush-webgpu">brush-js (浏览器 WebGPU 零拷贝)</option>
+                      <option value="brush-native">brush-native (原生 Rust GPU 引擎)</option>
+                    </select>
+                    {trainEngine === "brush-native" && nativeEngineInfo && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          marginTop: 4,
+                          color: nativeEngineInfo.available ? "#6ee7b7" : "#fca5a5",
+                        }}
+                      >
+                        {nativeEngineInfo.available
+                          ? `原生设备就绪: ${nativeEngineInfo.device?.deviceDebug ?? "GPU"} (commit ${nativeEngineInfo.brushCommit.slice(0, 7)})`
+                          : `原生引擎不可用: ${nativeEngineInfo.reason || "未知原因"}（可切换回 brush-js）`}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="field">
                     <label>几何输入版本 (COLMAP / VGGT)</label>
                     <select
                       value={trainGeoRunId}
@@ -1936,11 +1988,15 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       !!runningStage ||
                       liveBrushState.isTraining ||
                       !project.summary.hasGeometry ||
-                      (webGpuSupport !== null && !webGpuSupport.supported)
+                      (trainEngine === "brush-webgpu" &&
+                        webGpuSupport !== null &&
+                        !webGpuSupport.supported)
                     }
                     onClick={handleRunTrain}
                   >
-                    <Cpu size={14} /> 启动 WebGPU 训练 (生成 V{project.modelVersions.length + 1})
+                    <Cpu size={14} />{" "}
+                    {trainEngine === "brush-native" ? "启动原生训练" : "启动 WebGPU 训练"} (生成 V
+                    {project.modelVersions.length + 1})
                   </button>
                   {!project.summary.hasGeometry && (
                     <button
@@ -1990,6 +2046,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   >
                     <TrainLiveViewport
                       staticPort={staticPort}
+                      trainEngine={trainEngine}
                       isTraining={runningStage === "train" || liveBrushState.isTraining}
                       hasColmap={project.summary.hasGeometry}
                       progress={progress}

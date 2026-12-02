@@ -7,6 +7,7 @@ mod process_manager;
 mod project_store;
 mod reconstruction;
 mod static_server;
+mod training;
 
 use colmap_parser::ColmapSparseSnapshot;
 use env_detector::{
@@ -43,9 +44,15 @@ use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tokio::sync::OnceCell;
+use training::types::{
+    ControlAckDto, NativeEngineInfoDto, NativeTrainSessionDto, NativeTrainStartRequest,
+    PreviewConfigDto, SetTrainingPreviewRequest, TrainingStateEventDto,
+};
+use training::NativeTrainingCoordinator;
 
 struct AppState {
     process_manager: ProcessManager,
+    training: NativeTrainingCoordinator,
     static_port: Arc<OnceCell<u16>>,
 }
 
@@ -473,6 +480,82 @@ async fn abort_web_train(
 }
 
 #[tauri::command]
+async fn get_native_engine_info(state: State<'_, AppState>) -> Result<NativeEngineInfoDto, String> {
+    Ok(state.training.engine_info().await)
+}
+
+#[tauri::command]
+async fn start_native_training(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: NativeTrainStartRequest,
+) -> Result<NativeTrainSessionDto, String> {
+    state
+        .training
+        .start_training(app, &state.process_manager, req)
+        .await
+}
+
+#[tauri::command]
+async fn pause_training(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ControlAckDto, String> {
+    state.training.pause_training(&session_id)
+}
+
+#[tauri::command]
+async fn resume_training(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<ControlAckDto, String> {
+    state.training.resume_training(&session_id)
+}
+
+#[tauri::command]
+async fn cancel_training(
+    state: State<'_, AppState>,
+    session_id: String,
+    reason: Option<String>,
+) -> Result<ControlAckDto, String> {
+    state
+        .training
+        .cancel_training(
+            &session_id,
+            reason.as_deref().unwrap_or("任务已由用户手动停止"),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn get_training_state(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<Option<TrainingStateEventDto>, String> {
+    Ok(state.training.get_training_state(session_id.as_deref()))
+}
+
+#[tauri::command]
+async fn set_training_preview(
+    state: State<'_, AppState>,
+    req: SetTrainingPreviewRequest,
+) -> Result<PreviewConfigDto, String> {
+    state.training.set_training_preview(req)
+}
+
+#[tauri::command]
+async fn get_training_preview(
+    state: State<'_, AppState>,
+    session_id: String,
+    last_seen_seq: u64,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = state
+        .training
+        .get_training_preview(&session_id, last_seen_seq)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 async fn start_tools_setup(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -655,6 +738,7 @@ async fn crop_ply(
 pub fn run() {
     let app_state = AppState {
         process_manager: ProcessManager::default(),
+        training: NativeTrainingCoordinator::new(),
         static_port: Arc::new(OnceCell::new()),
     };
 
@@ -663,6 +747,16 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(|app| {
+            let app_handle = app.handle().clone();
+            let pm = app.state::<AppState>().process_manager.clone();
+            let training = app.state::<AppState>().training.clone();
+            training.attach(app_handle, pm.clone());
+            let training_for_stop = training.clone();
+            pm.set_native_stop_hook(Arc::new(move || {
+                let t = training_for_stop.clone();
+                Box::pin(async move { t.cancel_active_if_any("任务已由用户手动停止").await })
+            }));
+
             let static_port = app.state::<AppState>().static_port.clone();
             tauri::async_runtime::spawn(async move {
                 if let Ok(port) = static_server::start_static_server().await {
@@ -713,6 +807,14 @@ pub fn run() {
             update_web_train_config,
             complete_web_train,
             abort_web_train,
+            get_native_engine_info,
+            start_native_training,
+            pause_training,
+            resume_training,
+            cancel_training,
+            get_training_state,
+            set_training_preview,
+            get_training_preview,
             start_tools_setup,
             start_install_ai_pack,
             stop_active_process,
@@ -730,6 +832,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            state.training.cancel_on_app_exit();
             state.process_manager.terminate_sync_on_exit();
         }
     });

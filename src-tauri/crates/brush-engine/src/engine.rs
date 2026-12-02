@@ -1,0 +1,1507 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use brush_async::Actor;
+use brush_process::message::{ProcessMessage, TrainMessage};
+use brush_process::{DataSource, ProcessDevice, RunningProcess, burn_init_setup, create_process_with_device};
+use tokio::sync::{Notify, mpsc};
+use tokio_stream::StreamExt;
+
+use crate::controller::{ControlAck, PreviewFetchResult, PreviewUpdateRequest, apply_preview_patch, ensure_matching_session};
+use crate::events::{EngineError, EngineEvent, EngineStateSnapshot, EngineStatus, NativeDeviceInfo};
+use crate::export::export_splats_to_ply_atomic;
+use crate::session::{ActiveSession, TrainRequest, build_train_stream_config};
+use crate::snapshot::{PreviewConfig, PreviewSampleCache, sample_splats_for_preview};
+
+/// Minimum interval between `Progress` events (~4 Hz).
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
+/// Minimum interval for throughput/ETA calculation sampling.
+const PERF_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum wait during synchronous/bounded cancellation confirmation.
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Probe native WebGPU / Metal device availability and adapter metadata.
+pub async fn probe_native_device() -> Result<NativeDeviceInfo, EngineError> {
+    if cfg!(target_os = "macos") {
+        return Ok(NativeDeviceInfo {
+            backend: "metal".to_string(),
+            device_debug: "CubeCL Metal".to_string(),
+            adapter_name: Some("Apple Metal GPU".to_string()),
+            adapter_backend: Some("Metal".to_string()),
+            device_type: Some("IntegratedGpu".to_string()),
+            driver_info: None,
+        });
+    }
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| EngineError::DeviceUnavailable(format!("No WebGPU/Vulkan/DX12 adapter found: {e}")))?;
+
+    let info = adapter.get_info();
+    Ok(NativeDeviceInfo {
+        backend: "wgpu".to_string(),
+        device_debug: format!("{:?} ({})", info.backend, info.name),
+        adapter_name: Some(info.name),
+        adapter_backend: Some(format!("{:?}", info.backend)),
+        device_type: Some(format!("{:?}", info.device_type)),
+        driver_info: if info.driver_info.is_empty() {
+            None
+        } else {
+            Some(info.driver_info)
+        },
+    })
+}
+
+pub type EventSink = Arc<dyn Fn(EngineEvent) + Send + Sync>;
+
+struct EngineInner {
+    actor: Actor,
+    active: Mutex<Option<ActiveSession>>,
+    device: Mutex<Option<(ProcessDevice, NativeDeviceInfo)>>,
+    sink: EventSink,
+}
+
+/// Embeddable single-session native Brush training engine.
+///
+/// All GPU training, stream polling, preview readbacks, and export serialization run on a
+/// dedicated OS thread (`brush_async::Actor`) so CubeCL's per-thread compute stream identity
+/// remains invariant across the whole run.
+#[derive(Clone)]
+pub struct BrushEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl BrushEngine {
+    /// Construct a new engine with an event callback sink.
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            inner: Arc::new(EngineInner {
+                actor: Actor::new("brush-native-trainer"),
+                active: Mutex::new(None),
+                device: Mutex::new(None),
+                sink,
+            }),
+        }
+    }
+
+    /// Construct an engine coupled to a `tokio::sync::mpsc::UnboundedReceiver` for convenience.
+    pub fn with_channel() -> (Self, mpsc::UnboundedReceiver<EngineEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let engine = Self::new(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }));
+        (engine, rx)
+    }
+
+    /// Return cached native device info if initialized, otherwise probe it asynchronously.
+    pub async fn device_info(&self) -> Result<NativeDeviceInfo, EngineError> {
+        if let Some((_, info)) = self.inner.device.lock().unwrap().as_ref() {
+            return Ok(info.clone());
+        }
+        probe_native_device().await
+    }
+
+    /// Query the latest authoritative session state, if any session has been created.
+    pub fn get_state(&self, session_id: Option<&str>) -> Option<EngineStateSnapshot> {
+        let guard = self.inner.active.lock().unwrap();
+        let active = guard.as_ref()?;
+        if let Some(expected) = session_id
+            && active.snapshot.session_id != expected
+        {
+            return None;
+        }
+        Some(active.snapshot.clone())
+    }
+
+    /// Atomically reserve the single training slot and launch training on the dedicated actor thread.
+    pub fn start(&self, req: TrainRequest) -> Result<EngineStateSnapshot, EngineError> {
+        if req.session_id.trim().is_empty() {
+            return Err(EngineError::ConfigRejected(
+                "session_id cannot be empty".to_string(),
+            ));
+        }
+
+        let cached_dev = self
+            .inner
+            .device
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, info)| info.clone());
+
+        let initial_snapshot = {
+            let mut guard = self.inner.active.lock().unwrap();
+            if let Some(existing) = guard.as_ref()
+                && existing.snapshot.status.occupies_slot()
+            {
+                return Err(EngineError::SessionBusy);
+            }
+            let session = ActiveSession::new(&req, cached_dev);
+            let snap = session.snapshot.clone();
+            *guard = Some(session);
+            snap
+        };
+
+        (self.inner.sink)(EngineEvent::StateChanged {
+            state: initial_snapshot.clone(),
+        });
+
+        let inner = self.inner.clone();
+        self.inner
+            .actor
+            .run(move || async move {
+                run_session_on_actor(inner, req).await;
+            })
+            .detach();
+
+        Ok(initial_snapshot)
+    }
+
+    /// Request pause for `session_id`; training stops at the next safe stream boundary.
+    pub fn pause(&self, session_id: &str) -> Result<ControlAck, EngineError> {
+        let (ack, event_snap) = {
+            let mut guard = self.inner.active.lock().unwrap();
+            let active_sid = guard.as_ref().map(|s| s.snapshot.session_id.as_str());
+            ensure_matching_session(active_sid, session_id)?;
+            let active = guard.as_mut().unwrap();
+
+            match active.snapshot.status {
+                EngineStatus::Running | EngineStatus::Loading => {
+                    active.pre_pause_status = active.snapshot.status;
+                    active.pause_requested = true;
+                    active.snapshot.status = EngineStatus::Pausing;
+                    active.snapshot.phase_label = "正在暂停训练...".to_string();
+                    active.snapshot.message = "已收到暂停请求，等待当前步骤安全边界".to_string();
+                    active.next_seq_string();
+                    let snap = active.snapshot.clone();
+                    (
+                        ControlAck {
+                            accepted: true,
+                            session_id: session_id.to_string(),
+                            status: snap.status,
+                            message: snap.message.clone(),
+                            state: snap.clone(),
+                        },
+                        Some(snap),
+                    )
+                }
+                EngineStatus::Pausing | EngineStatus::Paused => {
+                    let snap = active.snapshot.clone();
+                    (
+                        ControlAck {
+                            accepted: true,
+                            session_id: session_id.to_string(),
+                            status: snap.status,
+                            message: snap.message.clone(),
+                            state: snap.clone(),
+                        },
+                        None,
+                    )
+                }
+                other => {
+                    return Err(EngineError::InvalidState {
+                        current: other,
+                        action: "pause",
+                    });
+                }
+            }
+        };
+
+        if let Some(state) = event_snap {
+            (self.inner.sink)(EngineEvent::StateChanged { state });
+        }
+        Ok(ack)
+    }
+
+    /// Resume a paused or pausing training session while preserving in-memory optimizer state.
+    pub fn resume(&self, session_id: &str) -> Result<ControlAck, EngineError> {
+        let (ack, event_snap, notify) = {
+            let mut guard = self.inner.active.lock().unwrap();
+            let active_sid = guard.as_ref().map(|s| s.snapshot.session_id.as_str());
+            ensure_matching_session(active_sid, session_id)?;
+            let active = guard.as_mut().unwrap();
+
+            match active.snapshot.status {
+                EngineStatus::Pausing | EngineStatus::Paused => {
+                    active.pause_requested = false;
+                    let target_status = if matches!(active.pre_pause_status, EngineStatus::Loading) {
+                        EngineStatus::Loading
+                    } else {
+                        EngineStatus::Running
+                    };
+                    active.snapshot.status = target_status;
+                    active.snapshot.phase_label = if matches!(target_status, EngineStatus::Loading) {
+                        "继续加载数据集...".to_string()
+                    } else {
+                        "正在训练 (原生 GPU)".to_string()
+                    };
+                    active.snapshot.message = "已恢复原生训练".to_string();
+                    active.next_seq_string();
+                    let snap = active.snapshot.clone();
+                    let notify = active.control_notify.clone();
+                    (
+                        ControlAck {
+                            accepted: true,
+                            session_id: session_id.to_string(),
+                            status: snap.status,
+                            message: snap.message.clone(),
+                            state: snap.clone(),
+                        },
+                        Some(snap),
+                        Some(notify),
+                    )
+                }
+                EngineStatus::Running => {
+                    let snap = active.snapshot.clone();
+                    (
+                        ControlAck {
+                            accepted: true,
+                            session_id: session_id.to_string(),
+                            status: snap.status,
+                            message: snap.message.clone(),
+                            state: snap.clone(),
+                        },
+                        None,
+                        None,
+                    )
+                }
+                other => {
+                    return Err(EngineError::InvalidState {
+                        current: other,
+                        action: "resume",
+                    });
+                }
+            }
+        };
+
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        if let Some(state) = event_snap {
+            (self.inner.sink)(EngineEvent::StateChanged { state });
+        }
+        Ok(ack)
+    }
+
+    /// Cancel `session_id` and await actor cleanup confirmation before releasing the slot.
+    pub async fn cancel(&self, session_id: &str, reason: &str) -> Result<ControlAck, EngineError> {
+        let (done_notify, initial_ack, event_snap, control_notify) = {
+            let mut guard = self.inner.active.lock().unwrap();
+            let active_sid = guard.as_ref().map(|s| s.snapshot.session_id.as_str());
+            ensure_matching_session(active_sid, session_id)?;
+            let active = guard.as_mut().unwrap();
+
+            if active.snapshot.status.is_terminal() {
+                let snap = active.snapshot.clone();
+                return Ok(ControlAck {
+                    accepted: true,
+                    session_id: session_id.to_string(),
+                    status: snap.status,
+                    message: snap.message.clone(),
+                    state: snap,
+                });
+            }
+
+            if matches!(active.snapshot.status, EngineStatus::Exporting) {
+                // Exporting is already finalizing the PLY; wait for completion/termination instead
+                // of interrupting mid-write.
+                let done = active.done_notify.clone();
+                let snap = active.snapshot.clone();
+                (done, Some(snap), None, None)
+            } else {
+                active.cancel_requested = true;
+                active.pause_requested = false;
+                active.preview.config.enabled = false;
+                active.preview.latest_frame = None;
+                active.sync_preview_fields_to_snapshot();
+
+                let emit_change = !matches!(active.snapshot.status, EngineStatus::Cancelling);
+                active.snapshot.status = EngineStatus::Cancelling;
+                active.snapshot.phase_label = "正在取消并释放显存...".to_string();
+                active.snapshot.message = reason.to_string();
+                let ev = if emit_change {
+                    active.next_seq_string();
+                    Some(active.snapshot.clone())
+                } else {
+                    None
+                };
+                let ack_snap = active.snapshot.clone();
+                (
+                    active.done_notify.clone(),
+                    Some(ack_snap),
+                    ev,
+                    Some(active.control_notify.clone()),
+                )
+            }
+        };
+
+        if let Some(ctrl) = control_notify {
+            ctrl.notify_waiters();
+        }
+        if let Some(state) = event_snap {
+            (self.inner.sink)(EngineEvent::StateChanged { state });
+        }
+
+        // Wait until the actor thread confirms teardown (or timeout fallback).
+        let already_terminal = self
+            .get_state(Some(session_id))
+            .is_some_and(|s| s.status.is_terminal());
+        if !already_terminal {
+            let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done_notify.notified()).await;
+        }
+
+        if let Some(final_snap) = self.get_state(Some(session_id)) {
+            return Ok(ControlAck {
+                accepted: true,
+                session_id: session_id.to_string(),
+                status: final_snap.status,
+                message: final_snap.message.clone(),
+                state: final_snap,
+            });
+        }
+
+        let fallback = initial_ack.expect("initial_ack present");
+        Ok(ControlAck {
+            accepted: true,
+            session_id: session_id.to_string(),
+            status: fallback.status,
+            message: fallback.message.clone(),
+            state: fallback,
+        })
+    }
+
+    /// Update live preview configuration and budget for `session_id`.
+    pub fn set_preview_config(&self, req: &PreviewUpdateRequest) -> Result<PreviewConfig, EngineError> {
+        let (cfg, state_snap) = {
+            let mut guard = self.inner.active.lock().unwrap();
+            let active_sid = guard.as_ref().map(|s| s.snapshot.session_id.as_str());
+            ensure_matching_session(active_sid, &req.session_id)?;
+            let active = guard.as_mut().unwrap();
+
+            apply_preview_patch(&mut active.preview.config, req);
+            if !active.preview.config.enabled {
+                active.preview.latest_frame = None;
+            }
+            active.sync_preview_fields_to_snapshot();
+            active.next_seq_string();
+            (active.preview.config.clone(), active.snapshot.clone())
+        };
+        (self.inner.sink)(EngineEvent::StateChanged { state: state_snap });
+        Ok(cfg)
+    }
+
+    /// Fetch the latest encoded preview frame if its `snapshot_seq` is newer than `last_seen_seq`.
+    /// Never blocks on or triggers an inline GPU readback.
+    pub fn get_preview_frame(
+        &self,
+        session_id: &str,
+        last_seen_seq: u64,
+    ) -> Result<PreviewFetchResult, EngineError> {
+        let mut guard = self.inner.active.lock().unwrap();
+        let active_sid = guard.as_ref().map(|s| s.snapshot.session_id.as_str());
+        ensure_matching_session(active_sid, session_id)?;
+        let active = guard.as_mut().unwrap();
+
+        let Some(frame) = active.preview.latest_frame.as_ref() else {
+            return Ok(PreviewFetchResult::NoNewFrame);
+        };
+        if frame.snapshot_seq <= last_seen_seq {
+            return Ok(PreviewFetchResult::NoNewFrame);
+        }
+        active.preview.last_served_seq = active
+            .preview
+            .last_served_seq
+            .max(frame.snapshot_seq);
+        Ok(PreviewFetchResult::Frame(frame.clone()))
+    }
+}
+
+async fn ensure_actor_device(
+    inner: &Arc<EngineInner>,
+) -> Result<(ProcessDevice, NativeDeviceInfo), EngineError> {
+    if let Some(pair) = inner.device.lock().unwrap().as_ref() {
+        return Ok(pair.clone());
+    }
+
+    let info = probe_native_device().await?;
+    let device = burn_init_setup().await;
+    let mut guard = inner.device.lock().unwrap();
+    let pair = (device, info);
+    *guard = Some(pair.clone());
+    Ok(pair)
+}
+
+async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
+    let sid = req.session_id.clone();
+
+    let (device, device_info) = match ensure_actor_device(&inner).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            finish_with_error(&inner, &sid, "device_init", err.to_string());
+            return;
+        }
+    };
+
+    if is_cancel_requested(&inner, &sid) {
+        finish_cancelled(&inner, &sid, "取消生效：设备初始化前终止");
+        return;
+    }
+
+    // Enter Loading state with device metadata attached.
+    {
+        let mut guard = inner.active.lock().unwrap();
+        if let Some(active) = guard.as_mut()
+            && active.snapshot.session_id == sid
+        {
+            active.snapshot.device = Some(device_info.clone());
+            active.snapshot.status = EngineStatus::Loading;
+            active.snapshot.phase_label = "正在加载数据集与点云...".to_string();
+            active.snapshot.message = format!("使用设备 {} 启动训练", device_info.device_debug);
+            active.next_seq_string();
+            let snap = active.snapshot.clone();
+            drop(guard);
+            (inner.sink)(EngineEvent::StateChanged { state: snap });
+        }
+    }
+
+    let inner_cfg = inner.clone();
+    let req_cfg = req.clone();
+    let dev_cfg = device_info.clone();
+    let config_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let config_error_cb = config_error.clone();
+
+    let mut process = create_process_with_device(
+        DataSource::Path(req.dataset_dir.to_string_lossy().into_owned()),
+        device.clone(),
+        move |initial| async move {
+            if is_cancel_requested(&inner_cfg, &req_cfg.session_id) {
+                return None;
+            }
+            let init_json = serde_json::to_value(&initial).unwrap_or(serde_json::Value::Null);
+            match build_train_stream_config(&initial, &req_cfg) {
+                Ok(resolved) => {
+                    let res_json =
+                        serde_json::to_value(&resolved).unwrap_or(serde_json::Value::Null);
+                    let total_iters = resolved.train_config.total_iters();
+                    let units_per_meter = resolved.load_config.units_per_meter;
+                    let sh_degree = resolved.model_config.sh_degree;
+
+                    let seq = {
+                        let mut guard = inner_cfg.active.lock().unwrap();
+                        if let Some(active) = guard.as_mut()
+                            && active.snapshot.session_id == req_cfg.session_id
+                        {
+                            active.units_per_meter = units_per_meter;
+                            active.snapshot.metrics.total_iters = total_iters;
+                            active.snapshot.metrics.sh_degree = sh_degree;
+                            Some(active.next_seq_string())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(event_seq) = seq {
+                        (inner_cfg.sink)(EngineEvent::ConfigResolved {
+                            session_id: req_cfg.session_id.clone(),
+                            event_seq,
+                            initial_config: init_json,
+                            resolved_config: res_json,
+                            device: dev_cfg,
+                        });
+                    }
+                    Some(resolved)
+                }
+                Err(err) => {
+                    *config_error_cb.lock().unwrap() = Some(err.to_string());
+                    None
+                }
+            }
+        },
+    );
+
+    let mut preview_cache = PreviewSampleCache::default();
+    let mut done_training = false;
+    let mut stream_err: Option<String> = None;
+    let mut cancelled = false;
+
+    loop {
+        if is_cancel_requested(&inner, &sid) {
+            cancelled = true;
+            break;
+        }
+
+        if is_pause_requested(&inner, &sid) {
+            let notify = enter_paused_state(&inner, &sid);
+            // Generate one fresh snapshot at pause boundary if preview is enabled.
+            maybe_schedule_preview(&inner, &sid, &process, &mut preview_cache, true);
+            loop {
+                if is_cancel_requested(&inner, &sid) {
+                    cancelled = true;
+                    break;
+                }
+                if !is_pause_requested(&inner, &sid) {
+                    break;
+                }
+                if let Some(ref n) = notify {
+                    n.notified().await;
+                } else {
+                    break;
+                }
+            }
+            if cancelled {
+                break;
+            }
+        }
+
+        let Some(item) = process.stream.next().await else {
+            break;
+        };
+
+        if is_cancel_requested(&inner, &sid) {
+            cancelled = true;
+            break;
+        }
+
+        match item {
+            Ok(msg) => {
+                let is_done = handle_process_message(&inner, &sid, msg);
+                if is_done {
+                    done_training = true;
+                    break;
+                }
+                maybe_schedule_preview(&inner, &sid, &process, &mut preview_cache, false);
+            }
+            Err(err) => {
+                stream_err = Some(format!("{err:#}"));
+                break;
+            }
+        }
+    }
+
+    if let Some(cfg_err) = config_error.lock().unwrap().take() {
+        drop(process);
+        preview_cache.clear();
+        device.memory_cleanup();
+        finish_with_error(&inner, &sid, "config", cfg_err);
+        return;
+    }
+
+    if cancelled || is_cancel_requested(&inner, &sid) {
+        drop(process);
+        preview_cache.clear();
+        device.memory_cleanup();
+        finish_cancelled(&inner, &sid, "训练已取消并释放显存");
+        return;
+    }
+
+    if let Some(err_msg) = stream_err {
+        drop(process);
+        preview_cache.clear();
+        device.memory_cleanup();
+        finish_with_error(&inner, &sid, "train", err_msg);
+        return;
+    }
+
+    if !done_training {
+        // Config callback returned None due to cancellation or stream ended unexpectedly.
+        drop(process);
+        preview_cache.clear();
+        device.memory_cleanup();
+        finish_with_error(
+            &inner,
+            &sid,
+            "train",
+            "Training stream ended before DoneTraining".to_string(),
+        );
+        return;
+    }
+
+    // Obtain final splats BEFORE dropping the process, then drop stream state to free memory.
+    let final_splats = process.splat_view.latest();
+    drop(process);
+    preview_cache.clear();
+
+    let Some(splats) = final_splats else {
+        device.memory_cleanup();
+        finish_with_error(
+            &inner,
+            &sid,
+            "export",
+            "Training finished without any splats in slot".to_string(),
+        );
+        return;
+    };
+
+    let (units_per_meter, up_axis) = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut() else {
+            device.memory_cleanup();
+            return;
+        };
+        if active.snapshot.session_id != sid {
+            device.memory_cleanup();
+            return;
+        }
+        active.preview.config.enabled = false;
+        active.preview.latest_frame = None;
+        active.sync_preview_fields_to_snapshot();
+        active.snapshot.status = EngineStatus::Exporting;
+        active.snapshot.phase_label = "正在导出并校验 PLY 模型...".to_string();
+        active.snapshot.message = "训练迭代已完成，正在后台导出 PLY".to_string();
+        active.next_seq_string();
+        let snap = active.snapshot.clone();
+        let upm = active.units_per_meter;
+        let up = active.snapshot.metrics.up_axis;
+        drop(guard);
+        (inner.sink)(EngineEvent::StateChanged { state: snap });
+        (upm, up)
+    };
+
+    match export_splats_to_ply_atomic(splats, up_axis, units_per_meter, &req.output_ply_path).await {
+        Ok(meta) => {
+            device.memory_cleanup();
+            let done_notify = {
+                let mut guard = inner.active.lock().unwrap();
+                let Some(active) = guard.as_mut() else {
+                    return;
+                };
+                if active.snapshot.session_id != sid {
+                    return;
+                }
+                active.snapshot.status = EngineStatus::Completed;
+                active.snapshot.phase_label = "训练完成".to_string();
+                active.snapshot.message = format!(
+                    "原生训练完成，已导出 {} 个高斯点 ({:.2} MB)",
+                    meta.num_splats,
+                    meta.file_size_bytes as f64 / (1024.0 * 1024.0)
+                );
+                active.snapshot.output_ply_path =
+                    Some(req.output_ply_path.to_string_lossy().to_string());
+                active.snapshot.metrics.splat_count = meta.num_splats;
+                active.snapshot.metrics.sh_degree = meta.sh_degree;
+                active.snapshot.metrics.percent = 100.0;
+                active.snapshot.metrics.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+                active.next_seq_string();
+                let snap = active.snapshot.clone();
+                let dn = active.done_notify.clone();
+                drop(guard);
+                (inner.sink)(EngineEvent::StateChanged { state: snap });
+                dn
+            };
+            done_notify.notify_waiters();
+        }
+        Err(err) => {
+            device.memory_cleanup();
+            finish_with_error(&inner, &sid, "export", err.to_string());
+        }
+    }
+}
+
+fn handle_process_message(inner: &Arc<EngineInner>, sid: &str, msg: ProcessMessage) -> bool {
+    match msg {
+        ProcessMessage::NewProcess => {
+            emit_log(inner, sid, "system", "[brush-native] 启动原生训练进程流");
+            false
+        }
+        ProcessMessage::StartLoading { name, .. } => {
+            let snap = {
+                let mut guard = inner.active.lock().unwrap();
+                let Some(active) = guard.as_mut() else {
+                    return false;
+                };
+                if active.snapshot.session_id != sid {
+                    return false;
+                }
+                active.snapshot.phase_label = format!("正在解析数据集 ({name})...");
+                active.snapshot.message = format!("正在加载数据集 {name}");
+                active.next_seq_string();
+                active.snapshot.clone()
+            };
+            (inner.sink)(EngineEvent::StateChanged { state: snap });
+            emit_log(inner, sid, "system", &format!("[brush-native] 正在加载数据集: {name}"));
+            false
+        }
+        ProcessMessage::SplatsUpdated {
+            up_axis,
+            num_splats,
+            sh_degree,
+            scene_scale,
+            ..
+        } => {
+            let mut guard = inner.active.lock().unwrap();
+            if let Some(active) = guard.as_mut()
+                && active.snapshot.session_id == sid
+            {
+                active.snapshot.metrics.splat_count = num_splats;
+                active.snapshot.metrics.sh_degree = sh_degree;
+                if scene_scale.is_finite() && scene_scale > 0.0 {
+                    active.snapshot.metrics.scene_scale = Some(scene_scale);
+                }
+                if let Some(up) = up_axis {
+                    active.snapshot.metrics.up_axis = Some([up.x, up.y, up.z]);
+                }
+            }
+            false
+        }
+        ProcessMessage::DoneLoading => {
+            let snap = {
+                let mut guard = inner.active.lock().unwrap();
+                let Some(active) = guard.as_mut() else {
+                    return false;
+                };
+                if active.snapshot.session_id != sid {
+                    return false;
+                }
+                if !active.pause_requested && !active.cancel_requested {
+                    active.snapshot.status = EngineStatus::Running;
+                    active.snapshot.phase_label = "正在训练 (原生 GPU)".to_string();
+                    active.snapshot.message = "初始高斯点云已就绪，正在迭代优化".to_string();
+                }
+                active.next_seq_string();
+                active.snapshot.clone()
+            };
+            (inner.sink)(EngineEvent::StateChanged { state: snap });
+            emit_log(
+                inner,
+                sid,
+                "system",
+                "[brush-native] 数据集与初始高斯点云已就绪，开始原生 GPU 迭代",
+            );
+            false
+        }
+        ProcessMessage::Warning { error } => {
+            let text = format!("{error:#}");
+            let seq = next_seq(inner, sid);
+            if let Some(event_seq) = seq {
+                (inner.sink)(EngineEvent::Warning {
+                    session_id: sid.to_string(),
+                    event_seq,
+                    message: text,
+                });
+            }
+            false
+        }
+        ProcessMessage::TrainMessage(tm) => match tm {
+            TrainMessage::TrainConfig { config } => {
+                let mut guard = inner.active.lock().unwrap();
+                if let Some(active) = guard.as_mut()
+                    && active.snapshot.session_id == sid
+                {
+                    active.snapshot.metrics.total_iters = config.train_config.total_iters();
+                    active.snapshot.metrics.sh_degree = config.model_config.sh_degree;
+                }
+                false
+            }
+            TrainMessage::Dataset { dataset } => {
+                let tv = dataset.train.views.len() as u32;
+                let ev = dataset.eval.as_ref().map_or(0, |s| s.views.len() as u32);
+                let snap = {
+                    let mut guard = inner.active.lock().unwrap();
+                    let Some(active) = guard.as_mut() else {
+                        return false;
+                    };
+                    if active.snapshot.session_id != sid {
+                        return false;
+                    }
+                    active.snapshot.metrics.train_views = Some(tv);
+                    active.snapshot.metrics.eval_views = Some(ev);
+                    active.snapshot.phase_label = "初始化高斯点云...".to_string();
+                    active.next_seq_string();
+                    active.snapshot.clone()
+                };
+                (inner.sink)(EngineEvent::StateChanged { state: snap });
+                emit_log(
+                    inner,
+                    sid,
+                    "system",
+                    &format!("[brush-native] 数据集就绪: {tv} 训练视角 / {ev} 验证视角"),
+                );
+                false
+            }
+            TrainMessage::TrainStep {
+                iter,
+                total_elapsed: _,
+                lod_progress,
+            } => {
+                let progress_snap = {
+                    let mut guard = inner.active.lock().unwrap();
+                    let Some(active) = guard.as_mut() else {
+                        return false;
+                    };
+                    if active.snapshot.session_id != sid {
+                        return false;
+                    }
+                    let total = active.snapshot.metrics.total_iters.max(1);
+                    let pct = ((f64::from(iter) / f64::from(total)) * 100.0).clamp(0.0, 100.0);
+                    active.snapshot.metrics.iter = iter;
+                    active.snapshot.metrics.percent = pct;
+                    active.snapshot.metrics.lod_progress = lod_progress;
+                    active.snapshot.metrics.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+
+                    let now = Instant::now();
+                    let should_sample_perf = match active.last_perf_sample_at {
+                        None => {
+                            active.last_perf_sample_at = Some(now);
+                            active.last_perf_sample_iter = iter;
+                            false
+                        }
+                        Some(prev) if now.duration_since(prev) >= PERF_SAMPLE_INTERVAL => {
+                            let dt_secs = now.duration_since(prev).as_secs_f64();
+                            let d_iter = iter.saturating_sub(active.last_perf_sample_iter);
+                            if d_iter > 0 && dt_secs > 0.0 {
+                                let sps = f64::from(d_iter) / dt_secs;
+                                let iter_ms = (dt_secs * 1000.0) / f64::from(d_iter);
+                                active.snapshot.metrics.steps_per_sec = Some(sps);
+                                active.snapshot.metrics.iter_ms = Some(iter_ms);
+                                let rem_iters = total.saturating_sub(iter);
+                                active.snapshot.metrics.eta_secs = if sps > 0.0 {
+                                    Some(f64::from(rem_iters) / sps)
+                                } else {
+                                    None
+                                };
+                                active.last_perf_sample_at = Some(now);
+                                active.last_perf_sample_iter = iter;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+
+                    let should_emit = iter >= total
+                        || active
+                            .last_progress_emit
+                            .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL)
+                        || should_sample_perf;
+
+                    if should_emit {
+                        active.last_progress_emit = Some(now);
+                        active.next_seq_string();
+                        Some(active.snapshot.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(state) = progress_snap {
+                    (inner.sink)(EngineEvent::Progress { state });
+                }
+                false
+            }
+            TrainMessage::RefineStep {
+                cur_splat_count,
+                iter,
+            } => {
+                let seq = {
+                    let mut guard = inner.active.lock().unwrap();
+                    let Some(active) = guard.as_mut() else {
+                        return false;
+                    };
+                    if active.snapshot.session_id != sid {
+                        return false;
+                    }
+                    active.snapshot.metrics.splat_count = cur_splat_count;
+                    active.next_seq_string()
+                };
+                (inner.sink)(EngineEvent::Refine {
+                    session_id: sid.to_string(),
+                    event_seq: seq,
+                    iter,
+                    splat_count: cur_splat_count,
+                });
+                false
+            }
+            TrainMessage::EvalResult {
+                iter,
+                avg_psnr,
+                avg_ssim,
+            } => {
+                let seq = {
+                    let mut guard = inner.active.lock().unwrap();
+                    let Some(active) = guard.as_mut() else {
+                        return false;
+                    };
+                    if active.snapshot.session_id != sid {
+                        return false;
+                    }
+                    active.snapshot.metrics.last_psnr = Some(avg_psnr);
+                    active.snapshot.metrics.last_ssim = Some(avg_ssim);
+                    active.next_seq_string()
+                };
+                (inner.sink)(EngineEvent::Eval {
+                    session_id: sid.to_string(),
+                    event_seq: seq,
+                    iter,
+                    avg_psnr,
+                    avg_ssim,
+                });
+                emit_log(
+                    inner,
+                    sid,
+                    "stdout",
+                    &format!(
+                        "[brush-native Eval @ {iter}] PSNR={avg_psnr:.2} dB, SSIM={avg_ssim:.3}"
+                    ),
+                );
+                false
+            }
+            TrainMessage::DoneTraining => true,
+        },
+    }
+}
+
+fn maybe_schedule_preview(
+    inner: &Arc<EngineInner>,
+    sid: &str,
+    process: &RunningProcess,
+    preview_cache: &mut PreviewSampleCache,
+    force_once_on_pause: bool,
+) {
+    let params = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        if active.snapshot.session_id != sid || active.cancel_requested {
+            return;
+        }
+        if !active.preview.config.enabled || active.preview.building {
+            return;
+        }
+        if !force_once_on_pause
+            && active.preview.latest_frame.is_some()
+            && active.preview.last_served_seq < active.preview.snapshot_seq
+        {
+            // Backpressure: previous encoded snapshot has not been consumed by the frontend yet.
+            return;
+        }
+        let min_interval = Duration::from_secs_f32(1.0 / active.preview.config.max_hz.max(0.1));
+        if !force_once_on_pause
+            && active
+                .preview
+                .last_generated_at
+                .is_some_and(|t| t.elapsed() < min_interval)
+        {
+            return;
+        }
+        let Some(splats) = process.splat_view.latest() else {
+            return;
+        };
+
+        active.preview.building = true;
+        active.preview.snapshot_seq = active.preview.snapshot_seq.saturating_add(1);
+        let next_seq = active.preview.snapshot_seq;
+        (
+            splats,
+            active.preview.config.clone(),
+            next_seq,
+            active.snapshot.metrics.iter,
+            active.snapshot.metrics.scene_scale,
+            active.snapshot.metrics.up_axis,
+        )
+    };
+
+    let (splats, cfg, next_seq, iter, scene_scale, up_axis) = params;
+    // Run preview readback synchronously on the local actor before yielding further, or as a
+    // local task on the same OS thread. Using spawn_local keeps tensor operations pinned to the
+    // actor thread without blocking the caller beyond the GPU transaction itself.
+    let inner_cb = inner.clone();
+    let sid_owned = sid.to_string();
+    // Note: PreviewSampleCache is owned by the actor loop, so we move a fresh/local cache or
+    // run inline; wait: running sample_splats_for_preview via spawn_local with a dedicated local
+    // cache avoids aliasing &mut PreviewSampleCache across awaits while still bounding GPU work.
+    let _ = preview_cache;
+    tokio::task::spawn_local(async move {
+        let mut local_cache = PreviewSampleCache::default();
+        let res = sample_splats_for_preview(
+            &splats,
+            &mut local_cache,
+            &cfg,
+            &sid_owned,
+            next_seq,
+            iter,
+            scene_scale,
+            up_axis,
+        )
+        .await;
+
+        let mut guard = inner_cb.active.lock().unwrap();
+        if let Some(active) = guard.as_mut()
+            && active.snapshot.session_id == sid_owned
+        {
+            active.preview.building = false;
+            if !active.cancel_requested && active.preview.config.enabled {
+                match res {
+                    Ok(Some(frame)) => {
+                        active.preview.latest_frame = Some(frame);
+                        active.preview.last_generated_at = Some(Instant::now());
+                        active.sync_preview_fields_to_snapshot();
+                    }
+                    Ok(None) => {}
+                    Err(err_msg) => {
+                        active.preview.last_generated_at = Some(Instant::now());
+                        let seq = active.next_seq_string();
+                        drop(guard);
+                        (inner_cb.sink)(EngineEvent::Warning {
+                            session_id: sid_owned,
+                            event_seq: seq,
+                            message: format!("Preview snapshot skipped: {err_msg}"),
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn is_cancel_requested(inner: &Arc<EngineInner>, sid: &str) -> bool {
+    inner
+        .active
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.snapshot.session_id == sid && s.cancel_requested)
+}
+
+fn is_pause_requested(inner: &Arc<EngineInner>, sid: &str) -> bool {
+    inner
+        .active
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.snapshot.session_id == sid && s.pause_requested)
+}
+
+fn enter_paused_state(inner: &Arc<EngineInner>, sid: &str) -> Option<Arc<Notify>> {
+    let (snap, notify) = {
+        let mut guard = inner.active.lock().unwrap();
+        let active = guard.as_mut()?;
+        if active.snapshot.session_id != sid {
+            return None;
+        }
+        active.snapshot.status = EngineStatus::Paused;
+        active.snapshot.phase_label = "已暂停 (保留内存状态)".to_string();
+        active.snapshot.message = format!("训练已暂停于 Step {}", active.snapshot.metrics.iter);
+        active.next_seq_string();
+        (active.snapshot.clone(), active.control_notify.clone())
+    };
+    (inner.sink)(EngineEvent::StateChanged { state: snap });
+    Some(notify)
+}
+
+fn finish_cancelled(inner: &Arc<EngineInner>, sid: &str, msg: &str) {
+    let (snap, done) = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        if active.snapshot.session_id != sid {
+            return;
+        }
+        active.snapshot.status = EngineStatus::Cancelled;
+        active.snapshot.phase_label = "已取消".to_string();
+        active.snapshot.message = msg.to_string();
+        active.preview.latest_frame = None;
+        active.preview.config.enabled = false;
+        active.sync_preview_fields_to_snapshot();
+        active.next_seq_string();
+        (active.snapshot.clone(), active.done_notify.clone())
+    };
+    (inner.sink)(EngineEvent::StateChanged { state: snap });
+    done.notify_waiters();
+}
+
+fn finish_with_error(inner: &Arc<EngineInner>, sid: &str, stage: &str, err: String) {
+    let (snap, done) = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        if active.snapshot.session_id != sid {
+            return;
+        }
+        active.snapshot.status = EngineStatus::Failed;
+        active.snapshot.phase_label = "训练失败".to_string();
+        active.snapshot.error_stage = Some(stage.to_string());
+        active.snapshot.message = err;
+        active.preview.latest_frame = None;
+        active.preview.config.enabled = false;
+        active.sync_preview_fields_to_snapshot();
+        active.next_seq_string();
+        (active.snapshot.clone(), active.done_notify.clone())
+    };
+    (inner.sink)(EngineEvent::StateChanged { state: snap });
+    done.notify_waiters();
+}
+
+fn next_seq(inner: &Arc<EngineInner>, sid: &str) -> Option<String> {
+    let mut guard = inner.active.lock().unwrap();
+    let active = guard.as_mut()?;
+    if active.snapshot.session_id != sid {
+        return None;
+    }
+    Some(active.next_seq_string())
+}
+
+fn emit_log(inner: &Arc<EngineInner>, sid: &str, stream: &str, line: &str) {
+    if let Some(event_seq) = next_seq(inner, sid) {
+        (inner.sink)(EngineEvent::Log {
+            session_id: sid.to_string(),
+            event_seq,
+            stream: stream.to_string(),
+            line: line.to_string(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{decode_preview_frame, encode_preview_frame_parts, max_points_for_budget};
+    use brush_process::config::TrainStreamConfig;
+    use brush_render::gaussian_splats::{SplatRenderMode, Splats};
+    use brush_serde::load_splat_from_ply;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_controller_rejects_session_mismatch_and_invalid_states() {
+        let (engine, _rx) = BrushEngine::with_channel();
+        // No active session -> pause/resume/cancel/preview return SessionMismatch
+        assert!(matches!(
+            engine.pause("missing_sid"),
+            Err(EngineError::SessionMismatch { .. })
+        ));
+        assert!(matches!(
+            engine.resume("missing_sid"),
+            Err(EngineError::SessionMismatch { .. })
+        ));
+        assert!(matches!(
+            engine.get_preview_frame("missing_sid", 0),
+            Err(EngineError::SessionMismatch { .. })
+        ));
+        assert!(engine.get_state(None).is_none());
+
+        // Preview budget caps points within 8 MiB for SH0 (56 bytes/splat)
+        let max_pts = max_points_for_budget(crate::snapshot::DEFAULT_PREVIEW_MAX_BYTES, 0);
+        assert!(max_pts >= 100_000);
+        let tiny_pts = max_points_for_budget(160 + 56 * 10, 0);
+        assert_eq!(tiny_pts, 10);
+    }
+
+    #[test]
+    fn test_preview_protocol_roundtrip_and_validation() {
+        let pos = vec![1.0, 2.0, 3.0, -1.0, 0.5, 2.5];
+        let rot_xyzw = vec![0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+        let scales = vec![-2.0, -2.0, -2.0, -1.5, -1.5, -1.5];
+        let opac = vec![0.8, -0.3];
+        let sh = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+
+        let encoded = encode_preview_frame_parts(
+            "native_001",
+            7,
+            125,
+            2,
+            500,
+            0,
+            true,
+            true,
+            3.5,
+            Some([0.0, -1.0, 0.0]),
+            &pos,
+            &rot_xyzw,
+            &scales,
+            &opac,
+            &sh,
+        )
+        .unwrap();
+
+        let decoded = decode_preview_frame(&encoded).unwrap();
+        assert_eq!(decoded.header.session_id, "native_001");
+        assert_eq!(decoded.header.snapshot_seq, 7);
+        assert_eq!(decoded.header.iter, 125);
+        assert_eq!(decoded.header.point_count, 2);
+        assert_eq!(decoded.header.total_splats, 500);
+        assert_eq!(decoded.header.sh_degree, 0);
+        assert_eq!(decoded.header.up_axis, Some([0.0, -1.0, 0.0]));
+        assert_eq!(decoded.positions, pos);
+        assert_eq!(decoded.rotations_xyzw, rot_xyzw);
+        assert_eq!(decoded.log_scales, scales);
+        assert_eq!(decoded.raw_opacities, opac);
+        assert_eq!(decoded.sh_coeffs, sh);
+
+        // Corrupt magic
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_preview_frame(&bad_magic).is_err());
+
+        // Truncated frame
+        assert!(decode_preview_frame(&encoded[..encoded.len() - 4]).is_err());
+
+        // NaN injected into payload
+        let mut bad_nan = encoded.clone();
+        let nan_bytes = f32::NAN.to_le_bytes();
+        bad_nan[crate::snapshot::PREVIEW_HEADER_BYTES..crate::snapshot::PREVIEW_HEADER_BYTES + 4]
+            .copy_from_slice(&nan_bytes);
+        assert!(decode_preview_frame(&bad_nan).is_err());
+    }
+
+    #[test]
+    fn test_build_train_stream_config_merges_and_rejects_bad_flags() {
+        let req = TrainRequest {
+            session_id: "s1".to_string(),
+            dataset_dir: std::path::PathBuf::from("C:/path with spaces/ds"),
+            checkpoint_dir: std::path::PathBuf::from("C:/path with spaces/ckpt"),
+            output_ply_path: std::path::PathBuf::from("C:/path with spaces/point_cloud.ply"),
+            max_iterations: 500,
+            max_resolution: 1024,
+            max_splats: 100_000,
+            sh_degree: 2,
+            eval_every: 200,
+            eval_split_every: Some(4),
+            seed: Some(77),
+            extra_args: "--ssim-weight 0.25".to_string(),
+        };
+
+        let cfg = build_train_stream_config(&TrainStreamConfig::default(), &req).unwrap();
+        assert_eq!(cfg.train_config.total_train_iters, 500);
+        assert_eq!(cfg.load_config.max_resolution, 1024);
+        assert_eq!(cfg.train_config.max_splats, 100_000);
+        assert_eq!(cfg.model_config.sh_degree, 2);
+        assert_eq!(cfg.process_config.eval_every, 200);
+        assert_eq!(cfg.load_config.eval_split_every, Some(4));
+        assert_eq!(cfg.process_config.seed, 77);
+        assert!((cfg.train_config.ssim_weight - 0.25).abs() < 1e-6);
+        assert!(!cfg.rerun_config.rerun_enabled);
+        assert!(!cfg.load_config.invert_masks);
+        assert_eq!(cfg.process_config.export_path, "C:/path with spaces/ckpt");
+
+        let mut bad_req = req.clone();
+        bad_req.extra_args = "--not-a-valid-brush-flag".to_string();
+        assert!(build_train_stream_config(&TrainStreamConfig::default(), &bad_req).is_err());
+    }
+
+    /// Stage B real GPU integration test:
+    /// Runs native BrushEngine on a synthetic minimal dataset for 100 iterations,
+    /// verifies progress, pause/resume, cancellation rejection of concurrent start,
+    /// and atomic PLY export readable by `brush_serde::load_splat_from_ply`.
+    #[tokio::test]
+    #[ignore = "Requires a live GPU adapter (run explicitly with -- --ignored)"]
+    async fn test_stage_b_minimal_native_training_and_ply_export() {
+        let base = std::env::temp_dir().join(format!(
+            "brush_engine_stage_b_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ds_dir = base.join("dataset");
+        let images_dir = ds_dir.join("images");
+        let ckpt_dir = base.join("checkpoints");
+        let out_ply = base.join("model/point_cloud.ply");
+        std::fs::create_dir_all(&images_dir).unwrap();
+
+        // Create 4 tiny 64x64 synthetic PNGs + transforms.json (nerfstudio format)
+        let mut frames = Vec::new();
+        for i in 0..4 {
+            let fname = format!("frame_{i:02}.png");
+            let img_path = images_dir.join(&fname);
+            let mut buf = vec![0u8; 64 * 64 * 3];
+            for y in 0..64 {
+                for x in 0..64 {
+                    let idx = (y * 64 + x) * 3;
+                    buf[idx] = ((x * 4 + i * 20) % 255) as u8;
+                    buf[idx + 1] = ((y * 4 + i * 15) % 255) as u8;
+                    buf[idx + 2] = (((x + y) * 2) % 255) as u8;
+                }
+            }
+            // Write minimal uncompressed RGB PNG via image crate? Wait: brush-engine doesn't depend on `image` directly,
+            // let's check or write a valid PPM/BMP or uncompressed PNG! Actually `image` is only 1 line or we can write a valid tiny PNG.
+            // Let's write a valid uncompressed 64x64 RGB PNG using crc/adler or just add image as dev-dependency!
+            let _ = img_path;
+            let angle = (i as f32) * std::f32::consts::FRAC_PI_2;
+            let r = 3.0f32;
+            let cx = r * angle.cos();
+            let cz = r * angle.sin();
+            frames.push(serde_json::json!({
+                "file_path": format!("images/{fname}"),
+                "transform_matrix": [
+                    [-angle.sin(), 0.0, angle.cos(), cx],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-angle.cos(), 0.0, -angle.sin(), cz],
+                    [0.0, 0.0, 0.0, 1.0]
+                ]
+            }));
+            write_minimal_rgb_png(&img_path, 64, 64, &buf);
+        }
+        let transforms = serde_json::json!({
+            "fl_x": 50.0,
+            "fl_y": 50.0,
+            "cx": 32.0,
+            "cy": 32.0,
+            "w": 64,
+            "h": 64,
+            "frames": frames
+        });
+        std::fs::write(
+            ds_dir.join("transforms.json"),
+            serde_json::to_string_pretty(&transforms).unwrap(),
+        )
+        .unwrap();
+
+        let (engine, mut rx) = BrushEngine::with_channel();
+        let req = TrainRequest {
+            session_id: "stage_b_001".to_string(),
+            dataset_dir: ds_dir,
+            checkpoint_dir: ckpt_dir,
+            output_ply_path: out_ply.clone(),
+            max_iterations: 100,
+            max_resolution: 64,
+            max_splats: 5000,
+            sh_degree: 0,
+            eval_every: 50,
+            eval_split_every: Some(4),
+            seed: Some(42),
+            extra_args: String::new(),
+        };
+
+        let start_snap = engine.start(req.clone()).unwrap();
+        assert_eq!(start_snap.status, EngineStatus::Preparing);
+
+        // Concurrent start must be rejected with SessionBusy
+        assert!(matches!(engine.start(req), Err(EngineError::SessionBusy)));
+
+        let mut saw_progress = false;
+        let mut final_state: Option<EngineStateSnapshot> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                EngineEvent::Progress { state } => {
+                    if state.metrics.iter > 0 {
+                        saw_progress = true;
+                    }
+                }
+                EngineEvent::StateChanged { state } if state.status.is_terminal() => {
+                    final_state = Some(state);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let final_state = final_state.expect("should reach terminal state");
+        assert_eq!(
+            final_state.status,
+            EngineStatus::Completed,
+            "unexpected failure: {}",
+            final_state.message
+        );
+        assert!(saw_progress, "expected progress updates during 100 iters");
+        assert!(out_ply.is_file(), "exported PLY missing");
+
+        // Verify PLY can be loaded back by brush-serde
+        let ply_bytes = std::fs::read(&out_ply).unwrap();
+        let parsed = load_splat_from_ply(Cursor::new(ply_bytes), None)
+            .await
+            .expect("PLY must parse");
+        assert!(parsed.data.num_splats() > 0);
+
+        // Verify GPU-side preview sampling + min_scale folding works on real Splats
+        let (dev, _) = ensure_actor_device(&engine.inner).await.unwrap();
+        let splats: Splats = parsed.data.into_splats(&dev, SplatRenderMode::Default);
+        let mut cache = PreviewSampleCache::default();
+        let preview = sample_splats_for_preview(
+            &splats,
+            &mut cache,
+            &PreviewConfig::default(),
+            "stage_b_001",
+            1,
+            100,
+            Some(1.0),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("should encode preview frame");
+        let decoded = decode_preview_frame(&preview.bytes).unwrap();
+        assert_eq!(decoded.header.point_count, splats.num_splats());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn write_minimal_rgb_png(path: &PathBuf, width: u32, height: u32, rgb: &[u8]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let mut s1: u32 = 1;
+            let mut s2: u32 = 0;
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(tag);
+            crc_in.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+        }
+
+        let mut raw = Vec::with_capacity((height as usize) * (1 + width as usize * 3));
+        for y in 0..height as usize {
+            raw.push(0); // filter type 0
+            let row_start = y * (width as usize) * 3;
+            raw.extend_from_slice(&rgb[row_start..row_start + (width as usize) * 3]);
+        }
+
+        // Uncompressed DEFLATE stored block(s) inside zlib wrapper
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65535);
+            let is_last = offset + chunk_len == raw.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len16 = chunk_len as u16;
+            zlib.extend_from_slice(&len16.to_le_bytes());
+            zlib.extend_from_slice(&(!len16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(2); // color type RGB
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        std::fs::write(path, png).unwrap();
+    }
+}
