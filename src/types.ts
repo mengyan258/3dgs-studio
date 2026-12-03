@@ -10,50 +10,10 @@ export interface ToolsConfig {
   aiPackSha256?: string | null;
 }
 
-export interface BrushWasmFileEntry {
-  sizeBytes: number;
-  sha256: string;
-}
-
-export interface BrushWasmPatchEntry {
-  path: string;
-  summary: string;
-}
-
-export interface BrushWasmBuildMethod {
-  tool: string;
-  toolVersion: string;
-  rustcVersion: string;
-  target: string;
-  profile: string;
-  bundlerTarget: string;
-  command: string;
-  wasmOptFlags: string[];
-}
-
-export interface BrushWasmManifest {
-  schemaVersion: number;
-  engine: string;
-  crateName: string;
-  crateVersion: string;
-  upstreamRepo: string;
-  upstreamCommit: string;
-  upstreamCommitDate: string;
-  upstreamCommitSubject: string;
-  localPatches: BrushWasmPatchEntry[];
-  buildMethod: BrushWasmBuildMethod;
-  files: Record<string, BrushWasmFileEntry>;
-}
-
 export interface ToolchainInfo {
   valid: boolean;
   canProcessData: boolean;
   toolsDir: string;
-  brushPath: string | null;
-  brushVersion: string | null;
-  brushSha256: string | null;
-  brushPinnedMatch: boolean;
-  brushWasm: BrushWasmManifest;
   nativeEngineCompiled?: boolean;
   nativeBrushCommit?: string;
   nativeCubeclCommit?: string;
@@ -335,19 +295,6 @@ export interface TrainSnapshotPayload {
   fileSizeBytes: number;
 }
 
-export interface WebTrainSession {
-  versionId: string;
-  versionName: string;
-  runDir: string;
-  modelDir: string;
-  inputDatasetDir: string;
-  plyPath: string;
-  geometryRunId: string;
-  maskSetId: string | null;
-  datasetSummaryJson: string | null;
-  toolVersionsJson: string | null;
-}
-
 export interface TrainProgressPayload {
   step: number;
   totalSteps: number;
@@ -551,7 +498,7 @@ export interface GeometryProgressPayload {
   peakVramMb: number | null;
 }
 
-export type TrainingEngineKind = "brush-native" | "brush-webgpu";
+export type TrainingEngineKind = "brush-native";
 
 export interface NativeDeviceInfo {
   backend: string;
@@ -670,5 +617,17 @@ export interface PreviewConfig {
   maxPoints: number;
   maxHz: number;
   maxBytes: number;
+  shDegree: number;
+}
+
+export type ExportFormat = "spz" | "ksplat" | "splat" | "ply";
+
+export interface ExportModelResult {
+  outputPath: string;
+  format: ExportFormat | string;
+  originalCount: number;
+  exportedCount: number;
+  sourceSizeBytes: number;
+  outputSizeBytes: number;
   shDegree: number;
 }

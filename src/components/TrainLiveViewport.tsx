@@ -29,18 +29,15 @@ import {
   ViewerControlsLike,
 } from "../utils/splatViewerUtils";
 import {
-  brushTrainer,
-  getSharedBrushRuntime,
+  createRenderOnlyWebGpuDevice,
   LiveBrushState,
+  nativeTrainer,
   WebGpuSupportInfo,
-} from "../brush/brushTrainer";
-import { createRenderOnlyWebGpuDevice, nativeTrainer } from "../brush/nativeTrainer";
+} from "../brush/nativeTrainer";
 import { WebGpuSplatRenderer } from "../brush/webgpuSplatRenderer";
-import { TrainingEngineKind } from "../types";
 
 interface TrainLiveViewportProps {
   staticPort: number | null;
-  trainEngine: TrainingEngineKind;
   isTraining: boolean;
   hasColmap: boolean;
   progress: TrainProgressPayload | null;
@@ -55,7 +52,6 @@ interface TrainLiveViewportProps {
 
 export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   staticPort,
-  trainEngine,
   isTraining,
   hasColmap,
   progress,
@@ -87,13 +83,12 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   const [dismissedDoneBanner, setDismissedDoneBanner] = useState(false);
 
   const showLiveWebGpu = isTraining || liveBrushState.isTraining;
-  const isNativeMode = trainEngine === "brush-native";
   const activePlyPath = !showLiveWebGpu
     ? trainSnapshot?.plyPath || latestModelPly || ""
     : "";
 
   useEffect(() => {
-    if (showLiveWebGpu && isNativeMode) {
+    if (showLiveWebGpu) {
       void nativeTrainer.recoverState();
       void nativeTrainer.setPreviewEnabled(nativePreviewEnabled);
       return () => {
@@ -102,7 +97,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         void nativeTrainer.setPreviewEnabled(false);
       };
     }
-  }, [showLiveWebGpu, isNativeMode, nativePreviewEnabled]);
+  }, [showLiveWebGpu, nativePreviewEnabled]);
 
   useEffect(() => {
     if (showLiveWebGpu) {
@@ -126,7 +121,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     }
   }, [adaptiveSplat, pointSizePx]);
 
-  // Live WebGPU Zero-Copy Renderer (active during brush-js training)
+  // Live WebGPU Preview Renderer (active during brush-native training)
   useEffect(() => {
     if (!showLiveWebGpu || !webgpuCanvasRef.current) return;
 
@@ -139,8 +134,6 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     let dragMode: "none" | "orbit" | "pan" = "none";
     let lastX = 0;
     let lastY = 0;
-    let lastBoundTransforms: GPUBuffer | null = null;
-    let lastBoundCount = 0;
 
     const onPointerDown = (e: PointerEvent) => {
       dragMode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
@@ -200,9 +193,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
 
-    const initDevice = isNativeMode
-      ? createRenderOnlyWebGpuDevice()
-      : getSharedBrushRuntime().then((runtime) => runtime.device);
+    const initDevice = createRenderOnlyWebGpuDevice();
 
     let previewTimerId: number | null = null;
 
@@ -222,21 +213,19 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         }
         rendererRef.current = renderer;
 
-        if (isNativeMode) {
-          const pullNativePreview = async () => {
-            if (disposed || !renderer) return;
-            const frame = await nativeTrainer.fetchNextPreviewFrame();
-            if (!disposed && renderer && frame) {
-              renderer.bindCpuPreviewFrame(frame);
-            }
-            if (!disposed) {
-              previewTimerId = window.setTimeout(() => {
-                void pullNativePreview();
-              }, 350);
-            }
-          };
-          void pullNativePreview();
-        }
+        const pullNativePreview = async () => {
+          if (disposed || !renderer) return;
+          const frame = await nativeTrainer.fetchNextPreviewFrame();
+          if (!disposed && renderer && frame) {
+            renderer.bindCpuPreviewFrame(frame);
+          }
+          if (!disposed) {
+            previewTimerId = window.setTimeout(() => {
+              void pullNativePreview();
+            }, 350);
+          }
+        };
+        void pullNativePreview();
 
         const loop = (now: number) => {
           if (disposed || !renderer) return;
@@ -257,41 +246,6 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             if (pressedKeys.has("KeyQ") || pressedKeys.has("KeyC")) up -= speed;
             if (fwd !== 0 || right !== 0 || up !== 0) {
               renderer.moveWalkthrough(fwd, right, up);
-            }
-          }
-
-          if (!isNativeMode) {
-            const activeTraining = brushTrainer.getCurrentTraining();
-            if (activeTraining) {
-              try {
-                const splats = activeTraining.currentSplats();
-                if (splats) {
-                  if (splats.numSplats > 0) {
-                    const bufs = splats.buffers();
-                    if (bufs) {
-                      const shStride = (splats.shDegree + 1) * (splats.shDegree + 1) * 3;
-                      if (
-                        bufs.transforms !== lastBoundTransforms ||
-                        splats.numSplats !== lastBoundCount
-                      ) {
-                        lastBoundTransforms = bufs.transforms as GPUBuffer;
-                        lastBoundCount = splats.numSplats;
-                        renderer.bindSplats({
-                          transforms: bufs.transforms as GPUBuffer,
-                          shCoeffs: bufs.shCoeffs as GPUBuffer,
-                          rawOpacities: bufs.rawOpacities as GPUBuffer,
-                          count: splats.numSplats,
-                          shStride,
-                        });
-                      }
-                      bufs.free();
-                    }
-                  }
-                  splats.free();
-                }
-              } catch {
-                // Transient buffer swap or training ended
-              }
             }
           }
 
@@ -327,7 +281,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showLiveWebGpu, isNativeMode]);
+  }, [showLiveWebGpu]);
 
   // Update sparse reference in live WebGPU renderer if it arrives late
   useEffect(() => {
@@ -551,14 +505,10 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           )}
           <span>
             {showLiveWebGpu
-              ? isNativeMode
-                ? "brush-native 原生 GPU 训练 (二进制预览)"
-                : "brush-js WebGPU 零拷贝实时训练"
+              ? "brush-native 原生 GPU 训练 (二进制预览)"
               : activePlyPath
               ? "3DGS 训练结果预览"
-              : isNativeMode
-              ? "等待启动原生 Rust 训练"
-              : "等待启动 WebGPU 训练"}
+              : "等待启动原生 Rust 训练"}
           </span>
           {webGpuSupport && (
             <span
@@ -602,7 +552,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           </div>
           <div className="q-metric">
             <span className="q-label">
-              {showLiveWebGpu ? (isNativeMode ? "原生后端状态" : "实时 GPU 缓冲") : "当前模型"}
+              {showLiveWebGpu ? "原生后端状态" : "当前模型"}
             </span>
             <strong className="q-val" style={{ fontSize: 12 }}>
               {showLiveWebGpu
@@ -621,25 +571,19 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           <>
             <button
               className={`mini-btn ${liveBrushState.isPaused ? "active-pill" : ""}`}
-              onClick={() =>
-                isNativeMode
-                  ? void nativeTrainer.setPaused(!liveBrushState.isPaused)
-                  : brushTrainer.setPaused(!liveBrushState.isPaused)
-              }
+              onClick={() => void nativeTrainer.setPaused(!liveBrushState.isPaused)}
               title={liveBrushState.isPaused ? "恢复训练" : "暂停训练"}
             >
               {liveBrushState.isPaused ? <Play size={13} /> : <Pause size={13} />}
               {liveBrushState.isPaused ? "继续" : "暂停"}
             </button>
-            {isNativeMode && (
-              <button
-                className={`mini-btn ${nativePreviewEnabled ? "active-pill" : ""}`}
-                onClick={() => setNativePreviewEnabled((v) => !v)}
-                title="开启或关闭原生训练限频二进制预览读回（关闭可获得零读回基准吞吐）"
-              >
-                {nativePreviewEnabled ? "预览开启" : "预览已关"}
-              </button>
-            )}
+            <button
+              className={`mini-btn ${nativePreviewEnabled ? "active-pill" : ""}`}
+              onClick={() => setNativePreviewEnabled((v) => !v)}
+              title="开启或关闭原生训练限频二进制预览读回（关闭可获得零读回基准吞吐）"
+            >
+              {nativePreviewEnabled ? "预览开启" : "预览已关"}
+            </button>
             <button
               className={`mini-btn ${adaptiveSplat ? "active-pill" : ""}`}
               onClick={() => setAdaptiveSplat((v) => !v)}
@@ -701,27 +645,20 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             <AlertTriangle size={16} />
             <div>
               <strong>WebGPU 不可用：</strong>
-              {isNativeMode
-                ? "当前 WebView2 无法渲染实时预览，但仍可启动原生 Rust GPU 训练。"
-                : webGpuSupport.reason || "请升级 Edge WebView2 运行时或启用硬件 GPU 加速。"}
+              当前 WebView2 无法渲染实时预览，但仍可启动原生 Rust GPU 训练。
             </div>
           </div>
         </div>
       )}
 
-      {!showLiveWebGpu && !activePlyPath && (isNativeMode || webGpuSupport?.supported !== false) && (
+      {!showLiveWebGpu && !activePlyPath && (
         <div className="colmap-empty-overlay">
           {!hasColmap ? (
             <p>请先在「03 相机位姿重建」完成几何重建，再启动 3DGS 训练。</p>
-          ) : isNativeMode ? (
+          ) : (
             <p>
               点击左侧 <strong>「启动原生训练」</strong>，<code>brush-native</code>{" "}
               将在专用 Rust GPU 线程中执行训练并通过限频二进制快照提供实时预览（支持鼠标拖拽旋转/右键平移/WASD 漫游）。
-            </p>
-          ) : (
-            <p>
-              点击左侧 <strong>「启动 WebGPU 训练」</strong>，<code>brush-js</code>{" "}
-              将直接在软件内部执行训练并零拷贝渲染实时 3DGS 高斯场景（支持鼠标拖拽旋转/右键平移/WASD 漫游）。
             </p>
           )}
         </div>
@@ -756,7 +693,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         <div className="colmap-phase-overlay phase-done-banner">
           <div className="phase-meta">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#6ee7b7" }}>
-              <CheckCircle2 size={14} /> brush-js WebGPU 训练完成！模型已保存，可前往「05 三维场景」或「06 模型处理」继续质检与编辑。
+              <CheckCircle2 size={14} /> brush-native 原生训练完成！模型已保存，可前往「06 三维场景」或「07 模型处理」继续质检与编辑。
             </span>
             <button className="mini-btn" onClick={() => setDismissedDoneBanner(true)}>
               收起

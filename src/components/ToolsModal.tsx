@@ -195,13 +195,13 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
         </div>
         <p className="modal-desc">
           自动扫描安装目录 <code>{toolchain?.toolsDir || "tools/"}</code> 及配置文件{" "}
-          <code>tools_config.json</code>。3DGS 训练引擎已内置 <code>brush-js (WebGPU)</code>，无需额外下载独立可执行文件。
+          <code>tools_config.json</code>。3DGS 训练引擎已内置 <code>brush-native (Rust GPU)</code>，无需额外下载独立可执行文件。
         </p>
 
         {toolchain && (
           <div className="env-check-grid">
-            <span className="ok">
-              Brush 引擎: 内置 brush-js (WebGPU)
+            <span className={toolchain.nativeEngineCompiled ? "ok" : "miss"}>
+              Brush 引擎: {toolchain.nativeEngineCompiled ? "内置 brush-native (Rust GPU)" : "未启用"}
             </span>
             <span className={toolchain.ffmpegPath ? "ok" : "miss"}>
               FFmpeg: {toolchain.ffmpegPath ? "已就绪" : "缺失"}
@@ -220,27 +220,6 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
             </button>
           </div>
           <div className="detected-list" style={{ fontSize: 12, gap: 4 }}>
-            <div>
-              Brush 训练引擎: {toolchain?.brushVersion || "内置 WASM + WebGPU (brush-js)"}
-              {toolchain?.brushSha256 ? (
-                <span style={{ color: "#94a3b8", marginLeft: 6 }}>
-                  (WASM SHA-256: {toolchain.brushSha256.slice(0, 12)}…{" "}
-                  {toolchain.brushPinnedMatch ? "✓ 已校验" : "⚠ 哈希不匹配"})
-                </span>
-              ) : (
-                toolchain && (
-                  <span style={{ color: "#f59e0b", marginLeft: 6 }}>
-                    (未检测到可校验的运行时 WASM，未校验)
-                  </span>
-                )
-              )}
-            </div>
-            {toolchain?.brushWasm && (
-              <div style={{ color: "#94a3b8", fontSize: 11 }}>
-                上游提交: <code>{toolchain.brushWasm.upstreamCommit.slice(0, 12)}</code> · 构建:{" "}
-                <code>{toolchain.brushWasm.buildMethod.command}</code>
-              </div>
-            )}
             <div>
               原生 Rust 训练引擎 (brush-native):{" "}
               {toolchain?.nativeEngineCompiled

@@ -11,8 +11,64 @@ import {
   TrainingStateEvent,
   TrainProgressPayload,
 } from "../types";
-import { BrushTrainerCallbacks, LiveBrushState } from "./brushTrainer";
 import { DecodedPreviewFrame, decodePreviewFrame } from "./previewProtocol";
+
+export interface WebGpuSupportInfo {
+  supported: boolean;
+  adapterName?: string;
+  reason?: string;
+}
+
+export interface LiveBrushState {
+  isTraining: boolean;
+  isPaused: boolean;
+  phaseLabel: string;
+  versionId: string | null;
+  versionName: string | null;
+  splatCount: number;
+  shDegree: number;
+  sceneScale: number | null;
+  upAxis: [number, number, number] | null;
+  trainViews: number | null;
+  evalViews: number | null;
+  lastPsnr: number | null;
+  lastSsim: number | null;
+  savingModel: boolean;
+}
+
+export interface BrushTrainerCallbacks {
+  onStateChange: (state: LiveBrushState) => void;
+  onProgress: (progress: TrainProgressPayload, metric?: MetricPoint) => void;
+  onLog: (entry: ProcessLogPayload) => void;
+  onFinished?: (plyPath: string) => void;
+  onError?: (message: string) => void;
+}
+
+export async function probeWebGpuSupport(): Promise<WebGpuSupportInfo> {
+  if (typeof navigator === "undefined" || !("gpu" in navigator) || !navigator.gpu) {
+    return {
+      supported: false,
+      reason: "当前 WebView2 环境未暴露 navigator.gpu（实时预览将不可用，但不影响原生训练）",
+    };
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter({
+      powerPreference: "high-performance",
+    });
+    if (!adapter) {
+      return {
+        supported: false,
+        reason: "未检测到可用的 WebGPU 显卡渲染适配器 (requestAdapter 返回 null)",
+      };
+    }
+    const info = (adapter as unknown as { info?: { device?: string; description?: string; vendor?: string } }).info;
+    const adapterName =
+      info?.description || info?.device || info?.vendor || "WebGPU High-Performance Adapter";
+    return { supported: true, adapterName };
+  } catch (err) {
+    return { supported: false, reason: String(err) };
+  }
+}
 
 export async function getNativeEngineInfo(): Promise<NativeEngineInfo> {
   return invoke<NativeEngineInfo>("get_native_engine_info");

@@ -7,7 +7,7 @@ edition = "2021"
 
 [lib]
 name = "nerfstudio_3dgs_studio_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["brush-native"]
@@ -32,7 +32,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
 sha2 = "0.10"
-zip = { version = "2", default-features = false }
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -74,3 +74,9 @@ cubecl-std             = { path = "vendor/cubecl/crates/cubecl-std" }
 cubecl-tile            = { path = "vendor/cubecl/crates/cubecl-tile" }
 cubecl-wgpu            = { path = "vendor/cubecl/crates/cubecl-wgpu" }
 cubecl-zspace          = { path = "vendor/cubecl/crates/cubecl-zspace" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

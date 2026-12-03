@@ -132,28 +132,28 @@ pub struct ProcessPlyResult {
 }
 
 #[derive(Debug, Clone)]
-enum PlyFormat {
+pub(crate) enum PlyFormat {
     BinaryLittleEndian,
     Ascii,
 }
 
 #[derive(Debug, Clone)]
-struct PlyHeaderInfo {
-    format: PlyFormat,
-    vertex_count: usize,
-    file_size_bytes: u64,
-    x_idx: usize,
-    y_idx: usize,
-    z_idx: usize,
-    opacity_idx: Option<usize>,
-    scale_idx: Option<[usize; 3]>,
-    rot_idx: Option<[usize; 4]>,
-    prop_names: Vec<String>,
-    prop_sizes: Vec<usize>,
-    prop_offsets: Vec<usize>,
-    prop_types: Vec<String>,
-    header_lines: Vec<String>,
-    header_byte_len: usize,
+pub(crate) struct PlyHeaderInfo {
+    pub(crate) format: PlyFormat,
+    pub(crate) vertex_count: usize,
+    pub(crate) file_size_bytes: u64,
+    pub(crate) x_idx: usize,
+    pub(crate) y_idx: usize,
+    pub(crate) z_idx: usize,
+    pub(crate) opacity_idx: Option<usize>,
+    pub(crate) scale_idx: Option<[usize; 3]>,
+    pub(crate) rot_idx: Option<[usize; 4]>,
+    pub(crate) prop_names: Vec<String>,
+    pub(crate) prop_sizes: Vec<usize>,
+    pub(crate) prop_offsets: Vec<usize>,
+    pub(crate) prop_types: Vec<String>,
+    pub(crate) header_lines: Vec<String>,
+    pub(crate) header_byte_len: usize,
 }
 
 fn prop_byte_size(ty: &str) -> Result<usize, String> {
@@ -166,7 +166,7 @@ fn prop_byte_size(ty: &str) -> Result<usize, String> {
     }
 }
 
-fn parse_ply_header(path: &str) -> Result<PlyHeaderInfo, String> {
+pub(crate) fn parse_ply_header(path: &str) -> Result<PlyHeaderInfo, String> {
     let file = File::open(path).map_err(|e| format!("无法打开 PLY 文件: {e}"))?;
     let file_size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = BufReader::new(file);
@@ -283,7 +283,7 @@ fn parse_ply_header(path: &str) -> Result<PlyHeaderInfo, String> {
 }
 
 #[inline]
-fn read_f32_at(buf: &[u8], offset: usize, ty: &str) -> f32 {
+pub(crate) fn read_f32_at(buf: &[u8], offset: usize, ty: &str) -> f32 {
     match ty {
         "float" | "float32" => f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()),
         "double" | "float64" => {

@@ -32,6 +32,8 @@ import {
   AssetBatch,
   ColmapProgressPayload,
   ColmapSparseSnapshot,
+  ExportFormat,
+  ExportModelResult,
   GeometryProgressPayload,
   GeometryQualityReport,
   KeyframeCandidate,
@@ -43,7 +45,6 @@ import {
   ProcessStatusPayload,
   ProjectDetail,
   ToolchainInfo,
-  TrainingEngineKind,
   TrainProgressPayload,
   TrainSnapshotPayload,
   WorkspaceModule,
@@ -53,8 +54,8 @@ import { LossChart } from "./LossChart";
 import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
 import { ProcessTab } from "../utils/hashRouter";
-import { brushTrainer, LiveBrushState, WebGpuSupportInfo } from "../brush/brushTrainer";
-import { nativeTrainer } from "../brush/nativeTrainer";
+import { formatBytes } from "../utils/splatViewerUtils";
+import { LiveBrushState, nativeTrainer, WebGpuSupportInfo } from "../brush/nativeTrainer";
 
 const SceneViewport = lazy(() =>
   import("./SceneViewport").then((m) => ({ default: m.SceneViewport }))
@@ -76,8 +77,6 @@ interface ProjectWorkspaceProps {
   staticPort: number | null;
   runningStage: string | null;
   runningEngine: string | null;
-  trainEngine: TrainingEngineKind;
-  onTrainEngineChange: (engine: TrainingEngineKind) => void;
   nativeEngineInfo: NativeEngineInfo | null;
   liveBrushState: LiveBrushState;
   webGpuSupport: WebGpuSupportInfo | null;
@@ -126,8 +125,6 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   staticPort,
   runningStage,
   runningEngine,
-  trainEngine,
-  onTrainEngineChange,
   nativeEngineInfo,
   liveBrushState,
   webGpuSupport,
@@ -224,6 +221,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
 
   // Export state
   const [exportVersionPath, setExportVersionPath] = useState("");
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("spz");
+  const [exportShMode, setExportShMode] = useState<"keep" | "0" | "1" | "2">("keep");
+  const [exportKsplatLevel, setExportKsplatLevel] = useState<1 | 2>(1);
+  const [exportFilterLowOpacity, setExportFilterLowOpacity] = useState(true);
+  const [exportMinOpacity, setExportMinOpacity] = useState(0.02);
+  const [exporting, setExporting] = useState(false);
+  const [lastExportResult, setLastExportResult] = useState<ExportModelResult | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -704,33 +708,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     onResetMetrics();
     setTrainErrorHint(null);
     try {
-      if (trainEngine === "brush-native") {
-        await nativeTrainer.startTraining({
-          projectDir: project.summary.projectDir,
-          geometryRunId: trainGeoRunId || null,
-          maskSetId: trainUseMasks && trainMaskSetId ? trainMaskSetId : null,
-          useMasks: trainUseMasks,
-          maxIterations,
-          maxResolution: maxResolution > 0 ? maxResolution : 1920,
-          maxSplats: maxSplats > 0 ? maxSplats : 10000000,
-          shDegree,
-          evalEvery: evalEvery > 0 ? evalEvery : 1000,
-          evalSplitEvery: evalSplitEvery > 0 ? evalSplitEvery : null,
-          extraArgs,
-        });
-        return;
-      }
-
-      if (!staticPort) {
-        const msg = "本地静态服务端口尚未就绪，请稍后重试";
-        setTrainErrorHint(msg);
-        onSystemLog(`[Train Error] ${msg}`);
-        return;
-      }
-
-      await brushTrainer.startTraining({
+      await nativeTrainer.startTraining({
         projectDir: project.summary.projectDir,
-        staticPort,
         geometryRunId: trainGeoRunId || null,
         maskSetId: trainUseMasks && trainMaskSetId ? trainMaskSetId : null,
         useMasks: trainUseMasks,
@@ -749,25 +728,59 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     }
   };
 
-  const handleExportPly = async () => {
+  const handleExportModel = async () => {
     const src = exportVersionPath || activeModelPath;
     if (!src) {
       onSystemLog("[Export] 请先选择要导出的模型版本");
       return;
     }
+    const formatMeta: Record<ExportFormat, { label: string; ext: string }> = {
+      spz: { label: "SPZ 压缩高斯 (Niantic / Three.js)", ext: "spz" },
+      ksplat: { label: "KSplat 压缩高斯 (GaussianSplats3D)", ext: "ksplat" },
+      splat: { label: "SPLAT 通用轻量高斯 (32 B/点)", ext: "splat" },
+      ply: { label: "PLY 点云模型", ext: "ply" },
+    };
+    const meta = formatMeta[exportFormat];
+    const baseExports = project.exportsDir.replace(/[\\/]+$/, "");
     const target = await save({
-      defaultPath: `${project.exportsDir}\\ply\\${project.summary.name}_scene.ply`,
-      filters: [{ name: "PLY Point Cloud", extensions: ["ply"] }],
+      defaultPath: `${baseExports}/${meta.ext}/${project.summary.name}_scene.${meta.ext}`,
+      filters: [{ name: meta.label, extensions: [meta.ext] }],
     });
     if (!target) return;
+
+    setExporting(true);
+    setLastExportResult(null);
     try {
-      const saved = await invoke<string>("export_ply_file_cmd", {
-        srcPath: src,
-        destPath: target,
+      const shOverride =
+        exportFormat === "splat"
+          ? 0
+          : exportShMode === "keep"
+          ? null
+          : Number(exportShMode);
+      const res = await invoke<ExportModelResult>("export_model_cmd", {
+        req: {
+          srcPath: src,
+          destPath: target,
+          format: exportFormat,
+          shDegree: shOverride,
+          minOpacity: exportFilterLowOpacity ? exportMinOpacity : null,
+          ksplatCompressionLevel: exportFormat === "ksplat" ? exportKsplatLevel : null,
+        },
       });
-      onSystemLog(`[Export] 已导出模型文件: ${saved}`);
+      setLastExportResult(res);
+      const ratio =
+        res.sourceSizeBytes > 0
+          ? ((1 - res.outputSizeBytes / res.sourceSizeBytes) * 100).toFixed(1)
+          : "0.0";
+      onSystemLog(
+        `[Export] 已导出 ${res.format.toUpperCase()}: ${res.outputPath} (${formatBytes(
+          res.sourceSizeBytes
+        )} → ${formatBytes(res.outputSizeBytes)}, 缩小 ${ratio}%, ${res.exportedCount.toLocaleString()} 点)`
+      );
     } catch (err) {
       onSystemLog(`[Export Error] ${String(err)}`);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -886,7 +899,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         try {
                           const tv = JSON.parse(v.toolVersionsJson) as {
                             brushVersion?: string;
-                            brushWasm?: { upstreamCommit?: string };
+                            buildInfo?: { brushCommit?: string };
                             requestedParams?: {
                               maxResolution?: number;
                               shDegree?: number;
@@ -900,8 +913,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           };
                           const parts: string[] = [];
                           if (tv.brushVersion) parts.push(tv.brushVersion);
-                          else if (tv.brushWasm?.upstreamCommit) {
-                            parts.push(`brush-js @ ${tv.brushWasm.upstreamCommit.slice(0, 7)}`);
+                          else if (tv.buildInfo?.brushCommit) {
+                            parts.push(`brush-native @ ${tv.buildInfo.brushCommit.slice(0, 7)}`);
                           }
                           const res =
                             tv.resolvedBrushConfig?.["max-resolution"] ??
@@ -1807,15 +1820,18 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
 
                   <div className="field">
                     <label>训练引擎</label>
-                    <select
-                      value={trainEngine}
-                      disabled={!!runningStage || liveBrushState.isTraining}
-                      onChange={(e) => onTrainEngineChange(e.target.value as TrainingEngineKind)}
+                    <div
+                      style={{
+                        fontSize: 12,
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        background: "rgba(15, 23, 42, 0.7)",
+                        border: "1px solid rgba(51, 65, 85, 0.8)",
+                      }}
                     >
-                      <option value="brush-webgpu">brush-js (浏览器 WebGPU 零拷贝)</option>
-                      <option value="brush-native">brush-native (原生 Rust GPU 引擎)</option>
-                    </select>
-                    {trainEngine === "brush-native" && nativeEngineInfo && (
+                      brush-native (原生 Rust GPU 引擎)
+                    </div>
+                    {nativeEngineInfo && (
                       <div
                         style={{
                           fontSize: 11,
@@ -1825,7 +1841,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       >
                         {nativeEngineInfo.available
                           ? `原生设备就绪: ${nativeEngineInfo.device?.deviceDebug ?? "GPU"} (commit ${nativeEngineInfo.brushCommit.slice(0, 7)})`
-                          : `原生引擎不可用: ${nativeEngineInfo.reason || "未知原因"}（可切换回 brush-js）`}
+                          : `原生引擎不可用: ${nativeEngineInfo.reason || "未知原因"}`}
                       </div>
                     )}
                   </div>
@@ -1988,15 +2004,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       !!runningStage ||
                       liveBrushState.isTraining ||
                       !project.summary.hasGeometry ||
-                      (trainEngine === "brush-webgpu" &&
-                        webGpuSupport !== null &&
-                        !webGpuSupport.supported)
+                      (nativeEngineInfo !== null && !nativeEngineInfo.available)
                     }
                     onClick={handleRunTrain}
                   >
-                    <Cpu size={14} />{" "}
-                    {trainEngine === "brush-native" ? "启动原生训练" : "启动 WebGPU 训练"} (生成 V
-                    {project.modelVersions.length + 1})
+                    <Cpu size={14} /> 启动原生训练 (生成 V{project.modelVersions.length + 1})
                   </button>
                   {!project.summary.hasGeometry && (
                     <button
@@ -2046,7 +2058,6 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   >
                     <TrainLiveViewport
                       staticPort={staticPort}
-                      trainEngine={trainEngine}
                       isTraining={runningStage === "train" || liveBrushState.isTraining}
                       hasColmap={project.summary.hasGeometry}
                       progress={progress}
@@ -2337,8 +2348,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               </button>
             </div>
 
-            <section className="config-card" style={{ maxWidth: 640 }}>
-              <h3>导出标准 .ply 模型成果</h3>
+            <section className="config-card" style={{ maxWidth: 680 }}>
+              <h3>导出 3DGS 模型成果（支持 Three.js 轻量压缩格式）</h3>
               <div className="field">
                 <label>选择要导出的模型版本</label>
                 <select
@@ -2354,9 +2365,89 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 </select>
               </div>
 
-              <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
-                <button className="primary-btn" onClick={handleExportPly}>
-                  <Download size={14} /> 导出 .ply 文件
+              <div className="two-col">
+                <div className="field">
+                  <label>导出格式</label>
+                  <select
+                    value={exportFormat}
+                    onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+                  >
+                    <option value="spz">.spz — 推荐 · 最小体积 (约 1/10~1/15，支持 Three.js + SH)</option>
+                    <option value="ksplat">.ksplat — Three.js / GaussianSplats3D 极速加载</option>
+                    <option value="splat">.splat — 通用轻量格式 (固定 32 B/点，无高阶 SH)</option>
+                    <option value="ply">.ply — 标准原始二进制 PLY</option>
+                  </select>
+                </div>
+
+                {exportFormat !== "splat" && (
+                  <div className="field">
+                    <label>球谐光照阶数 (SH)</label>
+                    <select
+                      value={exportShMode}
+                      onChange={(e) =>
+                        setExportShMode(e.target.value as "keep" | "0" | "1" | "2")
+                      }
+                    >
+                      <option value="keep">
+                        {exportFormat === "ksplat" ? "保留 (最高 2 阶)" : "保持原模型阶数"}
+                      </option>
+                      <option value="0">0 阶 (仅基础色，体积最小)</option>
+                      <option value="1">1 阶 (基础高光)</option>
+                      <option value="2">2 阶 (较丰富高光)</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {exportFormat === "ksplat" && (
+                <div className="field">
+                  <label>KSplat 压缩等级</label>
+                  <select
+                    value={exportKsplatLevel}
+                    onChange={(e) => setExportKsplatLevel(Number(e.target.value) as 1 | 2)}
+                  >
+                    <option value={1}>Level 1 (float16 半精度，画质优先)</option>
+                    <option value={2}>Level 2 (SH 8-bit 量化，体积更小)</option>
+                  </select>
+                </div>
+              )}
+
+              <div className="two-col" style={{ alignItems: "center" }}>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={exportFilterLowOpacity}
+                    onChange={(e) => setExportFilterLowOpacity(e.target.checked)}
+                  />
+                  导出时自动剔除极低不透明度雾点
+                </label>
+                {exportFilterLowOpacity && (
+                  <div className="field">
+                    <label>最低不透明度阈值 (0 ~ 1)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={0.5}
+                      step={0.01}
+                      value={exportMinOpacity}
+                      onChange={(e) =>
+                        setExportMinOpacity(Math.max(0, Math.min(0.5, Number(e.target.value))))
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+                <button
+                  className="primary-btn"
+                  disabled={exporting}
+                  onClick={handleExportModel}
+                >
+                  <Download size={14} />{" "}
+                  {exporting
+                    ? `正在转换并导出 .${exportFormat}...`
+                    : `导出 .${exportFormat} 文件`}
                 </button>
                 <button
                   className="icon-btn"
@@ -2365,6 +2456,42 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   <CheckCircle2 size={14} /> 打开完整项目归档目录
                 </button>
               </div>
+
+              {lastExportResult && (
+                <div
+                  style={{
+                    marginTop: 12,
+                    padding: "10px 12px",
+                    borderRadius: 6,
+                    background: "rgba(16, 185, 129, 0.12)",
+                    border: "1px solid rgba(16, 185, 129, 0.35)",
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                  }}
+                >
+                  <div>
+                    <strong>导出成功 ({lastExportResult.format.toUpperCase()})：</strong>
+                    {lastExportResult.outputPath}
+                  </div>
+                  <div>
+                    体积变化：<strong>{formatBytes(lastExportResult.sourceSizeBytes)}</strong> →{" "}
+                    <strong>{formatBytes(lastExportResult.outputSizeBytes)}</strong>
+                    {lastExportResult.sourceSizeBytes > 0 && (
+                      <>
+                        {" "}
+                        （减小{" "}
+                        {(
+                          (1 - lastExportResult.outputSizeBytes / lastExportResult.sourceSizeBytes) *
+                          100
+                        ).toFixed(1)}
+                        %）
+                      </>
+                    )}{" "}
+                    · 导出点数：{lastExportResult.exportedCount.toLocaleString()} /{" "}
+                    {lastExportResult.originalCount.toLocaleString()} · SH {lastExportResult.shDegree} 阶
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         )}

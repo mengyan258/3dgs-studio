@@ -11,10 +11,8 @@ use crate::reconstruction::{
     colmap::execute_colmap_run, vggt::execute_vggt_run, GeometryProgressPayload,
     GeometryRunRequest,
 };
-use crate::training::dataset::{
-    prepare_training_workspace, read_train_config_map, validate_and_commit_model,
-    write_train_config_files, ModelCommitParams,
-};
+#[cfg(test)]
+use crate::training::dataset::write_train_config_files;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -92,72 +90,6 @@ pub struct ColmapRequest {
     pub camera_type: Option<String>,
     pub matcher_type: Option<String>, // "sequential" | "exhaustive"
     pub use_gpu_colmap: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebTrainPrepareRequest {
-    pub project_dir: String,
-    pub geometry_run_id: Option<String>,
-    pub mask_set_id: Option<String>,
-    pub use_masks: Option<bool>,
-    pub requested_params: Option<serde_json::Value>,
-    pub webgpu_adapter: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebTrainConfigUpdateRequest {
-    pub run_dir: String,
-    pub model_dir: String,
-    pub requested_params: Option<serde_json::Value>,
-    pub initial_brush_config: Option<serde_json::Value>,
-    pub resolved_brush_config: serde_json::Value,
-    pub webgpu_adapter: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebTrainSession {
-    pub version_id: String,
-    pub version_name: String,
-    pub run_dir: String,
-    pub model_dir: String,
-    pub input_dataset_dir: String,
-    pub ply_path: String,
-    pub geometry_run_id: String,
-    pub mask_set_id: Option<String>,
-    pub dataset_summary_json: Option<String>,
-    pub tool_versions_json: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebTrainCompleteRequest {
-    pub project_dir: String,
-    pub version_id: String,
-    pub version_name: String,
-    pub run_dir: String,
-    pub model_dir: Option<String>,
-    pub ply_path: String,
-    pub total_steps: u64,
-    pub final_loss: Option<f64>,
-    pub geometry_run_id: String,
-    pub mask_set_id: Option<String>,
-    pub dataset_summary_json: Option<String>,
-    pub tool_versions_json: Option<String>,
-    pub train_config: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebTrainAbortRequest {
-    pub project_dir: String,
-    pub version_id: String,
-    pub model_dir: String,
-    pub run_dir: String,
-    pub status: String,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -313,8 +245,6 @@ impl ProcessManager {
 
         let mut guard = self.active.lock().await;
         if let Some(mut proc_info) = guard.take() {
-            let is_web_train = proc_info.stage == "train"
-                && proc_info.engine.as_deref() == Some("brush-webgpu");
             if let Some(tx) = proc_info.cancel_tx.take() {
                 let _ = tx.send(());
             }
@@ -322,20 +252,13 @@ impl ProcessManager {
                 job.terminate();
             }
             if let Some(app_handle) = app {
-                if is_web_train {
-                    let _ = app_handle.emit("web-train-cancel", proc_info.run_id.clone());
-                }
                 let _ = app_handle.emit(
                     "process-log",
                     ProcessLogPayload {
                         stage: proc_info.stage.clone(),
                         stream: "system".to_string(),
-                        line: if is_web_train {
-                            "[Studio] 已发送 WebGPU 训练停止信号 (brush-js)...".to_string()
-                        } else {
-                            "[Studio] 已发送进程树终止信号 (Windows Job Object)，显存正在释放..."
-                                .to_string()
-                        },
+                        line: "[Studio] 已发送进程树终止信号 (Windows Job Object)，显存正在释放..."
+                            .to_string(),
                     },
                 );
                 let _ = app_handle.emit(
@@ -674,277 +597,6 @@ impl ProcessManager {
                 }
             }
         });
-
-        Ok(())
-    }
-
-    pub async fn prepare_web_train(
-        &self,
-        app: AppHandle,
-        req: WebTrainPrepareRequest,
-    ) -> Result<WebTrainSession, String> {
-        self.reserve_external_slot(
-            "train",
-            Some(req.project_dir.clone()),
-            None,
-            Some("brush-webgpu".to_string()),
-        )
-        .await?;
-
-        let workspace = match prepare_training_workspace(
-            &req.project_dir,
-            req.geometry_run_id.as_deref(),
-            req.mask_set_id.as_deref(),
-            req.use_masks.unwrap_or(false),
-        ) {
-            Ok(ws) => ws,
-            Err(e) => {
-                self.release_slot_if_matching("train", None).await;
-                return Err(e);
-            }
-        };
-
-        self.update_slot_run_id("train", None, Some(workspace.version_id.clone()))
-            .await;
-
-        let brush_wasm = crate::env_detector::load_brush_wasm_manifest();
-        let short_commit = &brush_wasm.upstream_commit[..brush_wasm.upstream_commit.len().min(7)];
-        let brush_version_str = format!(
-            "{} {} (WebGPU / {})",
-            brush_wasm.crate_name, brush_wasm.crate_version, short_commit
-        );
-
-        let tool_versions_val = serde_json::json!({
-            "brushVersion": brush_version_str,
-            "brushWasm": brush_wasm,
-            "webGpuAdapter": req.webgpu_adapter,
-            "geometryEngine": workspace.geometry_engine,
-            "geometryRunId": workspace.geometry_run_id,
-            "maskSetId": workspace.mask_set_id,
-            "requestedParams": req.requested_params,
-        });
-        let tool_versions_json = serde_json::to_string(&tool_versions_val).ok();
-
-        let initial_train_cfg = serde_json::json!({
-            "schemaVersion": 1,
-            "versionId": workspace.version_id,
-            "versionName": workspace.version_name,
-            "engine": "brush-webgpu",
-            "status": "prepared",
-            "geometryRunId": workspace.geometry_run_id,
-            "geometryEngine": workspace.geometry_engine,
-            "maskSetId": workspace.mask_set_id,
-            "brushWasm": brush_wasm,
-            "webGpuAdapter": req.webgpu_adapter,
-            "requestedParams": req.requested_params,
-            "datasetSummary": workspace.dataset_summary_val,
-        });
-        if let Err(e) = write_train_config_files(
-            &workspace.run_dir,
-            Some(&workspace.model_dir),
-            &initial_train_cfg,
-        ) {
-            let _ = std::fs::remove_dir_all(&workspace.model_dir);
-            let _ = std::fs::remove_dir_all(&workspace.run_dir);
-            self.release_slot_if_matching("train", Some(&workspace.version_id))
-                .await;
-            return Err(e);
-        }
-
-        let _ = app.emit(
-            "process-log",
-            ProcessLogPayload {
-                stage: "train".to_string(),
-                stream: "system".to_string(),
-                line: format!(
-                    "[Studio] 准备 WebGPU 训练版本 {} ({}, 几何={}, Mask={})",
-                    workspace.version_name,
-                    workspace.version_id,
-                    workspace.geometry_run_id,
-                    workspace.mask_set_id.as_deref().unwrap_or("未启用")
-                ),
-            },
-        );
-
-        let _ = app.emit(
-            "process-status",
-            ProcessStatusPayload {
-                stage: "train".to_string(),
-                status: "running".to_string(),
-                exit_code: None,
-                message: format!("正在训练 {} (brush-js WebGPU)...", workspace.version_name),
-                output_artifact: Some(workspace.model_dir.to_string_lossy().to_string()),
-                project_dir: Some(req.project_dir),
-                run_id: Some(workspace.version_id.clone()),
-                engine: Some("brush-webgpu".to_string()),
-            },
-        );
-
-        Ok(WebTrainSession {
-            version_id: workspace.version_id,
-            version_name: workspace.version_name,
-            run_dir: workspace.run_dir.to_string_lossy().to_string(),
-            model_dir: workspace.model_dir.to_string_lossy().to_string(),
-            input_dataset_dir: workspace.input_dataset_dir.to_string_lossy().to_string(),
-            ply_path: workspace.ply_path.to_string_lossy().to_string(),
-            geometry_run_id: workspace.geometry_run_id,
-            mask_set_id: workspace.mask_set_id,
-            dataset_summary_json: workspace.dataset_summary_json,
-            tool_versions_json,
-        })
-    }
-
-    pub async fn update_web_train_config(
-        &self,
-        req: WebTrainConfigUpdateRequest,
-    ) -> Result<(), String> {
-        let brush_wasm = crate::env_detector::load_brush_wasm_manifest();
-        let run_dir = PathBuf::from(&req.run_dir);
-        let model_dir = PathBuf::from(&req.model_dir);
-        let mut base_obj = read_train_config_map(&run_dir)?;
-        base_obj.insert("status".to_string(), serde_json::json!("running"));
-        base_obj.insert("brushWasm".to_string(), serde_json::json!(brush_wasm));
-        if let Some(adapter) = req.webgpu_adapter {
-            base_obj.insert("webGpuAdapter".to_string(), adapter);
-        }
-        if let Some(rp) = req.requested_params {
-            base_obj.insert("requestedParams".to_string(), rp);
-        }
-        if let Some(init_cfg) = req.initial_brush_config {
-            base_obj.insert("initialBrushConfig".to_string(), init_cfg);
-        }
-        base_obj.insert("resolvedBrushConfig".to_string(), req.resolved_brush_config);
-
-        write_train_config_files(
-            &run_dir,
-            Some(&model_dir),
-            &serde_json::Value::Object(base_obj),
-        )
-    }
-
-    pub async fn complete_web_train(
-        &self,
-        app: AppHandle,
-        req: WebTrainCompleteRequest,
-    ) -> Result<(), String> {
-        self.release_slot_if_matching("train", Some(&req.version_id))
-            .await;
-
-        let ply_path = PathBuf::from(&req.ply_path);
-        let project_dir = PathBuf::from(&req.project_dir);
-        let run_dir = PathBuf::from(&req.run_dir);
-        let model_dir = req
-            .model_dir
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| ply_path.parent().map(|p| p.to_path_buf()));
-
-        let meta = std::fs::metadata(&ply_path)
-            .map_err(|e| format!("未找到已保存的模型文件 {}: {e}", ply_path.display()))?;
-        let ply_sha256 = sha256_file(&ply_path).ok();
-
-        let brush_wasm = crate::env_detector::load_brush_wasm_manifest();
-        let mut tool_val: serde_json::Map<String, serde_json::Value> = req
-            .tool_versions_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        tool_val.entry("brushWasm").or_insert_with(|| serde_json::json!(brush_wasm));
-        if let Some(ref tc) = req.train_config {
-            tool_val.insert("trainConfig".to_string(), tc.clone());
-        }
-        if let Some(ref sha) = ply_sha256 {
-            tool_val.insert("plySha256".to_string(), serde_json::json!(sha));
-        }
-        tool_val.insert("plySizeBytes".to_string(), serde_json::json!(meta.len()));
-        tool_val.insert("totalSteps".to_string(), serde_json::json!(req.total_steps));
-
-        let final_tool_versions_json =
-            serde_json::to_string(&serde_json::Value::Object(tool_val)).ok();
-
-        let mut cfg_obj = read_train_config_map(&run_dir)?;
-        if let Some(serde_json::Value::Object(tc_map)) = req.train_config {
-            for (k, v) in tc_map {
-                cfg_obj.insert(k, v);
-            }
-        }
-        write_train_config_files(
-            &run_dir,
-            model_dir.as_deref(),
-            &serde_json::Value::Object(cfg_obj),
-        )?;
-
-        validate_and_commit_model(ModelCommitParams {
-            project_dir: &project_dir,
-            version_id: &req.version_id,
-            version_name: &req.version_name,
-            engine: "brush-webgpu",
-            run_dir: &run_dir,
-            model_dir: model_dir.as_deref(),
-            ply_path: &ply_path,
-            total_steps: req.total_steps,
-            final_loss: req.final_loss,
-            geometry_run_id: &req.geometry_run_id,
-            mask_set_id: req.mask_set_id.as_deref(),
-            dataset_summary_json: req.dataset_summary_json.as_deref(),
-            tool_versions_json: final_tool_versions_json.as_deref(),
-        })?;
-
-        let _ = app.emit(
-            "process-status",
-            ProcessStatusPayload {
-                stage: "train".to_string(),
-                status: "completed".to_string(),
-                exit_code: Some(0),
-                message: format!("训练 {} 完成 (brush-js WebGPU)", req.version_name),
-                output_artifact: Some(req.ply_path),
-                project_dir: Some(req.project_dir),
-                run_id: Some(req.version_id),
-                engine: Some("brush-webgpu".to_string()),
-            },
-        );
-
-        Ok(())
-    }
-
-    pub async fn abort_web_train(
-        &self,
-        app: AppHandle,
-        req: WebTrainAbortRequest,
-    ) -> Result<(), String> {
-        {
-            let mut guard = self.active.lock().await;
-            if let Some(active) = guard.as_ref() {
-                if active.stage == "train" {
-                    *guard = None;
-                }
-            }
-        }
-
-        let model_dir = PathBuf::from(&req.model_dir);
-        let run_dir = PathBuf::from(&req.run_dir);
-        let _ = std::fs::remove_dir_all(&model_dir);
-        let _ = std::fs::remove_dir_all(&run_dir);
-
-        let status = if req.status == "cancelled" {
-            "cancelled".to_string()
-        } else {
-            "failed".to_string()
-        };
-
-        let _ = app.emit(
-            "process-status",
-            ProcessStatusPayload {
-                stage: "train".to_string(),
-                status,
-                exit_code: None,
-                message: req.message,
-                output_artifact: None,
-                project_dir: Some(req.project_dir),
-                run_id: Some(req.version_id),
-                engine: Some("brush-webgpu".to_string()),
-            },
-        );
 
         Ok(())
     }
@@ -1745,7 +1397,7 @@ async fn execute_tools_setup_steps(
         emit_stage_log(
             app,
             "env-setup",
-            "[ToolsSetup] Brush 已切换为内置 brush-js (WebGPU) 引擎，无需下载 brush_app.exe",
+            "[ToolsSetup] Brush 已内置为原生 Rust GPU 引擎 (brush-native)，无需下载独立可执行文件",
         );
     }
 

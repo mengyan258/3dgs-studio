@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -550,7 +550,7 @@ impl NativeTrainingCoordinator {
 
                         let commit_res = self.perform_final_commit(&meta, &state).await;
                         match commit_res {
-                            Ok((ply_bytes, ply_sha256, vertex_count)) => {
+                            Ok((ply_bytes, ply_sha256, vertex_count, cleaned_ckpt_bytes)) => {
                                 dto.splat_count = vertex_count;
                                 dto.message = format!(
                                     "原生训练 {} 完成 ({} 点, {:.2} MB)",
@@ -559,7 +559,15 @@ impl NativeTrainingCoordinator {
                                     ply_bytes as f64 / (1024.0 * 1024.0)
                                 );
                                 self.set_meta_last_state(&state.session_id, dto.clone());
-                                self.flush_run_log(&meta, Some(&format!("[Studio] 完成提交: sha256={ply_sha256}")));
+                                let tail = if cleaned_ckpt_bytes > 0 {
+                                    format!(
+                                        "[Studio] 完成提交: sha256={ply_sha256}\n[Studio] 已清理中间训练快照 checkpoints ({:.2} MB)",
+                                        cleaned_ckpt_bytes as f64 / (1024.0 * 1024.0)
+                                    )
+                                } else {
+                                    format!("[Studio] 完成提交: sha256={ply_sha256}")
+                                };
+                                self.flush_run_log(&meta, Some(&tail));
 
                                 if let Some(ref app) = app_opt {
                                     let _ = app.emit("training-state", &dto);
@@ -576,6 +584,19 @@ impl NativeTrainingCoordinator {
                                             ),
                                         },
                                     );
+                                    if cleaned_ckpt_bytes > 0 {
+                                        let _ = app.emit(
+                                            "process-log",
+                                            ProcessLogPayload {
+                                                stage: "train".to_string(),
+                                                stream: "system".to_string(),
+                                                line: format!(
+                                                    "[Studio] 已清理中间训练快照 checkpoints ({:.2} MB)",
+                                                    cleaned_ckpt_bytes as f64 / (1024.0 * 1024.0)
+                                                ),
+                                            },
+                                        );
+                                    }
                                     let _ = app.emit(
                                         "process-status",
                                         ProcessStatusPayload {
@@ -783,7 +804,7 @@ impl NativeTrainingCoordinator {
         &self,
         meta: &ActiveNativeMeta,
         state: &EngineStateSnapshot,
-    ) -> Result<(u64, String, u32), String> {
+    ) -> Result<(u64, String, u32, u64), String> {
         let meta_c = meta.clone();
         let total_steps = u64::from(state.metrics.iter.max(state.metrics.total_iters));
         let elapsed_secs = (state.metrics.elapsed_ms as f64) / 1000.0;
@@ -819,21 +840,24 @@ impl NativeTrainingCoordinator {
         let tool_versions_json = serde_json::to_string(&tool_versions).ok();
 
         tokio::task::spawn_blocking(move || {
-            validate_and_commit_model(ModelCommitParams {
-                project_dir: &meta_c.project_dir,
-                version_id: &meta_c.version_id,
-                version_name: &meta_c.version_name,
-                engine: "brush-native",
-                run_dir: &meta_c.run_dir,
-                model_dir: Some(&meta_c.model_dir),
-                ply_path: &meta_c.ply_path,
-                total_steps,
-                final_loss: None,
-                geometry_run_id: &meta_c.geometry_run_id,
-                mask_set_id: meta_c.mask_set_id.as_deref(),
-                dataset_summary_json: meta_c.dataset_summary_json.as_deref(),
-                tool_versions_json: tool_versions_json.as_deref(),
-            })
+            let (ply_bytes, ply_sha256, vertex_count) =
+                validate_and_commit_model(ModelCommitParams {
+                    project_dir: &meta_c.project_dir,
+                    version_id: &meta_c.version_id,
+                    version_name: &meta_c.version_name,
+                    engine: "brush-native",
+                    run_dir: &meta_c.run_dir,
+                    model_dir: Some(&meta_c.model_dir),
+                    ply_path: &meta_c.ply_path,
+                    total_steps,
+                    final_loss: None,
+                    geometry_run_id: &meta_c.geometry_run_id,
+                    mask_set_id: meta_c.mask_set_id.as_deref(),
+                    dataset_summary_json: meta_c.dataset_summary_json.as_deref(),
+                    tool_versions_json: tool_versions_json.as_deref(),
+                })?;
+            let cleaned_ckpt_bytes = cleanup_training_checkpoints(&meta_c.run_dir);
+            Ok((ply_bytes, ply_sha256, vertex_count, cleaned_ckpt_bytes))
         })
         .await
         .map_err(|e| format!("模型提交任务异常: {e}"))?
@@ -971,5 +995,68 @@ fn format_eta(secs: f64) -> String {
         format!("{h}:{m:02}:{rem:02}")
     } else {
         format!("{m}:{rem:02}")
+    }
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&path));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Best-effort removal of intermediate `checkpoints/` after the final PLY is validated and committed.
+fn cleanup_training_checkpoints(run_dir: &Path) -> u64 {
+    let checkpoint_dir = run_dir.join("checkpoints");
+    if !checkpoint_dir.is_dir() {
+        return 0;
+    }
+    let bytes = dir_size_bytes(&checkpoint_dir);
+    match std::fs::remove_dir_all(&checkpoint_dir) {
+        Ok(()) => bytes,
+        Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cleanup_training_checkpoints_removes_dir_and_preserves_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_native_ckpt_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let run_dir = base.join("training").join("run_001");
+        let ckpt_dir = run_dir.join("checkpoints");
+        let nested_dir = ckpt_dir.join("eval_5000");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        std::fs::write(run_dir.join("train_config.json"), b"{}").unwrap();
+        std::fs::write(ckpt_dir.join("export_05000.ply"), vec![1u8; 1024]).unwrap();
+        std::fs::write(nested_dir.join("img.png"), vec![2u8; 512]).unwrap();
+
+        let freed = cleanup_training_checkpoints(&run_dir);
+        assert_eq!(freed, 1536);
+        assert!(!ckpt_dir.exists());
+        assert!(run_dir.join("train_config.json").is_file());
+
+        // Idempotent when checkpoints/ does not exist.
+        assert_eq!(cleanup_training_checkpoints(&run_dir), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

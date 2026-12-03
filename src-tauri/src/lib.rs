@@ -6,6 +6,7 @@ mod ply_processor;
 mod process_manager;
 mod project_store;
 mod reconstruction;
+mod splat_exporter;
 mod static_server;
 mod training;
 
@@ -26,8 +27,7 @@ use ply_processor::{
 };
 use process_manager::{
     ColmapRequest, ExtractFramesRequest, InstallAiPackRequest, ProcessManager,
-    Sam2PropagateRequest, ToolsSetupRequest, WebTrainAbortRequest, WebTrainCompleteRequest,
-    WebTrainConfigUpdateRequest, WebTrainPrepareRequest, WebTrainSession,
+    Sam2PropagateRequest, ToolsSetupRequest,
 };
 use project_store::{
     allocate_next_processed_version, analyze_batch_media_quality, batch_update_media_status,
@@ -40,6 +40,7 @@ use project_store::{
 };
 use reconstruction::artifact::InputManifestImage;
 use reconstruction::{load_geometry_sparse_snapshot, GeometryRunRequest};
+use splat_exporter::{export_model_file, ExportModelRequest, ExportModelResult};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, RunEvent, State};
@@ -391,6 +392,13 @@ fn export_ply_file_cmd(src_path: String, dest_path: String) -> Result<String, St
 }
 
 #[tauri::command]
+async fn export_model_cmd(req: ExportModelRequest) -> Result<ExportModelResult, String> {
+    tokio::task::spawn_blocking(move || export_model_file(&req))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 fn get_latest_ply(dir: String) -> Option<String> {
     find_newest_ply(Path::new(&dir))
 }
@@ -442,41 +450,6 @@ async fn start_sam2_propagate(
     req: Sam2PropagateRequest,
 ) -> Result<(), String> {
     state.process_manager.run_sam2_propagate(app, req).await
-}
-
-#[tauri::command]
-async fn prepare_web_train(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    req: WebTrainPrepareRequest,
-) -> Result<WebTrainSession, String> {
-    state.process_manager.prepare_web_train(app, req).await
-}
-
-#[tauri::command]
-async fn update_web_train_config(
-    state: State<'_, AppState>,
-    req: WebTrainConfigUpdateRequest,
-) -> Result<(), String> {
-    state.process_manager.update_web_train_config(req).await
-}
-
-#[tauri::command]
-async fn complete_web_train(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    req: WebTrainCompleteRequest,
-) -> Result<(), String> {
-    state.process_manager.complete_web_train(app, req).await
-}
-
-#[tauri::command]
-async fn abort_web_train(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    req: WebTrainAbortRequest,
-) -> Result<(), String> {
-    state.process_manager.abort_web_train(app, req).await
 }
 
 #[tauri::command]
@@ -797,16 +770,13 @@ pub fn run() {
             save_edited_mask_cmd,
             sam2_predict_frame_cmd,
             export_ply_file_cmd,
+            export_model_cmd,
             get_latest_ply,
             get_static_server_port,
             start_extract_frames,
             start_colmap_sfm,
             start_geometry_reconstruction,
             start_sam2_propagate,
-            prepare_web_train,
-            update_web_train_config,
-            complete_web_train,
-            abort_web_train,
             get_native_engine_info,
             start_native_training,
             pause_training,
