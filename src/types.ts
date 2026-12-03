@@ -1,3 +1,13 @@
+export interface ModelInitialView {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  zoom: number;
+  coordMode: "y-up" | "y-down" | "z-up";
+  flipX180: boolean;
+}
+
 export interface ToolsConfig {
   pythonPath: string | null;
   vggtRepoPath: string | null;

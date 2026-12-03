@@ -1,13 +1,130 @@
 import * as THREE from "three";
 import * as GaussianSplats3D from "@mkkellogg/gaussian-splats-3d";
-import { PlyBounds } from "../types";
+import { ModelInitialView, PlyBounds } from "../types";
+import { FirstPersonControls } from "./firstPersonControls";
 
 export type CoordMode = "y-up" | "y-down" | "z-up";
 export type ViewPreset = "iso" | "front" | "top" | "side";
 
 export interface ViewerControlsLike {
   camera?: THREE.Camera;
-  controls?: { target: THREE.Vector3; update: () => void };
+  controls?: {
+    target: THREE.Vector3;
+    update: () => void;
+    enableDamping?: boolean;
+    enabled?: boolean;
+    didDrag?: boolean;
+    stop?: () => void;
+  };
+}
+
+const viewerResources = new WeakMap<GaussianSplats3D.Viewer, {
+  host: HTMLDivElement;
+  renderer: THREE.WebGLRenderer;
+  resizeObserver: ResizeObserver;
+}>();
+
+export function createSplatViewer(
+  container: HTMLElement,
+  options: GaussianSplats3D.ViewerOptions
+): GaussianSplats3D.Viewer {
+  // Own the renderer and an instance-specific host. The library's internal renderer
+  // disposal assumes its root is a direct child of document.body, unlike React hosts.
+  const host = document.createElement("div");
+  host.style.width = "100%";
+  host.style.height = "100%";
+  container.replaceChildren(host);
+  const renderer = new THREE.WebGLRenderer({ antialias: false, precision: "highp" });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(host.clientWidth || 640, host.clientHeight || 400);
+  renderer.setClearColor(0x000000, 0);
+  host.appendChild(renderer.domElement);
+  let viewer: GaussianSplats3D.Viewer;
+  try {
+    viewer = new GaussianSplats3D.Viewer({ ...options, rootElement: host, renderer });
+  } catch (error) {
+    renderer.dispose();
+    host.remove();
+    throw error;
+  }
+  const resizeObserver = new ResizeObserver(() => {
+    if (!viewerResources.has(viewer) || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+    renderer.setSize(host.clientWidth, host.clientHeight);
+    (viewer as unknown as { forceRenderNextFrame: () => void }).forceRenderNextFrame();
+  });
+  viewerResources.set(viewer, { host, renderer, resizeObserver });
+  resizeObserver.observe(host);
+  return viewer;
+}
+
+export function disposeSplatViewer(viewer: GaussianSplats3D.Viewer) {
+  const resources = viewerResources.get(viewer);
+  viewerResources.delete(viewer);
+  resources?.resizeObserver.disconnect();
+  resources?.host.remove();
+  try {
+    viewer.stop();
+    void Promise.resolve(viewer.dispose()).catch(() => {}).finally(() => resources?.renderer.dispose());
+  } catch {
+    resources?.renderer.dispose();
+  }
+}
+
+export function captureModelInitialView(
+  viewer: GaussianSplats3D.Viewer | null,
+  coordMode: CoordMode,
+  flipX180: boolean
+): ModelInitialView | null {
+  const v = viewer as unknown as ViewerControlsLike | null;
+  if (!v?.camera || !v.controls || !(v.camera instanceof THREE.PerspectiveCamera)) return null;
+  return {
+    position: v.camera.position.toArray(),
+    target: v.controls.target.toArray(),
+    up: v.camera.up.toArray(),
+    fov: v.camera.fov,
+    zoom: v.camera.zoom,
+    coordMode,
+    flipX180,
+  };
+}
+
+export function restoreModelInitialView(
+  viewer: GaussianSplats3D.Viewer | null,
+  view: ModelInitialView
+): boolean {
+  const v = viewer as unknown as ViewerControlsLike | null;
+  if (!v?.camera || !v.controls) return false;
+  v.controls.stop?.();
+  // Drain pending orbit motion so it cannot displace the restored camera.
+  const damping = v.controls.enableDamping;
+  v.controls.enableDamping = false;
+  v.controls.update();
+  v.camera.up.fromArray(view.up);
+  v.camera.position.fromArray(view.position);
+  v.controls.target.fromArray(view.target);
+  if (v.camera instanceof THREE.PerspectiveCamera) {
+    v.camera.fov = view.fov;
+    v.camera.zoom = view.zoom;
+    v.camera.updateProjectionMatrix();
+  }
+  v.controls.update();
+  v.controls.enableDamping = damping;
+  return true;
+}
+
+export function initializeModelView(
+  viewer: GaussianSplats3D.Viewer | null,
+  bounds: PlyBounds | null,
+  coordMode: CoordMode,
+  flipX180: boolean,
+  savedView: ModelInitialView | null
+): boolean {
+  if (savedView && savedView.coordMode === coordMode && savedView.flipX180 === flipX180) {
+    return restoreModelInitialView(viewer, savedView);
+  }
+  if (!bounds) return false;
+  frameViewerToBounds(viewer, bounds, coordMode, flipX180);
+  return true;
 }
 
 export function inferSceneFormat(path: string): number {
@@ -39,6 +156,7 @@ export function frameViewerToBounds(
 ) {
   const v = viewer as unknown as ViewerControlsLike | null;
   if (!v?.camera || !v?.controls) return;
+  v.controls.stop?.();
   if (!b) {
     const [ix, iy, iz] = getInitCameraPos(coordMode);
     v.camera.position.set(ix, iy, iz);
@@ -85,73 +203,16 @@ export function frameViewerToBounds(
   v.controls.update();
 }
 
-export function attachWalkthroughControls(
-  viewer: GaussianSplats3D.Viewer,
-  isDisposed: () => boolean
-): () => void {
-  const pressedKeys = new Set<string>();
-  let rafId = 0;
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-    pressedKeys.add(e.code);
-  };
-  const onKeyUp = (e: KeyboardEvent) => {
-    pressedKeys.delete(e.code);
-  };
-  const onBlur = () => pressedKeys.clear();
-
-  window.addEventListener("keydown", onKeyDown);
-  window.addEventListener("keyup", onKeyUp);
-  window.addEventListener("blur", onBlur);
-
-  const forward = new THREE.Vector3();
-  const right = new THREE.Vector3();
-  const upVec = new THREE.Vector3();
-  const moveDelta = new THREE.Vector3();
-  let lastTime = performance.now();
-
-  const step = (now: number) => {
-    if (isDisposed()) return;
-    const dt = Math.min((now - lastTime) / 1000, 0.1);
-    lastTime = now;
-
-    if (pressedKeys.size > 0) {
-      const v = viewer as unknown as ViewerControlsLike;
-      if (v.camera && v.controls) {
-        const speed =
-          pressedKeys.has("ShiftLeft") || pressedKeys.has("ShiftRight") ? 4.5 : 1.5;
-        v.camera.getWorldDirection(forward).normalize();
-        upVec.copy(v.camera.up).normalize();
-        right.crossVectors(forward, upVec).normalize();
-
-        moveDelta.set(0, 0, 0);
-        if (pressedKeys.has("KeyW") || pressedKeys.has("ArrowUp")) moveDelta.add(forward);
-        if (pressedKeys.has("KeyS") || pressedKeys.has("ArrowDown")) moveDelta.sub(forward);
-        if (pressedKeys.has("KeyD") || pressedKeys.has("ArrowRight")) moveDelta.add(right);
-        if (pressedKeys.has("KeyA") || pressedKeys.has("ArrowLeft")) moveDelta.sub(right);
-        if (pressedKeys.has("KeyE") || pressedKeys.has("Space")) moveDelta.add(upVec);
-        if (pressedKeys.has("KeyQ") || pressedKeys.has("KeyC")) moveDelta.sub(upVec);
-
-        if (moveDelta.lengthSq() > 0) {
-          moveDelta.normalize().multiplyScalar(speed * dt);
-          v.camera.position.add(moveDelta);
-          v.controls.target.add(moveDelta);
-          v.controls.update();
-        }
-      }
-    }
-    rafId = requestAnimationFrame(step);
-  };
-
-  rafId = requestAnimationFrame(step);
-
+export function attachFirstPersonControls(viewer: GaussianSplats3D.Viewer): () => void {
+  const v = viewer as unknown as ViewerControlsLike & { renderer?: THREE.WebGLRenderer };
+  if (!v.camera || !v.renderer) return () => {};
+  const direction = v.camera.getWorldDirection(new THREE.Vector3());
+  const target = v.camera.position.clone().add(direction);
+  const controls = new FirstPersonControls(v.camera, v.renderer.domElement, target);
+  v.controls = controls;
   return () => {
-    cancelAnimationFrame(rafId);
-    window.removeEventListener("keydown", onKeyDown);
-    window.removeEventListener("keyup", onKeyUp);
-    window.removeEventListener("blur", onBlur);
+    controls.dispose();
+    if (v.controls === controls) v.controls = undefined;
   };
 }
 

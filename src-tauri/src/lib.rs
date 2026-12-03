@@ -35,8 +35,8 @@ use project_store::{
     list_batch_media, list_studio_projects, mark_all_projects_interrupted_runs_on_startup,
     open_studio_project, preview_vggt_keyframes, register_model_version, set_active_geometry_run,
     set_active_mask_set, update_media_status, AssetBatch, CreateProjectRequest,
-    ImportAssetsRequest, KeyframeCandidate, MaskSet, MediaItem, MediaQualitySummary, ModelVersion,
-    ProjectDetail, StudioProjectSummary,
+    ImportAssetsRequest, KeyframeCandidate, MaskSet, MediaItem, MediaQualitySummary, ModelInitialView,
+    ModelVersion, ProjectDetail, StudioProjectSummary,
 };
 use reconstruction::artifact::InputManifestImage;
 use reconstruction::{load_geometry_sparse_snapshot, GeometryRunRequest};
@@ -107,6 +107,35 @@ fn open_project_cmd(project_dir: String) -> Result<ProjectDetail, String> {
 #[tauri::command]
 fn get_project_detail_cmd(project_dir: String) -> Result<ProjectDetail, String> {
     get_project_detail(&project_dir)
+}
+
+#[tauri::command]
+async fn get_model_initial_view_cmd(
+    project_dir: String,
+    model_path: String,
+) -> Result<Option<ModelInitialView>, String> {
+    tokio::task::spawn_blocking(move || {
+        project_store::load_model_initial_view(Path::new(&project_dir), Path::new(&model_path))
+    })
+    .await
+    .map_err(|e| format!("读取初始视角任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn save_model_initial_view_cmd(
+    project_dir: String,
+    model_path: String,
+    view: Option<ModelInitialView>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        project_store::save_model_initial_view(
+            Path::new(&project_dir),
+            Path::new(&model_path),
+            view,
+        )
+    })
+    .await
+    .map_err(|e| format!("保存初始视角任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -752,6 +781,8 @@ pub fn run() {
             create_project_cmd,
             open_project_cmd,
             get_project_detail_cmd,
+            get_model_initial_view_cmd,
+            save_model_initial_view_cmd,
             import_assets_cmd,
             list_batch_media_cmd,
             update_media_status_cmd,

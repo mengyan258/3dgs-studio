@@ -20,18 +20,24 @@ import {
 } from "lucide-react";
 import { ColmapCameraPose, ColmapSparseSnapshot, ModelVersion, PlyStats } from "../types";
 import {
-  attachWalkthroughControls,
+  attachFirstPersonControls,
   CoordMode,
+  createSplatViewer,
+  disposeSplatViewer,
   formatBytes,
   frameViewerToBounds,
   getCameraUpVec,
   getInitCameraPos,
   inferSceneFormat,
+  initializeModelView,
   ViewerControlsLike,
   ViewPreset,
 } from "../utils/splatViewerUtils";
+import { useModelInitialView } from "../utils/useModelInitialView";
+import { InitialViewControls } from "./InitialViewControls";
 
 interface SceneViewportProps {
+  projectDir: string;
   isTraining: boolean;
   exportDir: string;
   staticPort: number | null;
@@ -55,6 +61,7 @@ interface PickedPoint {
 }
 
 export const SceneViewport: React.FC<SceneViewportProps> = ({
+  projectDir,
   isTraining,
   exportDir,
   staticPort,
@@ -75,12 +82,15 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
 
   const statsRef = useRef<PlyStats | null>(null);
   const hasFramedRef = useRef(false);
+  const viewerReadyRef = useRef(false);
 
   const [stats, setStats] = useState<PlyStats | null>(null);
   const [loadingModel, setLoadingModel] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
-  const [coordMode, setCoordMode] = useState<CoordMode>("y-down");
-  const [flipX180, setFlipX180] = useState(false);
+  const initialViewController = useModelInitialView(projectDir, activeModelPath, onSystemLog);
+  const {
+    coordMode, setCoordMode, flipX180, setFlipX180, initialViewRef, ready: initialViewReady,
+  } = initialViewController;
   const [bgColor, setBgColor] = useState("#0b0f17");
   const [showGrid, setShowGrid] = useState(true);
   const [showColmap, setShowColmap] = useState(true);
@@ -120,41 +130,41 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
 
   // Load PLY stats for inspection & framing
   useEffect(() => {
+    let cancelled = false;
     hasFramedRef.current = false;
     setPickedPoints([]);
+    setStats(null);
+    statsRef.current = null;
     if (!activeModelPath || !activeModelPath.toLowerCase().endsWith(".ply")) {
-      setStats(null);
-      statsRef.current = null;
       return;
     }
     invoke<PlyStats>("get_ply_stats", { path: activeModelPath })
       .then((s) => {
+        if (cancelled) return;
         setStats(s);
         statsRef.current = s;
-        if (!hasFramedRef.current && viewerRef.current) {
-          hasFramedRef.current = true;
-          frameViewerToBounds(viewerRef.current, s, coordMode, flipX180, "iso");
-        }
       })
       .catch((err) => {
-        onSystemLog(`[Scene] 读取模型信息失败: ${String(err)}`);
+        if (!cancelled) onSystemLog(`[Scene] 读取模型信息失败: ${String(err)}`);
       });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeModelPath, onSystemLog]);
+  }, [activeModelPath, reloadNonce, onSystemLog]);
 
   // Mount GaussianSplats3D Viewer
   useEffect(() => {
-    if (!activeModelPath || !staticPort || !containerRef.current) {
+    if (!activeModelPath || !staticPort || !containerRef.current || !initialViewReady) {
       return;
     }
 
     let disposed = false;
     let detachWalk: (() => void) | null = null;
+    viewerReadyRef.current = false;
+    hasFramedRef.current = false;
     setLoadingModel(true);
     setViewerError(null);
 
     const container = containerRef.current;
-    container.innerHTML = "";
 
     const threeScene = new THREE.Scene();
     threeScene.background = new THREE.Color(bgColor);
@@ -174,17 +184,19 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
     threeScene.add(measureGroup);
     measureGroupRef.current = measureGroup;
 
-    const viewer = new GaussianSplats3D.Viewer({
-      rootElement: container,
+    const saved = initialViewRef.current;
+    const initial = saved?.coordMode === coordMode && saved.flipX180 === flipX180 ? saved : null;
+    const viewer = createSplatViewer(container, {
       threeScene,
-      cameraUp: getCameraUpVec(coordMode),
-      initialCameraPosition: getInitCameraPos(coordMode),
-      initialCameraLookAt: [0, 0, 0],
+      cameraUp: initial?.up ?? getCameraUpVec(coordMode),
+      initialCameraPosition: initial?.position ?? getInitCameraPos(coordMode),
+      initialCameraLookAt: initial?.target ?? [0, 0, 0],
       sharedMemoryForWorkers: false,
       selfDrivenMode: true,
-      useBuiltInControls: true,
+      useBuiltInControls: false,
     });
     viewerRef.current = viewer;
+    detachWalk = attachFirstPersonControls(viewer);
 
     const url = `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
       activeModelPath
@@ -205,12 +217,11 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
             if (renderer) {
               renderer.setClearColor(new THREE.Color(bgColor), 1.0);
             }
-            if (statsRef.current) {
-              hasFramedRef.current = true;
-              frameViewerToBounds(viewer, statsRef.current, coordMode, flipX180, "iso");
-            }
+            viewerReadyRef.current = true;
+            hasFramedRef.current = initializeModelView(
+              viewer, statsRef.current, coordMode, flipX180, initialViewRef.current
+            );
             setLoadingModel(false);
-            detachWalk = attachWalkthroughControls(viewer, () => disposed);
           }
         })
         .catch((err: unknown) => {
@@ -232,6 +243,7 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
 
     return () => {
       disposed = true;
+      viewerReadyRef.current = false;
       if (detachWalk) detachWalk();
       camHitMeshesRef.current = [];
       colmapGroupRef.current = null;
@@ -242,14 +254,23 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
         const v = viewerRef.current;
         viewerRef.current = null;
         try {
-          Promise.resolve(v.dispose()).catch(() => {});
+          disposeSplatViewer(v);
         } catch {
           // ignore
         }
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeModelPath, staticPort, coordMode, flipX180, reloadNonce]);
+  }, [activeModelPath, staticPort, coordMode, flipX180, reloadNonce, initialViewReady]);
+
+  // Stats may arrive after the splats. Never let late auto-framing replace a saved view.
+  useEffect(() => {
+    if (viewerReadyRef.current && !hasFramedRef.current && stats) {
+      hasFramedRef.current = initializeModelView(
+        viewerRef.current, stats, coordMode, flipX180, initialViewRef.current
+      );
+    }
+  }, [stats, loadingModel, coordMode, flipX180, initialViewRef]);
 
   // Live background & grid updates without reloading splats
   useEffect(() => {
@@ -497,12 +518,13 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
     const dx = e.clientX - pointerDownPosRef.current.x;
     const dy = e.clientY - pointerDownPosRef.current.y;
     pointerDownPosRef.current = null;
-    if (Math.hypot(dx, dy) > 4) return; // drag orbit, not click
+    if (Math.hypot(dx, dy) > 4) return;
 
     const viewer = viewerRef.current;
     const container = containerRef.current;
     const v = viewer as unknown as ViewerControlsLike | null;
     if (!viewer || !container || !v?.camera) return;
+    if (v.controls?.didDrag) return;
 
     const rect = container.getBoundingClientRect();
     const screenX = e.clientX - rect.left;
@@ -686,6 +708,12 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
           >
             <RotateCcw size={14} /> 重置视角
           </button>
+          <InitialViewControls
+            controller={initialViewController}
+            viewerRef={viewerRef}
+            disabled={!activeModelPath || loadingModel || !!viewerError}
+            onReturn={() => setSelectedCamIdx(null)}
+          />
         </div>
 
         <div className="toolbar-actions" style={{ flexWrap: "wrap" }}>
@@ -783,11 +811,11 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
             <div className="nav-hint">
               {measureMode ? (
                 <>
-                  <strong>测距拾取模式</strong>：左键点击三维场景拾取点（每两点计算距离） · 拖拽仍可旋转视角
+                  <strong>测距拾取模式</strong>：左键点击三维场景拾取点（每两点计算距离） · 拖拽原地转头
                 </>
               ) : (
                 <>
-                  左键旋转 · 右键平移 · 滚轮缩放 · <strong>W/A/S/D</strong> 漫游 ·{" "}
+                  <strong>第一人称</strong>：拖拽原地转头 · 滚轮前后移动 · 点击画布后 <strong>W/A/S/D</strong> 行走 ·{" "}
                   <strong>Q/E</strong> 升降 · <strong>Shift</strong> 加速
                   {colmapSnapshot && showColmap ? " · 点击蓝色相机视锥可跳转视角" : ""}
                 </>
@@ -852,7 +880,7 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
               </button>
             </div>
           )}
-          {loadingModel && (
+          {activeModelPath && (loadingModel || !initialViewReady) && (
             <div className="empty-overlay">
               <p>正在加载三维高斯场景...</p>
             </div>

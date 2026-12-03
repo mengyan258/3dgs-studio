@@ -390,6 +390,105 @@ pub fn set_project_setting(conn: &Connection, key: &str, value: Option<&str>) ->
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInitialView {
+    pub position: [f64; 3],
+    pub target: [f64; 3],
+    pub up: [f64; 3],
+    pub fov: f64,
+    pub zoom: f64,
+    pub coord_mode: String,
+    pub flip_x180: bool,
+}
+
+impl ModelInitialView {
+    fn validate(&self) -> Result<(), String> {
+        let finite = self
+            .position
+            .iter()
+            .chain(&self.target)
+            .chain(&self.up)
+            .all(|v| v.is_finite());
+        let distance_sq: f64 = self
+            .position
+            .iter()
+            .zip(&self.target)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum();
+        let up_length_sq: f64 = self.up.iter().map(|v| v * v).sum();
+        if !finite
+            || !distance_sq.is_finite()
+            || distance_sq <= 1e-12
+            || !up_length_sq.is_finite()
+            || up_length_sq <= 1e-12
+            || !self.fov.is_finite()
+            || self.fov <= 0.0
+            || self.fov >= 180.0
+            || !self.zoom.is_finite()
+            || self.zoom <= 0.0
+            || !matches!(self.coord_mode.as_str(), "y-up" | "y-down" | "z-up")
+        {
+            return Err("初始视角包含无效的相机参数".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn model_initial_view_key(project_dir: &Path, model_path: &Path) -> Result<String, String> {
+    let project =
+        std::fs::canonicalize(project_dir).map_err(|e| format!("定位项目目录失败: {e}"))?;
+    let model = std::fs::canonicalize(model_path).map_err(|e| format!("定位模型文件失败: {e}"))?;
+    if !model.is_file() {
+        return Err("模型路径不是文件".to_string());
+    }
+    // Relative identifiers survive moving a project, including between platforms.
+    let id = match model.strip_prefix(project) {
+        Ok(relative) => format!(
+            "project:{}",
+            relative
+                .iter()
+                .map(|part| part.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        ),
+        Err(_) => format!("external:{}", model.to_string_lossy()),
+    };
+    Ok(format!("model_initial_view:{id}"))
+}
+
+pub fn load_model_initial_view(
+    project_dir: &Path,
+    model_path: &Path,
+) -> Result<Option<ModelInitialView>, String> {
+    let key = model_initial_view_key(project_dir, model_path)?;
+    let conn = open_project_db(project_dir)?;
+    get_project_setting(&conn, &key)
+        .map(|json| {
+            let view: ModelInitialView =
+                serde_json::from_str(&json).map_err(|e| format!("读取初始视角失败: {e}"))?;
+            view.validate()?;
+            Ok(view)
+        })
+        .transpose()
+}
+
+pub fn save_model_initial_view(
+    project_dir: &Path,
+    model_path: &Path,
+    view: Option<ModelInitialView>,
+) -> Result<(), String> {
+    let json = view
+        .map(|view| {
+            view.validate()?;
+            serde_json::to_string(&view).map_err(|e| format!("序列化初始视角失败: {e}"))
+        })
+        .transpose()?;
+    let key = model_initial_view_key(project_dir, model_path)?;
+    let conn = open_project_db(project_dir)?;
+    set_project_setting(&conn, &key, json.as_deref())
+}
+
 /// Lazily register pre-existing `reconstruction/colmap` as a legacy geometry run without moving files.
 /// Never auto-associates historical `model_versions` whose `geometry_run_id` is NULL.
 pub fn ensure_legacy_colmap_registered(project_dir: &Path) -> Result<(), String> {
@@ -1952,6 +2051,87 @@ pub fn get_mask_set(project_dir: &Path, mask_set_id: &str) -> Result<MaskSet, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_initial_view() -> ModelInitialView {
+        ModelInitialView {
+            position: [1.0, -1.5, 2.0],
+            target: [1.0, -1.5, 3.0],
+            up: [0.0, -1.0, 0.0],
+            fov: 55.0,
+            zoom: 1.2,
+            coord_mode: "y-down".to_string(),
+            flip_x180: true,
+        }
+    }
+
+    #[test]
+    fn model_initial_view_persists_per_model_and_survives_project_move() {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_initial_view_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join("original");
+        let relative = Path::new("models").join("room.ply");
+        std::fs::create_dir_all(project.join("models")).unwrap();
+        let model = project.join(&relative);
+        let other = project.join("models").join("other.ply");
+        std::fs::write(&model, b"ply").unwrap();
+        std::fs::write(&other, b"ply").unwrap();
+        assert_eq!(load_model_initial_view(&project, &model).unwrap(), None);
+        let view = sample_initial_view();
+        save_model_initial_view(&project, &model, Some(view.clone())).unwrap();
+        assert_eq!(
+            load_model_initial_view(&project, &model).unwrap(),
+            Some(view.clone())
+        );
+        assert_eq!(load_model_initial_view(&project, &other).unwrap(), None);
+
+        let moved = base.join("moved");
+        std::fs::rename(&project, &moved).unwrap();
+        let moved_model = moved.join(&relative);
+        assert_eq!(
+            load_model_initial_view(&moved, &moved_model).unwrap(),
+            Some(view)
+        );
+        let mut replacement = sample_initial_view();
+        replacement.position = [4.0, -2.0, 1.0];
+        save_model_initial_view(&moved, &moved_model, Some(replacement.clone())).unwrap();
+        assert_eq!(
+            load_model_initial_view(&moved, &moved_model).unwrap(),
+            Some(replacement)
+        );
+        save_model_initial_view(&moved, &moved_model, None).unwrap();
+        assert_eq!(load_model_initial_view(&moved, &moved_model).unwrap(), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn model_initial_view_rejects_invalid_camera_parameters() {
+        let valid = sample_initial_view();
+        assert!(valid.validate().is_ok());
+        let mut view = valid.clone();
+        view.position = view.target;
+        assert!(view.validate().is_err());
+        view = valid.clone();
+        view.up = [0.0; 3];
+        assert!(view.validate().is_err());
+        view = valid.clone();
+        view.position[0] = f64::NAN;
+        assert!(view.validate().is_err());
+        view = valid.clone();
+        view.fov = 180.0;
+        assert!(view.validate().is_err());
+        view = valid.clone();
+        view.zoom = 0.0;
+        assert!(view.validate().is_err());
+        view = valid;
+        view.coord_mode = "unknown".to_string();
+        assert!(view.validate().is_err());
+    }
 
     #[test]
     fn test_db_migration_idempotent_and_legacy_registration() {

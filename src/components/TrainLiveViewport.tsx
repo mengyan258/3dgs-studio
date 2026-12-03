@@ -20,8 +20,10 @@ import {
   TrainSnapshotPayload,
 } from "../types";
 import {
-  attachWalkthroughControls,
+  attachFirstPersonControls,
   CoordMode,
+  createSplatViewer,
+  disposeSplatViewer,
   frameViewerToBounds,
   getCameraUpVec,
   getInitCameraPos,
@@ -326,7 +328,6 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     let disposed = false;
     let detachWalk: (() => void) | null = null;
     const container = plyContainerRef.current;
-    container.innerHTML = "";
 
     const threeScene = new THREE.Scene();
     threeScene.background = new THREE.Color("#0b0f17");
@@ -357,17 +358,17 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       threeScene.add(refGroup);
     }
 
-    const viewer = new GaussianSplats3D.Viewer({
-      rootElement: container,
+    const viewer = createSplatViewer(container, {
       threeScene,
       cameraUp: getCameraUpVec(coordMode),
       initialCameraPosition: getInitCameraPos(coordMode),
       initialCameraLookAt: [0, 0, 0],
       sharedMemoryForWorkers: false,
       selfDrivenMode: true,
-      useBuiltInControls: true,
+      useBuiltInControls: false,
     });
     plyViewerRef.current = viewer;
+    detachWalk = attachFirstPersonControls(viewer);
 
     if (!activePlyPath) {
       viewer.start();
@@ -399,12 +400,11 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           v.controls.update();
         }
       }
-      detachWalk = attachWalkthroughControls(viewer, () => disposed);
       return () => {
         disposed = true;
         if (detachWalk) detachWalk();
         try {
-          Promise.resolve(viewer.dispose()).catch(() => {});
+          disposeSplatViewer(viewer);
         } catch {
           // ignore
         }
@@ -438,7 +438,6 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
               frameViewerToBounds(viewer, boundsRef.current, coordMode, flipX180, "iso");
             }
             setLoadingPly(false);
-            detachWalk = attachWalkthroughControls(viewer, () => disposed);
           }
         })
         .catch((err: unknown) => {
@@ -459,7 +458,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       if (detachWalk) detachWalk();
       if (plyViewerRef.current) {
         try {
-          Promise.resolve(plyViewerRef.current.dispose()).catch(() => {});
+          disposeSplatViewer(plyViewerRef.current);
         } catch {
           // ignore
         }

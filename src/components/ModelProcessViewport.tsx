@@ -30,17 +30,23 @@ import {
   ProcessPlyResult,
 } from "../types";
 import {
-  attachWalkthroughControls,
+  attachFirstPersonControls,
   CoordMode,
+  createSplatViewer,
+  disposeSplatViewer,
   formatBytes,
   frameViewerToBounds,
   getCameraUpVec,
   getInitCameraPos,
   inferSceneFormat,
+  initializeModelView,
 } from "../utils/splatViewerUtils";
+import { useModelInitialView } from "../utils/useModelInitialView";
+import { InitialViewControls } from "./InitialViewControls";
 import { ProcessTab } from "../utils/hashRouter";
 
 interface ModelProcessViewportProps {
+  projectDir: string;
   staticPort: number | null;
   activeModelPath: string;
   activeTab: ProcessTab;
@@ -104,6 +110,7 @@ function snapshotsEqual(a: EditorSnapshot, b: EditorSnapshot): boolean {
 }
 
 export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
+  projectDir,
   staticPort,
   activeModelPath,
   activeTab,
@@ -118,13 +125,16 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
   const boxHelperRef = useRef<THREE.Box3Helper | null>(null);
   const statsRef = useRef<PlyStats | null>(null);
   const hasFramedRef = useRef(false);
+  const viewerReadyRef = useRef(false);
 
   const [stats, setStats] = useState<PlyStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
   const [loadingModel, setLoadingModel] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
-  const [coordMode, setCoordMode] = useState<CoordMode>("y-down");
-  const [flipX180, setFlipX180] = useState(false);
+  const initialViewController = useModelInitialView(projectDir, activeModelPath, onSystemLog);
+  const {
+    coordMode, setCoordMode, flipX180, setFlipX180, initialViewRef, ready: initialViewReady,
+  } = initialViewController;
   const [reloadNonce, setReloadNonce] = useState(0);
 
   // Unified In-Memory Editor State + Undo/Redo History
@@ -227,7 +237,10 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
 
   // Analyze PLY stats whenever model path or reloadNonce changes
   useEffect(() => {
+    let cancelled = false;
     hasFramedRef.current = false;
+    setStats(null);
+    statsRef.current = null;
     setSelectionSteps([]);
     setSelectedCount(0);
     setPreviewKeptCount(null);
@@ -235,8 +248,7 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
     origMaxScalesRef.current = null;
 
     if (!activeModelPath || !isPly) {
-      setStats(null);
-      statsRef.current = null;
+      setLoadingStats(false);
       const empty = makeInitialEditorState(null);
       baselineRef.current = empty;
       setEditor(empty);
@@ -248,6 +260,7 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
     setLoadingStats(true);
     invoke<PlyStats>("get_ply_stats", { path: activeModelPath })
       .then((s) => {
+        if (cancelled) return;
         setStats(s);
         statsRef.current = s;
         const init = makeInitialEditorState(s);
@@ -255,31 +268,29 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
         setEditor(init);
         setUndoStack([]);
         setRedoStack([]);
-        if (!hasFramedRef.current && viewerRef.current) {
-          hasFramedRef.current = true;
-          frameViewerToBounds(viewerRef.current, s, coordMode, flipX180, "iso");
-        }
       })
       .catch((err) => {
-        onSystemLog(`[Process] 读取模型统计信息失败: ${String(err)}`);
+        if (!cancelled) onSystemLog(`[Process] 读取模型统计信息失败: ${String(err)}`);
       })
-      .finally(() => setLoadingStats(false));
+      .finally(() => { if (!cancelled) setLoadingStats(false); });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeModelPath, isPly, reloadNonce, onSystemLog]);
 
   // Mount Viewer with dynamicScene=true and alphaThreshold=0 so all in-memory filters preview accurately
   useEffect(() => {
-    if (!activeModelPath || !staticPort || !containerRef.current) {
+    if (!activeModelPath || !staticPort || !containerRef.current || !initialViewReady) {
       return;
     }
 
     let disposed = false;
     let detachWalk: (() => void) | null = null;
+    viewerReadyRef.current = false;
+    hasFramedRef.current = false;
     setLoadingModel(true);
     setViewerError(null);
 
     const container = containerRef.current;
-    container.innerHTML = "";
 
     const threeScene = new THREE.Scene();
     threeScene.background = new THREE.Color("#0b0f17");
@@ -303,18 +314,20 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
     cropGroup.add(helper);
     boxHelperRef.current = helper;
 
-    const viewer = new GaussianSplats3D.Viewer({
-      rootElement: container,
+    const saved = initialViewRef.current;
+    const initial = saved?.coordMode === coordMode && saved.flipX180 === flipX180 ? saved : null;
+    const viewer = createSplatViewer(container, {
       threeScene,
       dynamicScene: true,
-      cameraUp: getCameraUpVec(coordMode),
-      initialCameraPosition: getInitCameraPos(coordMode),
-      initialCameraLookAt: [0, 0, 0],
+      cameraUp: initial?.up ?? getCameraUpVec(coordMode),
+      initialCameraPosition: initial?.position ?? getInitCameraPos(coordMode),
+      initialCameraLookAt: initial?.target ?? [0, 0, 0],
       sharedMemoryForWorkers: false,
       selfDrivenMode: true,
-      useBuiltInControls: true,
+      useBuiltInControls: false,
     });
     viewerRef.current = viewer;
+    detachWalk = attachFirstPersonControls(viewer);
 
     const url = `http://127.0.0.1:${staticPort}/file?path=${encodeURIComponent(
       activeModelPath
@@ -331,12 +344,11 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
         .then(() => {
           if (!disposed) {
             viewer.start();
-            if (statsRef.current) {
-              hasFramedRef.current = true;
-              frameViewerToBounds(viewer, statsRef.current, coordMode, flipX180, "iso");
-            }
+            viewerReadyRef.current = true;
+            hasFramedRef.current = initializeModelView(
+              viewer, statsRef.current, coordMode, flipX180, initialViewRef.current
+            );
             setLoadingModel(false);
-            detachWalk = attachWalkthroughControls(viewer, () => disposed);
           }
         })
         .catch((err: unknown) => {
@@ -358,6 +370,7 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
 
     return () => {
       disposed = true;
+      viewerReadyRef.current = false;
       if (detachWalk) detachWalk();
       origColorsRef.current = null;
       origMaxScalesRef.current = null;
@@ -365,16 +378,23 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
       cropGroupRef.current = null;
       if (viewerRef.current) {
         try {
-          viewerRef.current.dispose();
+          disposeSplatViewer(viewerRef.current);
         } catch {
           // ignore
         }
         viewerRef.current = null;
       }
-      container.innerHTML = "";
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeModelPath, staticPort, coordMode, flipX180, reloadNonce]);
+  }, [activeModelPath, staticPort, coordMode, flipX180, reloadNonce, initialViewReady]);
+
+  useEffect(() => {
+    if (viewerReadyRef.current && !hasFramedRef.current && stats) {
+      hasFramedRef.current = initializeModelView(
+        viewerRef.current, stats, coordMode, flipX180, initialViewRef.current
+      );
+    }
+  }, [stats, loadingModel, coordMode, flipX180, initialViewRef]);
 
   // Sync live crop box + live spatial transform on both SplatScene and Box3Helper
   useEffect(() => {
@@ -452,7 +472,7 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
     [selectionSteps, commitEdit]
   );
 
-  // Toggle OrbitControls when entering/exiting marquee selection mode
+  // Suspend navigation while dragging a selection rectangle.
   useEffect(() => {
     const v = viewerRef.current as unknown as {
       controls?: { enabled: boolean };
@@ -992,6 +1012,11 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
           >
             <RotateCcw size={14} /> 重置视角
           </button>
+          <InitialViewControls
+            controller={initialViewController}
+            viewerRef={viewerRef}
+            disabled={!activeModelPath || loadingModel || !!viewerError}
+          />
           <select
             className="coord-select"
             value={coordMode}
@@ -1110,6 +1135,8 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
                   {isDirty ? (
                     <strong style={{ color: "#fbbf24" }}>● 内存中有未保存修改 · </strong>
                   ) : null}
+                  <strong>第一人称</strong>：拖拽原地转头 · 滚轮前后移动 · <strong>W/A/S/D</strong> 行走 ·{" "}
+                  <strong>Q/E</strong> 升降 · <strong>Shift</strong> 加速 ·{" "}
                   按 <strong>M</strong> 框选 ·{" "}
                   {selectedCount > 0 ? (
                     <>
@@ -1129,7 +1156,7 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
               </button>
             </div>
           )}
-          {loadingModel && (
+          {activeModelPath && (loadingModel || !initialViewReady) && (
             <div className="empty-overlay">
               <p>正在加载可编辑三维模型...</p>
             </div>

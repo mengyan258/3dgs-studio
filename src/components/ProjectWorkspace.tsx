@@ -2265,6 +2265,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   }
                 >
                   <SceneViewport
+                    projectDir={project.summary.projectDir}
                     isTraining={runningStage === "train"}
                     exportDir={
                       project.modelVersions[0]?.runDir
@@ -2324,6 +2325,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   }
                 >
                   <ModelProcessViewport
+                    projectDir={project.summary.projectDir}
                     staticPort={staticPort}
                     activeModelPath={resolvedModelPath}
                     activeTab={processTab}

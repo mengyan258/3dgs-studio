@@ -35,6 +35,7 @@ declare module "@mkkellogg/gaussian-splats-3d" {
       }
     ): Promise<void>;
     start(): void;
-    dispose(): void;
+    stop(): void;
+    dispose(): Promise<void>;
   }
 }

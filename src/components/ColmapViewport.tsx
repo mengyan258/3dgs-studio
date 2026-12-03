@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { FirstPersonControls } from "../utils/firstPersonControls";
 import {
   Camera,
   CheckCircle2,
@@ -36,7 +36,7 @@ export const ColmapViewport: React.FC<Props> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
-  const controlsRef = useRef<OrbitControls | null>(null);
+  const controlsRef = useRef<FirstPersonControls | null>(null);
   const worldGroupRef = useRef<THREE.Group | null>(null);
   const pointsObjRef = useRef<THREE.Points | null>(null);
   const frustumsObjRef = useRef<THREE.LineSegments | null>(null);
@@ -76,10 +76,7 @@ export const ColmapViewport: React.FC<Props> = ({
     renderer.setSize(width, height);
     container.appendChild(renderer.domElement);
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-    controls.screenSpacePanning = true;
+    const controls = new FirstPersonControls(camera, renderer.domElement);
 
     const grid = new THREE.GridHelper(20, 20, 0x1e293b, 0x141c2b);
     scene.add(grid);
@@ -118,6 +115,8 @@ export const ColmapViewport: React.FC<Props> = ({
       cancelAnimationFrame(rafId);
       ro.disconnect();
       controls.dispose();
+      controlsRef.current = null;
+      cameraRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -334,6 +333,7 @@ export const ColmapViewport: React.FC<Props> = ({
 
   const handleResetView = () => {
     if (!cameraRef.current || !controlsRef.current) return;
+    controlsRef.current.stop();
     const c = lastCentroidRef.current;
     const r = lastRadiusRef.current;
     controlsRef.current.target.copy(c);
@@ -362,6 +362,12 @@ export const ColmapViewport: React.FC<Props> = ({
   return (
     <div className="colmap-viewport-root">
       <div ref={containerRef} className="colmap-canvas-host" />
+      {snapshot && !isRunning && (
+        <div className="nav-hint">
+          <strong>第一人称</strong>：拖拽原地转头 · 滚轮前后移动 · 点击画布后 <strong>W/A/S/D</strong> 行走 ·{" "}
+          <strong>Q/E</strong> 升降 · <strong>Shift</strong> 加速
+        </div>
+      )}
 
       {/* Top-Left Quality Check Card */}
       {snapshot && (
