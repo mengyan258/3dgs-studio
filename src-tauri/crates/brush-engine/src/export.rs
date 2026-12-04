@@ -85,10 +85,6 @@ pub async fn export_splats_to_ply_atomic(
         )));
     }
 
-    if target_ply_path.exists() {
-        let _ = tokio::fs::remove_file(target_ply_path).await;
-    }
-
     if let Err(e) = tokio::fs::rename(&tmp_path, target_ply_path).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(EngineError::ExportFailed(format!(

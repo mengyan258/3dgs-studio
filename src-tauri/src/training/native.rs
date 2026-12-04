@@ -229,6 +229,7 @@ impl NativeTrainingCoordinator {
             "datasetSummary": workspace.dataset_summary_val,
             "buildInfo": build_info,
             "resumeMode": resume_config.as_ref().map(|_| "ply-warm-start"),
+            "resolvedBrushConfig": resume_config,
         });
 
         if let Err(err) = write_train_config_files(
@@ -236,8 +237,12 @@ impl NativeTrainingCoordinator {
             Some(&workspace.model_dir),
             &initial_train_cfg,
         ) {
-            let _ = std::fs::remove_dir_all(&workspace.model_dir);
-            let _ = std::fs::remove_dir_all(&workspace.run_dir);
+            if resume_config.is_none() {
+                let _ = std::fs::remove_dir_all(&workspace.model_dir);
+                let _ = std::fs::remove_dir_all(&workspace.run_dir);
+            } else {
+                remove_resume_input(&workspace.model_dir);
+            }
             pm.release_slot_if_matching("train", Some(&workspace.version_id))
                 .await;
             return Err(err);
@@ -289,6 +294,9 @@ impl NativeTrainingCoordinator {
             Ok(snap) => snap,
             Err(err) => {
                 *self.inner.meta.lock().unwrap() = None;
+                if start_iter > 0 {
+                    remove_resume_input(&workspace.model_dir);
+                }
                 let _ = patch_train_config_files(
                     &workspace.run_dir,
                     Some(&workspace.model_dir),
@@ -306,7 +314,7 @@ impl NativeTrainingCoordinator {
         if start_iter > 0 {
             let _ = app.emit("process-log", ProcessLogPayload {
                 stage: "train".into(), stream: "system".into(),
-                line: format!("[Studio] 从第 {start_iter} 步 PLY 检查点继续到 {} 步；已保留高斯参数，Adam 动量与随机状态重新初始化，原检查点保持不变", req.max_iterations),
+                line: format!("[Studio] 从第 {start_iter} 步继续到 {} 步；沿用模型版本和高斯参数，重新初始化 Adam 动量与随机状态", req.max_iterations),
             });
         }
 
@@ -586,6 +594,9 @@ impl NativeTrainingCoordinator {
                             return;
                         };
 
+                        if meta.requested_params["resumeCheckpoint"].is_object() {
+                            remove_resume_input(&meta.model_dir);
+                        }
                         let commit_res = self.perform_final_commit(&meta, &state).await;
                         match commit_res {
                             Ok((ply_bytes, ply_sha256, vertex_count, cleaned_ckpt_bytes)) => {
@@ -699,6 +710,9 @@ impl NativeTrainingCoordinator {
                     EngineStatus::Cancelled | EngineStatus::Failed => {
                         let meta_opt = self.inner.meta.lock().unwrap().clone();
                         if let Some(meta) = meta_opt.filter(|m| m.session_id == state.session_id) {
+                            if meta.requested_params["resumeCheckpoint"].is_object() {
+                                remove_resume_input(&meta.model_dir);
+                            }
                             let status_val = dto.status.clone();
                             let msg_val = dto.message.clone();
                             let stage_val = dto.error_stage.clone();
@@ -1052,6 +1066,15 @@ fn dir_size_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+fn remove_resume_input(model_dir: &Path) {
+    let path = model_dir.join("input-dataset").join("init.ply");
+    if let Err(error) = std::fs::remove_file(&path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("Could not remove temporary resume input {}: {error}", path.display());
+        }
+    }
 }
 
 /// Best-effort removal of intermediate `checkpoints/` after the final PLY is validated and committed.

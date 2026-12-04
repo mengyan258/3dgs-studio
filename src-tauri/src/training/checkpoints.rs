@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 use super::dataset::{read_train_config_map, PreparedTrainingWorkspace};
 use super::types::{TrainingCheckpointDto, TrainingCheckpointRef};
 use crate::ply_processor::{parse_ply_header, PlyFormat};
-use crate::project_store::allocate_next_training_version;
 
 fn numbered_name(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
     let number = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
@@ -25,10 +24,28 @@ fn checkpoint_path(project: &Path, selection: &TrainingCheckpointRef) -> Result<
         .join("training")
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let path = training
-        .join(&selection.run_id)
+    let run = training.join(&selection.run_id);
+    let file = run
         .join("checkpoints")
-        .join(&selection.file_name)
+        .join(&selection.file_name);
+    if !file.exists() {
+        let config = read_train_config_map(&run)?;
+        let step = numbered_name(&selection.file_name, "export_", ".ply").unwrap();
+        if config.get("status").and_then(Value::as_str) == Some("completed")
+            && config.get("totalSteps").and_then(Value::as_u64) == Some(u64::from(step))
+        {
+            let version = config.get("versionId").and_then(Value::as_str)
+                .filter(|name| numbered_name(name, "version_", "").is_some())
+                .ok_or("原模型版本名称无效")?;
+            let models = project.join("models").canonicalize().map_err(|e| e.to_string())?;
+            let path = models.join(version).join("point_cloud.ply")
+                .canonicalize().map_err(|e| e.to_string())?;
+            if path.starts_with(&models) {
+                return Ok(path);
+            }
+        }
+    }
+    let path = file
         .canonicalize()
         .map_err(|e| format!("检查点不存在: {e}"))?;
     if !path.starts_with(&training) {
@@ -59,6 +76,18 @@ fn inspect_checkpoint(path: &Path) -> Result<(u64, u64), String> {
     Ok((header.vertex_count as u64, header.file_size_bytes))
 }
 
+fn stage_resume_ply(source: &Path, target: &Path) -> Result<(), String> {
+    let staging = target.with_extension("resume-tmp");
+    if staging.exists() {
+        std::fs::remove_file(&staging).map_err(|e| e.to_string())?;
+    }
+    let result = std::fs::hard_link(source, &staging)
+        .or_else(|_| std::fs::copy(source, &staging).map(|_| ()))
+        .and_then(|_| std::fs::rename(&staging, target));
+    let _ = std::fs::remove_file(&staging);
+    result.map_err(|error| error.to_string())
+}
+
 pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpointDto>, String> {
     let mut checkpoints = Vec::new();
     let training = project.join("training");
@@ -85,11 +114,19 @@ pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpoin
         else {
             continue;
         };
-        let Ok(files) = std::fs::read_dir(entry.path().join("checkpoints")) else {
+        if config.get("resolvedBrushConfig").and_then(|value| value["lod-levels"].as_u64()).unwrap_or(0) != 0 {
             continue;
-        };
-        for file in files.flatten() {
-            let file_name = file.file_name().to_string_lossy().into_owned();
+        }
+        let mut files: Vec<_> = std::fs::read_dir(entry.path().join("checkpoints"))
+            .into_iter().flatten().flatten()
+            .map(|file| file.file_name().to_string_lossy().into_owned())
+            .collect();
+        if config.get("status").and_then(Value::as_str) == Some("completed") {
+            if let Some(step) = config.get("totalSteps").and_then(Value::as_u64) {
+                files.push(format!("export_{step}.ply"));
+            }
+        }
+        for file_name in files {
             let Some(iteration) = numbered_name(&file_name, "export_", ".ply") else {
                 continue;
             };
@@ -121,28 +158,10 @@ pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpoin
             });
         }
     }
-    checkpoints.sort_by(|a, b| b.run_id.cmp(&a.run_id).then(b.iteration.cmp(&a.iteration)));
+    checkpoints.sort_by_key(|item| std::cmp::Reverse((
+        numbered_name(&item.run_id, "run_", "").unwrap_or_default(), item.iteration,
+    )));
     Ok(checkpoints)
-}
-
-// Copy the frozen input, never the project's current geometry/mask selection.
-// Refuse links so a malformed snapshot cannot escape its original directory.
-fn copy_snapshot(source: &Path, target: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
-            return Err("训练输入快照包含不支持的符号链接".into());
-        }
-        let dest = target.join(entry.file_name());
-        if kind.is_dir() {
-            copy_snapshot(&entry.path(), &dest)?;
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), dest).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 pub fn prepare_checkpoint_resume(
@@ -233,40 +252,37 @@ pub fn prepare_checkpoint_resume(
     if let Some(limit) = max_splats {
         resolved["max-splats"] = json!(limit);
     }
-    let (version_id, version_name, new_run, model_dir) = allocate_next_training_version(project)?;
-    let input_dataset_dir = model_dir.join("input-dataset");
-    let prepared = (|| {
-        copy_snapshot(&source, &input_dataset_dir)?;
-        // init.ply takes precedence over the frozen SfM point cloud in Brush.
-        std::fs::copy(&checkpoint, input_dataset_dir.join("init.ply"))
-            .map_err(|e| e.to_string())?;
-        summary["inputDatasetDir"] = json!(input_dataset_dir);
-        summary["resumedFrom"] = json!({"runId": selection.run_id, "checkpoint": selection.file_name,
-            "iteration": iteration, "mode": "ply-warm-start"});
-        Ok((
-            PreparedTrainingWorkspace {
-                project_dir: project.to_path_buf(),
-                version_id,
-                version_name,
-                run_dir: new_run.clone(),
-                model_dir: model_dir.clone(),
-                ply_path: model_dir.join("point_cloud.ply"),
-                input_dataset_dir,
-                geometry_run_id,
-                geometry_engine,
-                mask_set_id,
-                dataset_summary_json: serde_json::to_string(&summary).ok(),
-                dataset_summary_val: summary,
-            },
-            resolved,
-            iteration,
-        ))
-    })();
-    if prepared.is_err() {
-        let _ = std::fs::remove_dir_all(&model_dir);
-        let _ = std::fs::remove_dir_all(&new_run);
+    let version_name = config.get("versionName").and_then(Value::as_str).unwrap_or(version_id).to_owned();
+    let model_dir = models.join(version_id);
+    let input_dataset_dir = source;
+    let checkpoint_dir = run_dir.join("checkpoints");
+    let retained = checkpoint_dir.join(&selection.file_name);
+    if !retained.exists() {
+        std::fs::create_dir_all(&checkpoint_dir).map_err(|e| e.to_string())?;
+        stage_resume_ply(&checkpoint, &retained)?;
     }
-    prepared
+    stage_resume_ply(&retained, &input_dataset_dir.join("init.ply"))?;
+    summary["inputDatasetDir"] = json!(input_dataset_dir);
+    summary["resumedFrom"] = json!({"runId": selection.run_id, "checkpoint": selection.file_name,
+        "iteration": iteration, "mode": "ply-warm-start"});
+    Ok((
+        PreparedTrainingWorkspace {
+            project_dir: project.to_path_buf(),
+            version_id: version_id.to_owned(),
+            version_name,
+            run_dir,
+            ply_path: model_dir.join("point_cloud.ply"),
+            model_dir,
+            input_dataset_dir,
+            geometry_run_id,
+            geometry_engine,
+            mask_set_id,
+            dataset_summary_json: serde_json::to_string(&summary).ok(),
+            dataset_summary_val: summary,
+        },
+        resolved,
+        iteration,
+    ))
 }
 
 #[cfg(test)]
@@ -342,6 +358,28 @@ mod tests {
     }
 
     #[test]
+    fn completed_model_can_continue_in_place_without_a_checkpoint() {
+        let f = fixture();
+        let run = f.0.join("training/run_003");
+        let model = f.0.join("models/version_003/point_cloud.ply");
+        std::fs::rename(run.join("checkpoints/export_10000.ply"), &model).unwrap();
+        std::fs::remove_dir_all(run.join("checkpoints")).unwrap();
+        let config_path = run.join("train_config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        config["status"] = json!("completed");
+        config["totalSteps"] = json!(10000);
+        std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let list = list_training_checkpoints(&f.0).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].iteration, 10000);
+        let (workspace, _, start) = prepare_checkpoint_resume(&f.0, &selection(), 11000, None).unwrap();
+        assert_eq!(start, 10000);
+        assert_eq!(workspace.ply_path, model.canonicalize().unwrap());
+        assert!(run.join("checkpoints/export_10000.ply").is_file());
+    }
+
+    #[test]
     fn checkpoint_resume_preserves_source_and_uses_frozen_inputs() {
         let f = fixture();
         let original = f.0.join("training/run_003/checkpoints/export_10000.ply");
@@ -350,7 +388,8 @@ mod tests {
         std::fs::create_dir_all(f.0.join("training/run_001")).unwrap();
         let (ws, config, iter) = prepare_checkpoint_resume(&f.0, &selection(), 30000, Some(2)).unwrap();
         assert_eq!(iter, 10000);
-        assert_ne!(ws.run_dir, f.0.join("training/run_001"));
+        assert_eq!(ws.run_dir, f.0.join("training/run_003").canonicalize().unwrap());
+        assert_eq!(ws.version_id, "version_003");
         assert_eq!(ws.geometry_run_id, "old_geometry");
         assert_eq!(ws.mask_set_id.as_deref(), Some("old_masks"));
         assert_eq!(

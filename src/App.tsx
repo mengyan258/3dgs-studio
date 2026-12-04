@@ -538,7 +538,9 @@ export function App() {
 
           {runningStage && (
             <button className="danger-btn" onClick={handleStop}>
-              <Square size={14} /> 停止任务并释放显存
+              <Square size={14} /> {runningEngine === "brush-native" || liveNativeState.isTraining
+                ? "保存并停止训练"
+                : "停止任务并释放显存"}
             </button>
           )}
         </div>

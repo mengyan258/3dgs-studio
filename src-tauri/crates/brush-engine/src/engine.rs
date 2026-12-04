@@ -325,7 +325,7 @@ impl BrushEngine {
 
                 let emit_change = !matches!(active.snapshot.status, EngineStatus::Cancelling);
                 active.snapshot.status = EngineStatus::Cancelling;
-                active.snapshot.phase_label = "正在取消并释放显存...".to_string();
+                active.snapshot.phase_label = "正在保存训练进度...".to_string();
                 active.snapshot.message = reason.to_string();
                 let ev = if emit_change {
                     active.next_seq_string();
@@ -344,7 +344,7 @@ impl BrushEngine {
         };
 
         if let Some(ctrl) = control_notify {
-            ctrl.notify_waiters();
+            ctrl.notify_one();
         }
         if let Some(state) = event_snap {
             (self.inner.sink)(EngineEvent::StateChanged { state });
@@ -562,6 +562,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         },
     );
 
+    process.splat_view.enable_step_updates();
     let mut preview_cache = PreviewSampleCache::default();
     let mut done_training = false;
     let mut stream_err: Option<String> = None;
@@ -630,10 +631,56 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
     }
 
     if cancelled || is_cancel_requested(&inner, &sid) {
+        let step = process.splat_view.completed_step();
+        let saved = if step > req.start_iter {
+            let model = process.splat_view.latest();
+            let (units, up_axis) = {
+                let guard = inner.active.lock().unwrap();
+                let active = guard.as_ref().unwrap();
+                (active.units_per_meter, active.snapshot.metrics.up_axis)
+            };
+            match model {
+                Some(splats) => {
+                    let file = req.checkpoint_dir.join(format!("export_{step}.ply"));
+                    export_splats_to_ply_atomic(splats, up_axis, units, &file)
+                        .await
+                        .map(|_| Some(file))
+                }
+                None => Err(EngineError::ExportFailed("当前训练模型不可用".into())),
+            }
+        } else {
+            Ok(None)
+        };
         drop(process);
         preview_cache.clear();
         device.memory_cleanup();
-        finish_cancelled(&inner, &sid, "训练已取消并释放显存");
+        match saved {
+            Ok(Some(saved)) => {
+                if let Ok(entries) = std::fs::read_dir(&req.checkpoint_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let is_checkpoint = entry.file_name().to_str().is_some_and(|name| {
+                            name.strip_prefix("export_")
+                                .and_then(|name| name.strip_suffix(".ply"))
+                                .is_some_and(|step| step.parse::<u32>().is_ok())
+                        });
+                        if path != saved && is_checkpoint {
+                            if let Err(error) = std::fs::remove_file(&path) {
+                                log::warn!("Could not remove old checkpoint {}: {error}", path.display());
+                            }
+                        }
+                    }
+                }
+                if let Some(active) = inner.active.lock().unwrap().as_mut() {
+                    active.snapshot.metrics.iter = step;
+                    active.snapshot.metrics.percent =
+                        f64::from(step) / f64::from(active.snapshot.metrics.total_iters.max(1)) * 100.0;
+                }
+                finish_cancelled(&inner, &sid, &format!("已保存第 {step} 步，训练已停止"));
+            }
+            Ok(None) => finish_cancelled(&inner, &sid, "训练已停止"),
+            Err(error) => finish_with_error(&inner, &sid, "export", error.to_string()),
+        }
         return;
     }
 
@@ -1621,7 +1668,7 @@ mod tests {
         let mut request = TrainRequest {
             session_id: "checkpoint_source".into(), dataset_dir: dataset.clone(),
             checkpoint_dir: base.join("checkpoints"), output_ply_path: base.join("source.ply"),
-            max_iterations: 5, max_resolution: 32, max_splats: 100,
+            max_iterations: 500, max_resolution: 32, max_splats: 100,
             sh_degree: 0, eval_every: 100, eval_split_every: None, seed: Some(42),
             extra_args: String::new(), resume_config: None, start_iter: 0,
         };
@@ -1637,30 +1684,41 @@ mod tests {
                 loop {
                     match events.recv().await.expect("engine event stream") {
                         EngineEvent::ConfigResolved { resolved_config, .. } => config = Some(resolved_config),
-                        EngineEvent::StateChanged { state } if state.status.is_terminal() => break state,
+                        EngineEvent::StateChanged { state }
+                            if state.session_id == request.session_id && state.status.is_terminal() => break state,
                         EngineEvent::StateChanged { state } if state.status == EngineStatus::Running && run == 1 => {
-                            assert_eq!(state.metrics.iter, 5);
+                            assert_eq!(state.metrics.iter, request.start_iter);
                             assert_eq!(state.metrics.splat_count, 3);
                             saw_restored_state = true;
                         }
-                        EngineEvent::Progress { state } if run == 1 => assert!(state.metrics.iter > 5),
+                        EngineEvent::Progress { state } if run == 0 && state.metrics.iter >= 5 => {
+                            break engine.cancel(&request.session_id, "test stop").await.unwrap().state;
+                        }
+                        EngineEvent::Progress { state } if run == 1 => {
+                            assert!(state.metrics.iter > request.start_iter);
+                        }
                         _ => {}
                     }
                 }
             }).await.expect("training must not stall");
-            assert_eq!(terminal.status, EngineStatus::Completed, "{}", terminal.message);
-            assert_eq!(terminal.metrics.iter, if run == 0 { 5 } else { 10 });
-            if run == 1 { assert!(saw_restored_state); }
             if run == 0 {
-                std::fs::copy(&request.output_ply_path, dataset.join("init.ply")).unwrap();
+                assert_eq!(terminal.status, EngineStatus::Cancelled, "{}", terminal.message);
+                let step = terminal.metrics.iter;
+                assert!((5..request.max_iterations).contains(&step));
+                let checkpoint = request.checkpoint_dir.join(format!("export_{step}.ply"));
+                assert_eq!(std::fs::read_dir(&request.checkpoint_dir).unwrap().count(), 1);
+                std::fs::copy(checkpoint, dataset.join("init.ply")).unwrap();
                 request.session_id = "checkpoint_resumed".into();
                 request.output_ply_path = base.join("resumed.ply");
                 request.resume_config = config.clone();
-                request.start_iter = 5;
-                request.max_iterations = 10;
+                request.start_iter = step;
+                request.max_iterations = step + 5;
+            } else {
+                assert_eq!(terminal.status, EngineStatus::Completed, "{}", terminal.message);
+                assert_eq!(terminal.metrics.iter, request.max_iterations);
+                assert!(saw_restored_state);
             }
         }
-        assert!(base.join("source.ply").is_file());
         assert!(base.join("resumed.ply").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }

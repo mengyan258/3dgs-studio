@@ -108,6 +108,7 @@ pub fn build_train_stream_config(
     // Set path and invariant flags directly after CLI parsing so whitespace in paths is preserved
     // and host-baked mask polarity / rerun isolation cannot be overridden inadvertently.
     cfg.process_config.export_path = req.checkpoint_dir.to_string_lossy().to_string();
+    cfg.process_config.export_every = u32::MAX;
     cfg.load_config.invert_masks = false;
     cfg.rerun_config.rerun_enabled = false;
 

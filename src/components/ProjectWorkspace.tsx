@@ -246,17 +246,16 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [maxSplats, setMaxSplats] = useState(10000000);
   const [extraArgs, setExtraArgs] = useState("");
   const [trainingCheckpoints, setTrainingCheckpoints] = useState<TrainingCheckpoint[]>([]);
-  const [checkpointKey, setCheckpointKey] = useState("");
+  const [continueTraining, setContinueTraining] = useState(false);
   const [checkpointLoadError, setCheckpointLoadError] = useState<string | null>(null);
-  const resumeCheckpoint = trainingCheckpoints.find(
-    (checkpoint) => `${checkpoint.runId}/${checkpoint.fileName}` === checkpointKey
-  );
+  const latestCheckpoint = trainingCheckpoints[0];
+  const resumeCheckpoint = continueTraining ? latestCheckpoint : undefined;
 
   useEffect(() => {
     let cancelled = false;
     if (liveBrushState.isTraining) return;
     setTrainingCheckpoints([]);
-    setCheckpointKey("");
+    setContinueTraining(false);
     setCheckpointLoadError(null);
     if (activeModule !== "train") return;
     invoke<TrainingCheckpoint[]>("list_training_checkpoints", {
@@ -2083,36 +2082,33 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 <section className="config-card">
                   <div className="field-row">
                     <h3>05 · 3DGS 训练 (原版 Brush)</h3>
-                    <span className="tag-ok">{resumeCheckpoint ? "另存新版本" : `下一版本: V${project.modelVersions.length + 1}`}</span>
+                    {resumeCheckpoint && <span className="tag-ok">{resumeCheckpoint.versionName}</span>}
                   </div>
                   <p className="hub-desc">
                     {resumeCheckpoint
-                      ? "从检查点创建新版本，沿用原训练冻结的图片、Mask 和参数，保留原版本与检查点。"
+                      ? "继续使用原训练的图片、Mask 和参数，训练结果写回同一模型版本。"
                       : <>启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。</>}
                   </p>
 
                   <div className="field">
-                    <label>训练起点</label>
+                    <label>训练方式</label>
                     <select
-                      value={checkpointKey}
+                      value={continueTraining ? "continue" : "restart"}
                       disabled={!!runningStage || liveBrushState.isTraining}
                       onChange={(event) => {
-                        setCheckpointKey(event.target.value);
-                        const checkpoint = trainingCheckpoints.find(
-                          (item) => `${item.runId}/${item.fileName}` === event.target.value
-                        );
-                        if (checkpoint) {
-                          setMaxIterations(Math.max(checkpoint.totalIterations, checkpoint.iteration + 1));
-                          setMaxSplats(checkpoint.splatCount);
+                        const resume = event.target.value === "continue";
+                        setContinueTraining(resume);
+                        if (resume && latestCheckpoint) {
+                          setMaxIterations(Math.max(latestCheckpoint.totalIterations, latestCheckpoint.iteration + 1));
+                          setMaxSplats(latestCheckpoint.splatCount);
+                        } else {
+                          setMaxIterations(30000);
+                          setMaxSplats(10000000);
                         }
                       }}
                     >
-                      <option value="">从头训练（几何点云初始化）</option>
-                      {trainingCheckpoints.map((checkpoint) => (
-                        <option key={`${checkpoint.runId}/${checkpoint.fileName}`} value={`${checkpoint.runId}/${checkpoint.fileName}`}>
-                          继续 {checkpoint.versionName} · 第 {checkpoint.iteration.toLocaleString()} 步 · {checkpoint.splatCount.toLocaleString()} 高斯
-                        </option>
-                      ))}
+                      <option value="restart">重新训练</option>
+                      <option value="continue" disabled={!latestCheckpoint}>继续最近的模型</option>
                     </select>
                     {resumeCheckpoint && (
                       <p className="hub-desc">
@@ -2328,8 +2324,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     onClick={handleRunTrain}
                   >
                     <Cpu size={14} /> {resumeCheckpoint
-                      ? `从第 ${resumeCheckpoint.iteration.toLocaleString()} 步继续训练（新版本）`
-                      : `启动原生训练 (生成 V${project.modelVersions.length + 1})`}
+                      ? "继续训练"
+                      : "开始训练"}
                   </button>
                   {!project.summary.hasGeometry && (
                     <button
