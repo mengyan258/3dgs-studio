@@ -316,7 +316,7 @@ export function App() {
           refreshToolchain();
           probeAiEnv();
         }
-        if (s.status === "completed" && s.stage === "train" && s.outputArtifact) {
+        if ((s.status === "completed" || s.status === "cancelled") && s.stage === "train" && s.outputArtifact) {
           setActiveModelPath(s.outputArtifact);
         }
         if (curDir) {

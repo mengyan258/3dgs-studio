@@ -76,6 +76,8 @@ pub fn build_train_stream_config(
     tokens.extend([
         "--total-train-iters".to_string(),
         req.max_iterations.to_string(),
+        "--growth-stop-iter".to_string(),
+        req.max_iterations.to_string(),
         "--max-resolution".to_string(),
         req.max_resolution.to_string(),
         "--max-splats".to_string(),
@@ -100,6 +102,10 @@ pub fn build_train_stream_config(
     if req.resume_config.is_some() {
         cfg.process_config.start_iter = req.start_iter;
         cfg.load_config.subsample_points = None;
+        // A resumed model needs a fresh growth window, including runs that
+        // already passed the original growth-stop iteration.
+        cfg.train_config.growth_start_iter = req.start_iter;
+        cfg.train_config.growth_stop_iter = req.max_iterations;
     }
     if cfg.process_config.start_iter >= cfg.train_config.total_train_iters {
         return Err(EngineError::ConfigRejected("目标总步数必须大于恢复起始步数".into()));

@@ -898,6 +898,7 @@ pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String
         return Err(format!("项目目录不存在: {}", project_dir.display()));
     }
     ensure_project_subdirs(&project_dir)?;
+    deletion::recover_deletions(&project_dir)?;
     let _ = ensure_legacy_colmap_registered(&project_dir);
     let conn = open_project_db(&project_dir)?;
 
@@ -2519,3 +2520,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+mod deletion;
+pub use deletion::{delete_project_items, DeletionTarget};

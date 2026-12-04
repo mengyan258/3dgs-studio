@@ -144,6 +144,12 @@ impl NativeTrainingCoordinator {
         pm: &ProcessManager,
         mut req: NativeTrainStartRequest,
     ) -> Result<NativeTrainSessionDto, String> {
+        if req.max_splats == 0 {
+            req.max_splats = u32::MAX;
+        }
+        if req.resume_max_splats == Some(0) {
+            req.resume_max_splats = Some(u32::MAX);
+        }
         let seq_n = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("native_{}_{}", std::process::id(), seq_n);
 
@@ -713,6 +719,29 @@ impl NativeTrainingCoordinator {
                             if meta.requested_params["resumeCheckpoint"].is_object() {
                                 remove_resume_input(&meta.model_dir);
                             }
+                            let mut saved_model = None;
+                            let start = meta.requested_params["startIter"].as_u64().unwrap_or(0);
+                            if state.status == EngineStatus::Cancelled && u64::from(state.metrics.iter) > start {
+                                let _commit_guard = self.inner.commit_lock.lock().await;
+                                let source = meta.run_dir.join("checkpoints")
+                                    .join(format!("export_{}.ply", state.metrics.iter));
+                                let target = meta.ply_path.clone();
+                                let staged = tokio::task::spawn_blocking(move || {
+                                    super::checkpoints::stage_resume_ply(&source, &target)
+                                }).await.map_err(|error| error.to_string()).and_then(|result| result);
+                                let committed = match staged {
+                                    Ok(()) => self.perform_final_commit(&meta, &state).await.map(|_| ()),
+                                    Err(error) => Err(error),
+                                };
+                                match committed {
+                                    Ok(()) => saved_model = Some(meta.ply_path.to_string_lossy().to_string()),
+                                    Err(error) => {
+                                        dto.status = "failed".into();
+                                        dto.error_stage = Some("commit".into());
+                                        dto.message = format!("模型登记失败: {error}");
+                                    }
+                                }
+                            }
                             let status_val = dto.status.clone();
                             let msg_val = dto.message.clone();
                             let stage_val = dto.error_stage.clone();
@@ -747,7 +776,7 @@ impl NativeTrainingCoordinator {
                                         status: dto.status.clone(),
                                         exit_code: if dto.status == "failed" { Some(1) } else { None },
                                         message: dto.message.clone(),
-                                        output_artifact: None,
+                                        output_artifact: saved_model,
                                         project_dir: Some(
                                             meta.project_dir.to_string_lossy().to_string(),
                                         ),
@@ -858,7 +887,7 @@ impl NativeTrainingCoordinator {
         state: &EngineStateSnapshot,
     ) -> Result<(u64, String, u32, u64), String> {
         let meta_c = meta.clone();
-        let total_steps = u64::from(state.metrics.iter.max(state.metrics.total_iters));
+        let total_steps = u64::from(state.metrics.iter);
         let elapsed_secs = (state.metrics.elapsed_ms as f64) / 1000.0;
         let final_splats = state.metrics.splat_count;
         let final_sh = state.metrics.sh_degree;

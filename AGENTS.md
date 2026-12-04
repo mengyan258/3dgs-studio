@@ -6,14 +6,19 @@
 
 - **项目名称**：3DGS Studio (`nerfstudio-3dgs-studio`)
 - **架构栈**：Tauri 2 + React / TypeScript (`src/`) + Rust (`src-tauri/src/`)
-- **核心能力**：基于 Brush / COLMAP / 外部 AI 模型的 3D Gaussian Splatting 重建、掩码处理与 WebGPU/WASM 可视化。
+- **核心能力**：COLMAP 与 VGGT 几何重建、Mask 与 SAM 2 分割、原生 Brush 训练、高斯模型预览与导出。
 
 关键目录约定：
-- `src/`：前端 React + TypeScript + Brush WASM 视图层。
+- `src/` 包含 React / TypeScript 工作台与模型查看器。`src/brush/` 负责原生训练命令、二进制预览协议与 WebGPU 实时渲染。
 - `src-tauri/src/`：Rust 核心后端（进程调度、环境探测、COLMAP/PLY 解析、掩码、静态服务、SQLite 项目存储等）。
+- `src-tauri/src/training/` 负责 Tauri 训练协调、冻结训练输入、续训快照和模型登记。
+- `src-tauri/crates/brush-engine/` 是默认随应用编译的原生 Rust 训练引擎，负责 GPU 训练、生命周期控制、预览和 PLY 写出。
+- `src-tauri/vendor/brush/` 和 `src-tauri/vendor/cubecl/` 提供仓库内的第三方源码，含本地集成调整。
 - `src-tauri/python/`：必须通过 Python 调用的 AI 适配器脚本与依赖清单（如 `vggt_adapter.py`、`sam2_adapter.py`、`requirements-ai.txt`）。
 - `src-tauri/tools/`：**工具区**，统一存放所有需随应用一起发布或分离打包的外部工具二进制、独立可迁移 Python 运行时及预置模型权重（Git 已忽略大型二进制，仅保留 `README.txt`）。
-- `scripts/`：发布与打包脚本。
+- `scripts/package_release.ps1` 用于 Windows Core 与 AI-Pack 分拆打包。
+
+修改训练生命周期时，使用现有的前端桥接、Tauri 协调层和 Rust 引擎。主动停止应在已完成步的边界保存 PLY，成功写入后再清理本次运行的旧快照。续训读取最近可恢复的模型与步数，沿用冻结输入和模型版本。当前 PLY 续训会重新初始化 Adam 动量与随机状态，LOD 训练暂不支持续训。
 
 ---
 
@@ -27,15 +32,15 @@
 3. 打包脚本与文档中新增平台逻辑时，不得假定用户环境仅限某单一 OS。
 
 ### 原则二：能用 Rust 写的就用 Rust 写
-1. **Rust 优先**：数据解析（PLY、COLMAP）、图像/掩码处理、HTTP 静态服务、本地存储、文件校验与解压、进程生命周期管理等逻辑，凡是能用 Rust 原生实现的，一律在 `src-tauri/src/` 中用 Rust 实现。
+1. **Rust 优先**。数据解析（PLY、COLMAP）、图像/掩码处理、HTTP 静态服务、本地存储、文件校验与解压、外部进程管理等能力放在 `src-tauri/src/`，原生 GPU 训练逻辑放在 `src-tauri/crates/brush-engine/`。
 2. **禁止滥用外部脚本**：不要为了图省事而新增 Node.js、Shell 或 Python 脚本去处理原本 Rust 可以直接完成的文件操作、格式转换或系统探测。
-3. **控制依赖边界**：新增 Rust crate 前优先查看 `src-tauri/Cargo.toml` 是否已有同类能力（如 `image`、`zip`、`sha2`、`rusqlite`、`axum`、`tokio`），避免重复引入功能重叠的依赖。
+3. **控制依赖边界**。新增 Rust crate 前先查看对应模块的 `Cargo.toml` 和现有实现，复用 `image`、`sha2`、`rusqlite`、`axum`、`tokio` 等已有能力。
 
 ### 原则三：外部工具与 Python 依赖集中放入工具区
 1. **严格限制 Python 使用范围**：仅当功能**必须**依赖外部重型 Python / CUDA 生态（例如 PyTorch、VGGT、SAM2、pycolmap 等无成熟 Rust 替代的 AI 推理能力）时，才允许使用 Python。
 2. **统一放在工具区，禁止依赖宿主机全局环境**：
    - 外部可执行文件与离线运行时必须统一归置到 **`src-tauri/tools/`**：
-     - `src-tauri/tools/brush/`（Brush 可执行文件）
+     - `src-tauri/tools/brush/`（可选的外部 Brush 可执行文件，默认训练使用内嵌引擎）
      - `src-tauri/tools/colmap/`（COLMAP 可执行文件与动态库）
      - `src-tauri/tools/ffmpeg/`（FFmpeg 可执行文件）
      - `src-tauri/tools/ai_python/`（独立可迁移 Python 运行时及相关依赖）
@@ -49,7 +54,7 @@
    - `src-tauri/tauri.conf.json` 默认仅打包 `python` 等轻量资源，避免日常 `pnpm tauri dev` 与 `cargo test` 反复镜像复制十余 GB 的工具与模型权重。
    - 通过 `pnpm tauri:build:full`（加载 `src-tauri/tauri.bundle.conf.json`）将 `tools` 与 `python` 一并打包。
 2. **大体积 AI 运行时与权重的分拆发布**：
-   - 当 `src-tauri/tools/` 中的 PyTorch CUDA 与模型权重超过单文件安装包上限（例如 Windows NSIS 的 2 GB 限制）时，应采用 **Core 主程序 + 独立 AI 资源包（AI-Pack）** 或支持多卷/外置分发的打包方案（参考 `scripts/package_release.ps1`）。
+   - 当 PyTorch CUDA 与模型权重超过单文件安装包上限时，应采用 **Core 主程序 + 独立 AI 资源包（AI-Pack）** 或外置分发。现有分拆脚本面向 Windows，使用 PowerShell、robocopy 和 tar。macOS 与 Linux 使用 Tauri 构建并分别准备匹配平台的工具与 AI 资源。
    - 新增任何外部依赖或模型文件时，必须同步考虑其体积控制、校验清单（manifest / SHA-256）以及打包脚本中的裁剪与归档规则。
 
 ---

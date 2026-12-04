@@ -1535,11 +1535,13 @@ select:focus {
 }
 
 .help-tip-popover {
-  position: absolute;
-  top: 20px;
-  left: 0;
+  position: fixed;
   z-index: 60;
+  box-sizing: border-box;
   width: 270px;
+  max-width: calc(100vw - 16px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   background: #1e293b;
   border: 1px solid #475569;
   border-radius: 8px;

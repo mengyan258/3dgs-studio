@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, X, ZoomIn } from "lucide-react";
+import { Check, Trash2, X, ZoomIn } from "lucide-react";
 import { MediaItem, RegistrationStatus } from "../types";
 import { registrationLabels } from "../hooks/useGeometryRegistration";
 
@@ -12,6 +12,8 @@ interface VirtualizedMediaGridProps {
   registrationStatuses?: Map<number, RegistrationStatus>;
   onToggleStatus: (item: MediaItem) => void;
   onZoom: (index: number) => void;
+  onDelete: (item: MediaItem) => void;
+  deletionDisabled: boolean;
 }
 
 const MIN_COL_WIDTH: Record<ThumbSize, number> = {
@@ -33,10 +35,12 @@ interface MediaCardProps {
   registrationStatus?: RegistrationStatus;
   onToggleStatus: (item: MediaItem) => void;
   onZoom: (index: number) => void;
+  onDelete: (item: MediaItem) => void;
+  deletionDisabled: boolean;
 }
 
 const MediaCard = memo<MediaCardProps>(
-  ({ item, index, thumbUrl, registrationStatus, onToggleStatus, onZoom }) => {
+  ({ item, index, thumbUrl, registrationStatus, onToggleStatus, onZoom, onDelete, deletionDisabled }) => {
     const isKeep = item.status === "keep";
     return (
       <div
@@ -77,6 +81,10 @@ const MediaCard = memo<MediaCardProps>(
         </div>
         <div className="media-card-footer">
           <span className="media-name">{item.fileName}</span>
+          <button className="mini-btn" title="删除图片" aria-label={`删除 ${item.fileName}`}
+            disabled={deletionDisabled} onClick={(event) => { event.stopPropagation(); onDelete(item); }}>
+            <Trash2 size={12} />
+          </button>
         </div>
       </div>
     );
@@ -92,6 +100,8 @@ export const VirtualizedMediaGrid: React.FC<VirtualizedMediaGridProps> = ({
   registrationStatuses,
   onToggleStatus,
   onZoom,
+  onDelete,
+  deletionDisabled,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ width: 800, height: 600 });
@@ -213,6 +223,8 @@ export const VirtualizedMediaGrid: React.FC<VirtualizedMediaGridProps> = ({
                   registrationStatus={registrationStatuses?.get(item.id)}
                   onToggleStatus={onToggleStatus}
                   onZoom={onZoom}
+                  onDelete={onDelete}
+                  deletionDisabled={deletionDisabled}
                 />
               );
             })}

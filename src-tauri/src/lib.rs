@@ -31,6 +31,7 @@ use process_manager::{
 };
 use project_store::{
     allocate_next_processed_version, analyze_batch_media_quality, batch_update_media_status,
+    delete_project_items, DeletionTarget,
     bind_model_geometry_run, create_studio_project, get_project_detail, import_project_assets,
     list_batch_media, list_studio_projects, mark_all_projects_interrupted_runs_on_startup,
     open_studio_project, preview_vggt_keyframes, register_model_version, set_active_geometry_run,
@@ -161,6 +162,20 @@ async fn import_assets_cmd(
     })
     .await
     .map_err(|e| format!("素材导入任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_project_items_cmd(
+    project_dir: String,
+    target: DeletionTarget,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let pm = &state.process_manager;
+    pm.reserve_external_slot("delete", Some(project_dir.clone()), Some("delete".into()), None).await?;
+    let result = tokio::task::spawn_blocking(move || delete_project_items(Path::new(&project_dir), target))
+        .await.map_err(|error| format!("删除任务异常: {error}")).and_then(|result| result);
+    pm.release_slot_if_matching("delete", Some("delete")).await;
+    result
 }
 
 #[tauri::command]
@@ -675,8 +690,10 @@ async fn get_ply_stats(path: String) -> Result<PlyStats, String> {
 }
 
 #[tauri::command]
-async fn process_ply(req: ProcessPlyRequest) -> Result<ProcessPlyResponse, String> {
-    tokio::task::spawn_blocking(move || {
+async fn process_ply(req: ProcessPlyRequest, state: State<'_, AppState>) -> Result<ProcessPlyResponse, String> {
+    let pm = &state.process_manager;
+    pm.reserve_external_slot("model-processing", req.project_dir.clone(), Some("model-processing".into()), None).await?;
+    let result = tokio::task::spawn_blocking(move || {
         if req.register_version {
             let proj_dir_str = req
                 .project_dir
@@ -748,7 +765,9 @@ async fn process_ply(req: ProcessPlyRequest) -> Result<ProcessPlyResponse, Strin
         }
     })
     .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}")).and_then(|result| result);
+    pm.release_slot_if_matching("model-processing", Some("model-processing")).await;
+    result
 }
 
 #[tauri::command]
@@ -761,8 +780,11 @@ async fn crop_ply(
     max_y: f32,
     min_z: f32,
     max_z: f32,
+    state: State<'_, AppState>,
 ) -> Result<CropResult, String> {
-    tokio::task::spawn_blocking(move || {
+    let pm = &state.process_manager;
+    pm.reserve_external_slot("model-processing", None, Some("model-processing".into()), None).await?;
+    let result = tokio::task::spawn_blocking(move || {
         crop_ply_file(
             &input_path,
             &output_path,
@@ -775,7 +797,9 @@ async fn crop_ply(
         )
     })
     .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}")).and_then(|result| result);
+    pm.release_slot_if_matching("model-processing", Some("model-processing")).await;
+    result
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -827,6 +851,7 @@ pub fn run() {
             save_model_initial_view_cmd,
             import_assets_cmd,
             list_batch_media_cmd,
+            delete_project_items_cmd,
             update_media_status_cmd,
             batch_update_media_status_cmd,
             analyze_batch_quality_cmd,

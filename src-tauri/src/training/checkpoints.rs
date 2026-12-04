@@ -31,7 +31,7 @@ fn checkpoint_path(project: &Path, selection: &TrainingCheckpointRef) -> Result<
     if !file.exists() {
         let config = read_train_config_map(&run)?;
         let step = numbered_name(&selection.file_name, "export_", ".ply").unwrap();
-        if config.get("status").and_then(Value::as_str) == Some("completed")
+        if matches!(config.get("status").and_then(Value::as_str), Some("completed" | "cancelled"))
             && config.get("totalSteps").and_then(Value::as_u64) == Some(u64::from(step))
         {
             let version = config.get("versionId").and_then(Value::as_str)
@@ -76,7 +76,7 @@ fn inspect_checkpoint(path: &Path) -> Result<(u64, u64), String> {
     Ok((header.vertex_count as u64, header.file_size_bytes))
 }
 
-fn stage_resume_ply(source: &Path, target: &Path) -> Result<(), String> {
+pub(super) fn stage_resume_ply(source: &Path, target: &Path) -> Result<(), String> {
     let staging = target.with_extension("resume-tmp");
     if staging.exists() {
         std::fs::remove_file(&staging).map_err(|e| e.to_string())?;
@@ -121,7 +121,7 @@ pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpoin
             .into_iter().flatten().flatten()
             .map(|file| file.file_name().to_string_lossy().into_owned())
             .collect();
-        if config.get("status").and_then(Value::as_str) == Some("completed") {
+        if matches!(config.get("status").and_then(Value::as_str), Some("completed" | "cancelled")) {
             if let Some(step) = config.get("totalSteps").and_then(Value::as_u64) {
                 files.push(format!("export_{step}.ply"));
             }

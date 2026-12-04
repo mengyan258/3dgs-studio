@@ -1471,6 +1471,7 @@ mod tests {
         let mut original = TrainStreamConfig::default();
         original.train_config.ssim_weight = 0.35;
         original.train_config.max_splats = 80_000;
+        original.train_config.growth_stop_iter = 150;
         original.load_config.subsample_points = Some(4);
         original.process_config.export_path = "old checkpoint path with spaces".into();
         resume_req.resume_config = Some(serde_json::to_value(original).unwrap());
@@ -1480,6 +1481,8 @@ mod tests {
         assert_eq!(resumed.process_config.start_iter, 200);
         assert_eq!(resumed.train_config.total_train_iters, 500);
         assert_eq!(resumed.train_config.max_splats, 100_000);
+        assert_eq!(resumed.train_config.growth_start_iter, 200);
+        assert_eq!(resumed.train_config.growth_stop_iter, 500);
         assert!(resumed.load_config.subsample_points.is_none());
         assert!((resumed.train_config.ssim_weight - 0.35).abs() < 1e-6);
         assert_eq!(resumed.process_config.export_path, req.checkpoint_dir.to_string_lossy());

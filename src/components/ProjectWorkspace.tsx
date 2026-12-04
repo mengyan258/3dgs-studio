@@ -1,6 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
@@ -243,19 +243,33 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [evalEvery, setEvalEvery] = useState(1000);
   const [evalSplitEvery, setEvalSplitEvery] = useState(10);
   const [maxResolution, setMaxResolution] = useState(1920);
-  const [maxSplats, setMaxSplats] = useState(10000000);
+  const [maxSplats, setMaxSplats] = useState(0);
   const [extraArgs, setExtraArgs] = useState("");
   const [trainingCheckpoints, setTrainingCheckpoints] = useState<TrainingCheckpoint[]>([]);
   const [continueTraining, setContinueTraining] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [resumeRunId, setResumeRunId] = useState("");
   const [checkpointLoadError, setCheckpointLoadError] = useState<string | null>(null);
-  const latestCheckpoint = trainingCheckpoints[0];
-  const resumeCheckpoint = continueTraining ? latestCheckpoint : undefined;
+  const trainingVersions = useMemo(() => trainingCheckpoints.filter(
+    (checkpoint, index, items) => items.findIndex((item) => item.runId === checkpoint.runId) === index
+  ), [trainingCheckpoints]);
+  const resumeCheckpoint = continueTraining
+    ? trainingVersions.find((checkpoint) => checkpoint.runId === resumeRunId)
+    : undefined;
+
+  const selectResumeVersion = (checkpoint: TrainingCheckpoint) => {
+    setResumeRunId(checkpoint.runId);
+    setMaxIterations(Math.max(checkpoint.totalIterations, checkpoint.iteration + 5000));
+    setMaxSplats(0);
+  };
 
   useEffect(() => {
     let cancelled = false;
     if (liveBrushState.isTraining) return;
     setTrainingCheckpoints([]);
     setContinueTraining(false);
+    setResumeRunId("");
     setCheckpointLoadError(null);
     if (activeModule !== "train") return;
     invoke<TrainingCheckpoint[]>("list_training_checkpoints", {
@@ -266,7 +280,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
       if (!cancelled) setCheckpointLoadError(String(error));
     });
     return () => { cancelled = true; };
-  }, [project.summary.projectDir, activeModule, liveBrushState.isTraining]);
+  }, [project.summary.projectDir, project.modelVersions, activeModule, liveBrushState.isTraining]);
 
   // Historical model manual geometry binding
   const [bindGeoChoices, setBindGeoChoices] = useState<Record<string, string>>({});
@@ -523,6 +537,48 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     [project.summary.projectDir, onRefreshProject, onSystemLog]
   );
 
+  const handleDelete = async (
+    target: { kind: "media"; mediaIds: number[] } | { kind: "batch"; batchId: string } | { kind: "model"; modelId: string } | { kind: "training"; runId: string },
+    name: string,
+  ) => {
+    if (deleting || runningStage || liveBrushState.isTraining || importingAssets) return;
+    setDeleteError(null);
+    setDeleting(true);
+    try {
+      const description = target.kind === "model" || target.kind === "training"
+        ? "将永久删除此模型版本及其独占的训练文件。"
+        : "将永久删除项目内对应素材与记录。引用导入的源文件会保留，已冻结的几何与训练输入也会保留。";
+      if (!await confirm(`确定删除${name}？\n${description}`, { title: "确认删除", kind: "warning" })) return;
+      await invoke("delete_project_items_cmd", { projectDir: project.summary.projectDir, target });
+      setLightboxIndex(null);
+      if (target.kind === "media") {
+        const ids = new Set(target.mediaIds);
+        setBatchMedia((items) => items.filter((item) => !ids.has(item.id)));
+      } else if (target.kind === "batch") {
+        setBatchMedia((items) => items.filter((item) => item.batchId !== target.batchId));
+      } else {
+        const removed = project.modelVersions.find((version) => target.kind === "model"
+          ? version.id === target.modelId
+          : version.runDir.replace(/\\/g, "/").split("/").pop() === target.runId);
+        if (removed?.plyPath === activeModelPath) onModelPathChange("");
+        if (removed?.plyPath === exportVersionPath) setExportVersionPath("");
+        if (target.kind === "training") {
+          setTrainingCheckpoints((items) => items.filter((item) => item.runId !== target.runId));
+          setResumeRunId("");
+          setContinueTraining(false);
+        }
+      }
+      onRefreshProject();
+      onSystemLog(`[Delete] 已删除${name}`);
+    } catch (error) {
+      setDeleteError(String(error));
+      onSystemLog(`[Delete] 删除失败: ${String(error)}`);
+    } finally {
+      setDeleting(false);
+    }
+  };
+  const deletionDisabled = deleting || !!runningStage || liveBrushState.isTraining || importingAssets;
+
   const handleThinHalf = async () => {
     const toKeep: number[] = [];
     const toExclude: number[] = [];
@@ -566,30 +622,31 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     }
   };
 
-  const { keepCount, excludedCount } = useMemo(() => {
-    let keep = 0;
-    for (const m of batchMedia) {
-      if (m.status === "keep") keep += 1;
-    }
-    return { keepCount: keep, excludedCount: batchMedia.length - keep };
-  }, [batchMedia]);
-
   const registrationStatuses = useMemo(() => {
     if (!registration.report) return undefined;
     const statuses = new Map<number, RegistrationStatus>(registration.report.images.map((image) => [image.mediaId, image.status]));
     for (const item of batchMedia) if (!statuses.has(item.id)) statuses.set(item.id, "not_in_run");
     return statuses;
   }, [registration.report, batchMedia]);
-  const filteredMedia = useMemo(() => batchMedia.filter((item) => {
-    if (mediaFilter === "keep" && item.status !== "keep") return false;
-    if (mediaFilter === "excluded" && item.status === "keep") return false;
-    if (registrationFilter === "all") return true;
-    if (!registrationStatuses) return false;
-    const status = registrationStatuses.get(item.id);
-    return registrationFilter === "outside_main"
-      ? status === "unregistered" || status === "not_extracted" || status === "other_model"
-      : status === registrationFilter;
-  }), [batchMedia, mediaFilter, registrationFilter, registrationStatuses]);
+  const registrationFilteredMedia = useMemo(() => {
+    if (registrationFilter === "all") return batchMedia;
+    if (!registrationStatuses) return [];
+    return batchMedia.filter((item) => {
+      const status = registrationStatuses.get(item.id);
+      return registrationFilter === "outside_main"
+        ? status === "unregistered" || status === "not_extracted" || status === "other_model"
+        : status === registrationFilter;
+    });
+  }, [batchMedia, registrationFilter, registrationStatuses]);
+  const { keepCount, excludedCount, filteredMedia } = useMemo(() => {
+    const kept = registrationFilteredMedia.filter((item) => item.status === "keep");
+    const excluded = registrationFilteredMedia.filter((item) => item.status !== "keep");
+    return {
+      keepCount: kept.length,
+      excludedCount: excluded.length,
+      filteredMedia: mediaFilter === "all" ? registrationFilteredMedia : mediaFilter === "keep" ? kept : excluded,
+    };
+  }, [registrationFilteredMedia, mediaFilter]);
   useEffect(() => { setLightboxIndex(null); }, [mediaFilter, registrationFilter, selectedRegistrationRun, selectedBatchId, allAssetBatches]);
 
   // Preload adjacent full-res images when lightbox is open
@@ -883,7 +940,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         useMasks: trainUseMasks,
         maxIterations,
         maxResolution: maxResolution > 0 ? maxResolution : 1920,
-        maxSplats: maxSplats > 0 ? maxSplats : 10000000,
+        maxSplats,
         shDegree,
         evalEvery: evalEvery > 0 ? evalEvery : 1000,
         evalSplitEvery: evalSplitEvery > 0 ? evalSplitEvery : null,
@@ -958,6 +1015,12 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
 
   return (
     <div className="ws-shell">
+      {deleteError && <div className="modal-backdrop" onClick={() => setDeleteError(null)}>
+        <div className="lightbox-card" role="alert" onClick={(event) => event.stopPropagation()}>
+          <p>删除失败：{deleteError}</p>
+          <button className="mini-btn" onClick={() => setDeleteError(null)}>关闭</button>
+        </div>
+      </div>}
       {/* Left 6-Module Navigation Rail */}
       <nav className="ws-nav">
         <div className="ws-nav-project">
@@ -1163,6 +1226,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           >
                             在三维场景打开
                           </button>
+                          <button className="mini-btn" disabled={deletionDisabled}
+                            onClick={() => handleDelete({ kind: "model", modelId: v.id }, `模型 ${v.name}`)}>
+                            <Trash2 size={13} /> 删除版本
+                          </button>
                         </div>
                       );
                     })}
@@ -1305,6 +1372,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           <div className="batch-item-sub">
                             保留 {b.keepCount} / {b.itemCount} 张 · {b.createdAt}
                           </div>
+                          <button className="mini-btn" disabled={deletionDisabled}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              handleDelete({ kind: "batch", batchId: b.id }, `批次「${b.name}」`);
+                            }}>
+                            <Trash2 size={12} /> 删除批次
+                          </button>
                         </div>
                       ))}
                     </div>
@@ -1426,7 +1500,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             className={mediaFilter === "all" ? "active" : ""}
                             onClick={() => setMediaFilter("all")}
                           >
-                            全部 ({batchMedia.length})
+                            全部 ({registrationFilteredMedia.length})
                           </button>
                           <button
                             className={mediaFilter === "keep" ? "active" : ""}
@@ -1443,6 +1517,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         </div>
 
                         <div className="curation-actions">
+                          <button className="mini-btn" disabled={deletionDisabled || filteredMedia.length === 0}
+                            onClick={() => handleDelete({ kind: "media", mediaIds: filteredMedia.map((item) => item.id) }, `当前筛选的 ${filteredMedia.length} 张图片`)}>
+                            <Trash2 size={12} /> 删除当前筛选 ({filteredMedia.length})
+                          </button>
                           <button
                             className="mini-btn"
                             onClick={() =>
@@ -1557,6 +1635,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         staticPort={staticPort}
                         thumbSize={thumbSize}
                         onToggleStatus={handleToggleMediaStatus}
+                        onDelete={(item) => handleDelete({ kind: "media", mediaIds: [item.id] }, `图片「${item.fileName}」`)}
+                        deletionDisabled={deletionDisabled}
                         onZoom={setLightboxIndex}
                       />
                     )}
@@ -2098,18 +2178,38 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       onChange={(event) => {
                         const resume = event.target.value === "continue";
                         setContinueTraining(resume);
-                        if (resume && latestCheckpoint) {
-                          setMaxIterations(Math.max(latestCheckpoint.totalIterations, latestCheckpoint.iteration + 1));
-                          setMaxSplats(latestCheckpoint.splatCount);
+                        if (resume && trainingVersions[0]) {
+                          selectResumeVersion(trainingVersions[0]);
                         } else {
                           setMaxIterations(30000);
-                          setMaxSplats(10000000);
+                          setMaxSplats(0);
                         }
                       }}
                     >
-                      <option value="restart">重新训练</option>
-                      <option value="continue" disabled={!latestCheckpoint}>继续最近的模型</option>
+                      <option value="restart">新建版本训练</option>
+                      <option value="continue" disabled={trainingVersions.length === 0}>选择版本继续训练</option>
                     </select>
+                    {continueTraining && <div className="field">
+                      <label>继续训练的模型版本</label>
+                      <select value={resumeRunId} disabled={!!runningStage || liveBrushState.isTraining}
+                        onChange={(event) => {
+                          const checkpoint = trainingVersions.find((item) => item.runId === event.target.value);
+                          if (checkpoint) selectResumeVersion(checkpoint);
+                        }}>
+                        {trainingVersions.map((checkpoint) => (
+                          <option key={checkpoint.runId} value={checkpoint.runId}>
+                            {checkpoint.versionName} · 已保存 {checkpoint.iteration.toLocaleString()} 步 · {checkpoint.splatCount.toLocaleString()} 个高斯
+                          </option>
+                        ))}
+                      </select>
+                      <button className="mini-btn" disabled={deletionDisabled || !resumeCheckpoint}
+                        onClick={() => resumeCheckpoint && handleDelete(
+                          { kind: "training", runId: resumeCheckpoint.runId },
+                          `训练版本 ${resumeCheckpoint.versionName}`,
+                        )}>
+                        <Trash2 size={13} /> 删除此训练版本
+                      </button>
+                    </div>}
                     {resumeCheckpoint && (
                       <p className="hub-desc">
                         保留已有高斯模型，从第 {resumeCheckpoint.iteration.toLocaleString()} 步继续至下方“总步数”。
@@ -2288,18 +2388,19 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <label className="label-with-tip">
                         最大高斯点数
                         <HelpTip title="最大高斯点数上限">
-                          <p>这是允许的高斯数量上限，并非目标点数。续训时设为检查点已有点数，可停止继续增密以控制显存，保留已有高斯继续优化。</p>
+                          <p>填 0 按训练需要增密，不设置数量上限。也可填写显存预算允许的上限。增密和裁剪由训练误差决定，点数与训练步数没有固定比例。</p>
                         </HelpTip>
                       </label>
                       <input
                         type="number"
                         value={maxSplats}
-                        min={resumeCheckpoint?.splatCount ?? 1}
+                        min={0}
+                        step={1}
                         onChange={(e) => setMaxSplats(Number(e.target.value))}
                       />
-                      {resumeCheckpoint && <p className="hub-desc">
-                        默认保持检查点已有点数，停止继续增密以控制显存；已有高斯参数仍会优化。上限不能低于 {resumeCheckpoint.splatCount.toLocaleString()}。
-                      </p>}
+                      <p className="hub-desc">0 = 不限制点数，显存占用可能随增密增加。
+                        {resumeCheckpoint && <> 手动上限须至少为 {resumeCheckpoint.splatCount.toLocaleString()}。续训会重新开放增密阶段。</>}
+                      </p>
                     </div>
                   </div>
                   <div className="field">
@@ -2316,16 +2417,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     disabled={
                       !!runningStage ||
                       liveBrushState.isTraining ||
+                      (continueTraining && !resumeCheckpoint) ||
                       (!resumeCheckpoint && !project.summary.hasGeometry) ||
                       (resumeCheckpoint !== undefined && maxIterations <= resumeCheckpoint.iteration) ||
-                      (resumeCheckpoint !== undefined && maxSplats < resumeCheckpoint.splatCount) ||
+                      (resumeCheckpoint !== undefined && maxSplats !== 0 && maxSplats < resumeCheckpoint.splatCount) ||
                       (nativeEngineInfo !== null && !nativeEngineInfo.available)
                     }
                     onClick={handleRunTrain}
                   >
                     <Cpu size={14} /> {resumeCheckpoint
                       ? "继续训练"
-                      : "开始训练"}
+                      : "开始训练（新建版本）"}
                   </button>
                   {!project.summary.hasGeometry && (
                     <button
@@ -2570,6 +2672,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </option>
                     ))}
                   </select>
+                  <button className="mini-btn" disabled={deletionDisabled || !activeVer}
+                    onClick={() => activeVer && handleDelete({ kind: "model", modelId: activeVer.id }, `模型 ${activeVer.name}`)}>
+                    <Trash2 size={13} /> 删除版本
+                  </button>
                 </div>
               </div>
 
@@ -2630,6 +2736,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </option>
                     ))}
                   </select>
+                  <button className="mini-btn" disabled={deletionDisabled || !project.modelVersions.some((version) => version.plyPath === resolvedModelPath)}
+                    onClick={() => {
+                      const version = project.modelVersions.find((item) => item.plyPath === resolvedModelPath);
+                      if (version) handleDelete({ kind: "model", modelId: version.id }, `模型 ${version.name}`);
+                    }}>
+                    <Trash2 size={13} /> 删除版本
+                  </button>
                 </div>
               </div>
 
