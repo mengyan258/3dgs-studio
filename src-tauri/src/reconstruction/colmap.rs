@@ -16,6 +16,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
+use super::incremental::{prepare_incremental_run, IncrementalPlan};
+
+fn share_camera_for_dimensions(mut dimensions: impl Iterator<Item = (u32, u32)>) -> bool {
+    let Some(first) = dimensions.next() else {
+        return false;
+    };
+    first.0 > 0 && first.1 > 0 && dimensions.all(|size| size == first)
+}
 
 fn query_colmap_version(colmap_exe: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new(colmap_exe);
@@ -49,6 +57,8 @@ pub async fn execute_colmap_run(
         "matcherType": req.matcher_type.as_deref().unwrap_or("sequential"),
         "useGpuColmap": req.use_gpu_colmap.unwrap_or(true),
         "selectedMediaIds": req.selected_media_ids,
+        "cameraSharing": "single_if_same_dimensions",
+        "baseGeometryRunId": req.base_geometry_run_id,
     });
     let config_json = serde_json::to_string_pretty(&config_val).unwrap_or_default();
 
@@ -65,13 +75,24 @@ pub async fn execute_colmap_run(
     std::fs::create_dir_all(&snapshots_dir)
         .map_err(|e| format!("创建 snapshots 目录失败: {e}"))?;
 
-    let manifest: InputManifest = match materialize_keep_images_to_dir(
-        project_dir,
-        &run_id,
-        &images_dir,
-        req.selected_media_ids.as_deref(),
-    ) {
-        Ok(m) => m,
+    let prep_project = project_dir.to_path_buf();
+    let prep_run_id = run_id.clone();
+    let prep_run_dir = run_dir.clone();
+    let prep_images = images_dir.clone();
+    let selected_ids = req.selected_media_ids.clone();
+    let base_id = req.base_geometry_run_id.clone();
+    emit_stage_log(app, "colmap", format!("[Studio] [{run_id}] 正在准备输入与几何版本快照…"));
+    let preparation = tokio::task::spawn_blocking(move || -> Result<(InputManifest, Option<IncrementalPlan>), String> {
+        if let Some(base_id) = base_id.as_deref() {
+            let plan = prepare_incremental_run(&prep_project, &prep_run_id, &prep_run_dir, base_id, selected_ids.as_deref())?;
+            Ok((plan.manifest.clone(), Some(plan)))
+        } else {
+            let manifest = materialize_keep_images_to_dir(&prep_project, &prep_run_id, &prep_images, selected_ids.as_deref())?;
+            Ok((manifest, None))
+        }
+    }).await.map_err(|e| format!("准备几何输入任务异常: {e}"))?;
+    let (manifest, incremental) = match preparation {
+        Ok(prepared) => prepared,
         Err(e) => {
             update_geometry_run_status(
                 project_dir,
@@ -99,16 +120,32 @@ pub async fn execute_colmap_run(
 
     let start_time = Instant::now();
     let registered_count = Arc::new(Mutex::new(0usize));
+    let feature_count = incremental.as_ref().map_or(img_count, |plan| plan.feature_names.len());
+    if let Some(plan) = &incremental {
+        emit_stage_log(app, "colmap", format!(
+            "[Studio] [{run_id}] 基于 {} 增量续建：复用 {} 张照片的特征，仅提取 {} 张照片，新增匹配对 {}；旧版本保持不变。",
+            req.base_geometry_run_id.as_deref().unwrap_or_default(), plan.reused_feature_count, feature_count, plan.pair_count
+        ));
+    }
 
     let camera_model = match req.camera_type.as_deref() {
         Some("fisheye") => "OPENCV_FISHEYE",
         _ => "OPENCV",
     };
+    let single_camera = incremental.is_none() &&
+        share_camera_for_dimensions(manifest.images.iter().map(|image| (image.width, image.height)));
+    if !single_camera && incremental.is_none() {
+        emit_stage_log(
+            app,
+            "colmap",
+            format!("[Studio] [{run_id}] 检测到不同图片尺寸，自动识别相机内参；不强制共用相机，避免跳过不同分辨率的照片。"),
+        );
+    }
 
     emit_stage_log(
         app,
         "colmap",
-        format!("[Studio] [{run_id}] 1/3 特征提取 (共 {img_count} 张图片, camera={camera_model})..."),
+        format!("[Studio] [{run_id}] 1/3 特征提取 (需处理 {feature_count} / {img_count} 张图片, camera={camera_model})..."),
     );
     emit_dual_progress(
         app,
@@ -131,10 +168,13 @@ pub async fn execute_colmap_run(
         "--image_path".to_string(),
         images_dir.to_string_lossy().to_string(),
         "--ImageReader.single_camera".to_string(),
-        "1".to_string(),
+        if single_camera { "1" } else { "0" }.to_string(),
         "--ImageReader.camera_model".to_string(),
         camera_model.to_string(),
     ];
+    if let Some(plan) = &incremental {
+        feat_args.extend(["--image_list_path".to_string(), plan.feature_list.to_string_lossy().to_string()]);
+    }
     if !req.use_gpu_colmap.unwrap_or(true) {
         feat_args.push("--FeatureExtraction.use_gpu".to_string());
         feat_args.push("0".to_string());
@@ -144,12 +184,12 @@ pub async fn execute_colmap_run(
         run_id: run_id.clone(),
         phase: "feature_extraction".to_string(),
         phase_label: "1/3 特征提取".to_string(),
-        total_images: img_count,
+        total_images: feature_count,
         start_time,
         registered_count: registered_count.clone(),
     };
 
-    match run_step_command_with_colmap(
+    let feature_result = if feature_count == 0 { Ok(true) } else { run_step_command_with_colmap(
         manager,
         app,
         "colmap",
@@ -158,8 +198,8 @@ pub async fn execute_colmap_run(
         cancel_rx,
         Some(feat_ctx),
     )
-    .await
-    {
+    .await };
+    match feature_result {
         Ok(true) => {}
         Ok(false) => {
             update_geometry_run_status(project_dir, &run_id, "cancelled", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
@@ -171,10 +211,10 @@ pub async fn execute_colmap_run(
         }
     }
 
-    let matcher_cmd = match req.matcher_type.as_deref() {
+    let matcher_cmd = if incremental.is_some() { "matches_importer" } else { match req.matcher_type.as_deref() {
         Some("exhaustive") => "exhaustive_matcher",
         _ => "sequential_matcher",
-    };
+    }};
     emit_stage_log(
         app,
         "colmap",
@@ -199,6 +239,9 @@ pub async fn execute_colmap_run(
         "--database_path".to_string(),
         db_path.to_string_lossy().to_string(),
     ];
+    if let Some(plan) = &incremental {
+        match_args.extend(["--match_type".to_string(), "pairs".to_string(), "--match_list_path".to_string(), plan.match_list.to_string_lossy().to_string()]);
+    }
     if !req.use_gpu_colmap.unwrap_or(true) {
         match_args.push("--FeatureMatching.use_gpu".to_string());
         match_args.push("0".to_string());
@@ -213,7 +256,7 @@ pub async fn execute_colmap_run(
         registered_count: registered_count.clone(),
     };
 
-    match run_step_command_with_colmap(
+    let match_result = if incremental.as_ref().is_some_and(|plan| plan.pair_count == 0) { Ok(true) } else { run_step_command_with_colmap(
         manager,
         app,
         "colmap",
@@ -222,8 +265,8 @@ pub async fn execute_colmap_run(
         cancel_rx,
         Some(match_ctx),
     )
-    .await
-    {
+    .await };
+    match match_result {
         Ok(true) => {}
         Ok(false) => {
             update_geometry_run_status(project_dir, &run_id, "cancelled", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
@@ -232,6 +275,20 @@ pub async fn execute_colmap_run(
         Err(e) => {
             update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
             return Err(e);
+        }
+    }
+
+    if let Some(plan) = &incremental {
+        if let Some(excluded) = &plan.excluded_seed_list {
+            emit_stage_log(app, "colmap", format!("[Studio] [{run_id}] 正在从续建起始模型移除已排除照片…"));
+            let args = vec!["image_deleter".to_string(), "--input_path".to_string(), plan.seed_dir.to_string_lossy().to_string(),
+                "--output_path".to_string(), plan.pruned_seed_dir.to_string_lossy().to_string(),
+                "--image_names_path".to_string(), excluded.to_string_lossy().to_string()];
+            match run_step_command_with_colmap(manager, app, "colmap", colmap, &args, cancel_rx, None).await {
+                Ok(true) => {},
+                Ok(false) => { update_geometry_run_status(project_dir, &run_id, "cancelled", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None); return Ok(None); },
+                Err(error) => { update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None); return Err(error); }
+            }
         }
     }
 
@@ -286,7 +343,7 @@ pub async fn execute_colmap_run(
         }
     });
 
-    let mapper_args = vec![
+    let mut mapper_args = vec![
         "mapper".to_string(),
         "--database_path".to_string(),
         db_path.to_string_lossy().to_string(),
@@ -299,6 +356,11 @@ pub async fn execute_colmap_run(
         "--Mapper.snapshot_frames_freq".to_string(),
         "5".to_string(),
     ];
+    if let Some(plan) = &incremental {
+        let seed = if plan.excluded_seed_list.is_some() { &plan.pruned_seed_dir } else { &plan.seed_dir };
+        mapper_args.extend(["--input_path".to_string(), seed.to_string_lossy().to_string(),
+            "--Mapper.image_list_path".to_string(), plan.image_list.to_string_lossy().to_string()]);
+    }
     let mapper_ctx = ColmapPhaseCtx {
         project_id: project_id.clone(),
         run_id: run_id.clone(),
@@ -419,6 +481,23 @@ pub async fn execute_colmap_run(
     );
 
     Ok(Some((run_id, run_dir, report, final_snap)))
+}
+
+#[cfg(test)]
+mod camera_sharing_tests {
+    use super::share_camera_for_dimensions;
+
+    #[test]
+    fn camera_sharing_accepts_uniform_sizes_and_separates_mixed_resolutions() {
+        assert!(share_camera_for_dimensions([(5712, 4284); 265].into_iter()));
+        let mixed = [(5712, 4284); 265].into_iter().chain([(4032, 3024); 149]);
+        assert!(!share_camera_for_dimensions(mixed));
+        assert!(!share_camera_for_dimensions(
+            [(5712, 4284), (4284, 5712)].into_iter()
+        ));
+        assert!(!share_camera_for_dimensions(std::iter::empty()));
+        assert!(!share_camera_for_dimensions([(0, 0)].into_iter()));
+    }
 }
 
 fn emit_dual_progress(

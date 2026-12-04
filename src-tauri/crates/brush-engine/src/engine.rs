@@ -157,7 +157,8 @@ impl BrushEngine {
         self.inner
             .actor
             .run(move || async move {
-                run_session_on_actor(inner, req).await;
+                let sid = req.session_id.clone();
+                supervise_session(&inner, &sid, run_session_on_actor(inner.clone(), req)).await;
             })
             .detach();
 
@@ -423,6 +424,39 @@ impl BrushEngine {
     }
 }
 
+// A detached actor job otherwise discards its JoinError, leaving the UI permanently
+// "running" (and cancellation permanently "cancelling") after a training panic.
+async fn supervise_session(
+    inner: &Arc<EngineInner>,
+    sid: &str,
+    session: impl std::future::Future<Output = ()> + 'static,
+) {
+    if let Err(error) = tokio::task::spawn_local(session).await {
+        let message = if error.is_panic() {
+            let payload = error.into_panic();
+            payload.downcast_ref::<String>().cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "训练任务发生未知异常".into())
+        } else {
+            error.to_string()
+        };
+        let is_oom = message.to_ascii_lowercase().contains("out of device memory")
+            || message.contains("OutOfMemory");
+        let (stage, message) = if is_oom {
+            ("gpu_memory", format!("GPU 显存不足，训练已停止。原检查点保留，可降低续训高斯上限或关闭预览后继续。\n{message}"))
+        } else {
+            ("training_panic", format!("原生训练任务异常退出: {message}"))
+        };
+        finish_with_error(inner, sid, stage, message);
+        // All session tensors have unwound. Return unused cached pages so a
+        // subsequent checkpoint restart does not inherit this run's memory peak.
+        let device = inner.device.lock().unwrap().as_ref().map(|(device, _)| device.clone());
+        if let Some(device) = device {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.memory_cleanup()));
+        }
+    }
+}
+
 async fn ensure_actor_device(
     inner: &Arc<EngineInner>,
 ) -> Result<(ProcessDevice, NativeDeviceInfo), EngineError> {
@@ -500,6 +534,9 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                         {
                             active.units_per_meter = units_per_meter;
                             active.snapshot.metrics.total_iters = total_iters;
+                            active.snapshot.metrics.iter = resolved.process_config.start_iter;
+                            active.snapshot.metrics.percent = f64::from(resolved.process_config.start_iter)
+                                / f64::from(total_iters.max(1)) * 100.0;
                             active.snapshot.metrics.sh_degree = sh_degree;
                             Some(active.next_seq_string())
                         } else {
@@ -539,7 +576,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         if is_pause_requested(&inner, &sid) {
             let notify = enter_paused_state(&inner, &sid);
             // Generate one fresh snapshot at pause boundary if preview is enabled.
-            maybe_schedule_preview(&inner, &sid, &process, &mut preview_cache, true);
+            update_preview_if_due(&inner, &sid, &process, &mut preview_cache, true).await;
             loop {
                 if is_cancel_requested(&inner, &sid) {
                     cancelled = true;
@@ -575,7 +612,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                     done_training = true;
                     break;
                 }
-                maybe_schedule_preview(&inner, &sid, &process, &mut preview_cache, false);
+                update_preview_if_due(&inner, &sid, &process, &mut preview_cache, false).await;
             }
             Err(err) => {
                 stream_err = Some(format!("{err:#}"));
@@ -956,7 +993,7 @@ fn handle_process_message(inner: &Arc<EngineInner>, sid: &str, msg: ProcessMessa
     }
 }
 
-fn maybe_schedule_preview(
+async fn update_preview_if_due(
     inner: &Arc<EngineInner>,
     sid: &str,
     process: &RunningProcess,
@@ -1008,22 +1045,16 @@ fn maybe_schedule_preview(
     };
 
     let (splats, cfg, next_seq, iter, scene_scale, up_axis) = params;
-    // Run preview readback synchronously on the local actor before yielding further, or as a
-    // local task on the same OS thread. Using spawn_local keeps tensor operations pinned to the
-    // actor thread without blocking the caller beyond the GPU transaction itself.
-    let inner_cb = inner.clone();
-    let sid_owned = sid.to_string();
-    // Note: PreviewSampleCache is owned by the actor loop, so we move a fresh/local cache or
-    // run inline; wait: running sample_splats_for_preview via spawn_local with a dedicated local
-    // cache avoids aliasing &mut PreviewSampleCache across awaits while still bounding GPU work.
-    let _ = preview_cache;
-    tokio::task::spawn_local(async move {
-        let mut local_cache = PreviewSampleCache::default();
+    // Finish the bounded gather/readback before polling more training work. A
+    // detached preview keeps the full SH/optimizer input buffers alive across
+    // subsequent steps/refines, forcing extra full-model allocations (~540 MiB
+    // for SH3 at 3M splats) even though only 100K points are previewed.
+    {
         let res = sample_splats_for_preview(
             &splats,
-            &mut local_cache,
+            preview_cache,
             &cfg,
-            &sid_owned,
+            sid,
             next_seq,
             iter,
             scene_scale,
@@ -1031,9 +1062,10 @@ fn maybe_schedule_preview(
         )
         .await;
 
-        let mut guard = inner_cb.active.lock().unwrap();
+        drop(splats);
+        let mut guard = inner.active.lock().unwrap();
         if let Some(active) = guard.as_mut()
-            && active.snapshot.session_id == sid_owned
+            && active.snapshot.session_id == sid
         {
             active.preview.building = false;
             if !active.cancel_requested && active.preview.config.enabled {
@@ -1048,8 +1080,8 @@ fn maybe_schedule_preview(
                         active.preview.last_generated_at = Some(Instant::now());
                         let seq = active.next_seq_string();
                         drop(guard);
-                        (inner_cb.sink)(EngineEvent::Warning {
-                            session_id: sid_owned,
+                        (inner.sink)(EngineEvent::Warning {
+                            session_id: sid.to_owned(),
                             event_seq: seq,
                             message: format!("Preview snapshot skipped: {err_msg}"),
                         });
@@ -1057,7 +1089,7 @@ fn maybe_schedule_preview(
                 }
             }
         }
-    });
+    }
 }
 
 fn is_cancel_requested(inner: &Arc<EngineInner>, sid: &str) -> bool {
@@ -1170,6 +1202,113 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
 
+    #[tokio::test]
+    async fn test_training_panic_releases_session_and_reports_original_error() {
+        let (engine, mut events) = BrushEngine::with_channel();
+        let req = TrainRequest {
+            session_id: "panic_regression".into(), dataset_dir: PathBuf::new(),
+            checkpoint_dir: PathBuf::new(), output_ply_path: PathBuf::new(),
+            max_iterations: 1, max_resolution: 32, max_splats: 100, sh_degree: 0,
+            eval_every: 1, eval_split_every: None, seed: None, extra_args: String::new(),
+            resume_config: None, start_iter: 0,
+        };
+        *engine.inner.active.lock().unwrap() = Some(ActiveSession::new(&req, None));
+        let inner = engine.inner.clone();
+        engine.inner.actor.run(move || async move {
+            supervise_session(&inner, "panic_regression", async {
+                panic!("refine regression: original failure");
+            }).await;
+        }).await;
+        let state = engine.get_state(Some("panic_regression")).unwrap();
+        assert_eq!(state.status, EngineStatus::Failed);
+        assert!(!state.status.occupies_slot());
+        assert!(state.message.contains("refine regression: original failure"));
+        assert_eq!(state.error_stage.as_deref(), Some("training_panic"));
+        assert!(matches!(events.recv().await, Some(EngineEvent::StateChanged { .. })));
+        assert_eq!(engine.cancel("panic_regression", "stop").await.unwrap().status, EngineStatus::Failed);
+
+        *engine.inner.active.lock().unwrap() = Some(ActiveSession::new(&req, None));
+        let inner = engine.inner.clone();
+        engine.inner.actor.run(move || async move {
+            supervise_session(&inner, "panic_regression", async {
+                panic!("out of device memory allocating 567642240 bytes");
+            }).await;
+        }).await;
+        let state = engine.get_state(None).unwrap();
+        assert_eq!(state.error_stage.as_deref(), Some("gpu_memory"));
+        assert!(state.message.contains("显存不足"));
+        assert!(state.message.contains("原检查点保留"));
+    }
+
+    /// Opt-in reproduction against an existing frozen input snapshot. All outputs go to temp;
+    /// neither the source model nor the user's run/config/checkpoints are modified.
+    #[tokio::test]
+    #[ignore = "Requires BRUSH_REPRO_CONFIG and a GPU with enough free memory"]
+    async fn test_large_checkpoint_refinement_regression() {
+        let config_path = std::env::var("BRUSH_REPRO_CONFIG").expect("set BRUSH_REPRO_CONFIG");
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config_path).unwrap()).unwrap();
+        let cfg = config["resolvedBrushConfig"].clone();
+        let start = cfg["start-iter"].as_u64().unwrap_or(0) as u32;
+        let steps = std::env::var("BRUSH_REPRO_STEPS").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(405);
+        let target = start + steps;
+        let with_preview = std::env::var_os("BRUSH_REPRO_PREVIEW").is_some();
+        let max_splats = std::env::var("BRUSH_REPRO_MAX_SPLATS").ok().and_then(|s| s.parse::<u32>().ok());
+        let temp = std::env::temp_dir().join(format!("brush_refine_repro_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let req = TrainRequest {
+            session_id: "refine_repro".into(),
+            dataset_dir: PathBuf::from(config["datasetSummary"]["inputDatasetDir"].as_str().unwrap()),
+            checkpoint_dir: temp.join("checkpoints"), output_ply_path: temp.join("output.ply"),
+            max_iterations: cfg["total-train-iters"].as_u64().unwrap() as u32,
+            max_resolution: cfg["max-resolution"].as_u64().unwrap() as u32,
+            max_splats: max_splats.unwrap_or(cfg["max-splats"].as_u64().unwrap() as u32),
+            sh_degree: cfg["sh-degree"].as_u64().unwrap() as u32,
+            eval_every: cfg["eval-every"].as_u64().unwrap() as u32,
+            eval_split_every: cfg["eval-split-every"].as_u64().map(|n| n as u32),
+            seed: cfg["seed"].as_u64(), extra_args: String::new(), resume_config: Some(cfg), start_iter: start,
+        };
+        let (engine, mut events) = BrushEngine::with_channel();
+        engine.start(req).unwrap();
+        engine.set_preview_config(&PreviewUpdateRequest {
+            session_id: "refine_repro".into(), enabled: Some(with_preview), max_points: None,
+            max_hz: None, max_bytes: None, sh_degree: None,
+        }).unwrap();
+        let mut reached_target = false;
+        let mut preview_seq = 0;
+        let terminal = tokio::time::timeout(Duration::from_secs(600), async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    EngineEvent::StateChanged { state } => {
+                        eprintln!("REPRO state {:?} iter={} {}", state.status, state.metrics.iter, state.message);
+                        if state.status.is_terminal() { return state; }
+                    }
+                    EngineEvent::Progress { state } => {
+                        if let Some(limit) = max_splats { assert!(state.metrics.splat_count <= limit); }
+                        if with_preview {
+                            if let Ok(PreviewFetchResult::Frame(frame)) = engine.get_preview_frame("refine_repro", preview_seq) {
+                                preview_seq = frame.snapshot_seq;
+                            }
+                        }
+                        if state.metrics.iter.is_multiple_of(100) || state.metrics.iter >= target {
+                            eprintln!("REPRO step={} splats={} ms={:?}", state.metrics.iter, state.metrics.splat_count, state.metrics.iter_ms);
+                        }
+                        if state.metrics.iter >= target && !reached_target {
+                            reached_target = true;
+                            engine.cancel("refine_repro", "regression target reached").await.unwrap();
+                        }
+                    }
+                    EngineEvent::Warning { message, .. } => eprintln!("REPRO warning {message}"),
+                    _ => {}
+                }
+            }
+            panic!("event stream closed without terminal state");
+        }).await.expect("refinement stalled for 10 minutes");
+        assert_ne!(terminal.status, EngineStatus::Failed, "{}", terminal.message);
+        assert!(reached_target, "did not reach iteration {target}");
+        if with_preview { assert!(preview_seq > 2, "preview must actually be generated and consumed"); }
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
     #[test]
     fn test_controller_rejects_session_mismatch_and_invalid_states() {
         let (engine, _rx) = BrushEngine::with_channel();
@@ -1267,6 +1406,8 @@ mod tests {
             eval_split_every: Some(4),
             seed: Some(77),
             extra_args: "--ssim-weight 0.25".to_string(),
+            resume_config: None,
+            start_iter: 0,
         };
 
         let cfg = build_train_stream_config(&TrainStreamConfig::default(), &req).unwrap();
@@ -1278,6 +1419,25 @@ mod tests {
         assert_eq!(cfg.load_config.eval_split_every, Some(4));
         assert_eq!(cfg.process_config.seed, 77);
         assert!((cfg.train_config.ssim_weight - 0.25).abs() < 1e-6);
+
+        let mut resume_req = req.clone();
+        let mut original = TrainStreamConfig::default();
+        original.train_config.ssim_weight = 0.35;
+        original.train_config.max_splats = 80_000;
+        original.load_config.subsample_points = Some(4);
+        original.process_config.export_path = "old checkpoint path with spaces".into();
+        resume_req.resume_config = Some(serde_json::to_value(original).unwrap());
+        resume_req.start_iter = 200;
+        resume_req.extra_args.clear();
+        let resumed = build_train_stream_config(&TrainStreamConfig::default(), &resume_req).unwrap();
+        assert_eq!(resumed.process_config.start_iter, 200);
+        assert_eq!(resumed.train_config.total_train_iters, 500);
+        assert_eq!(resumed.train_config.max_splats, 100_000);
+        assert!(resumed.load_config.subsample_points.is_none());
+        assert!((resumed.train_config.ssim_weight - 0.35).abs() < 1e-6);
+        assert_eq!(resumed.process_config.export_path, req.checkpoint_dir.to_string_lossy());
+        resume_req.start_iter = 500;
+        assert!(build_train_stream_config(&TrainStreamConfig::default(), &resume_req).is_err());
         assert!(!cfg.rerun_config.rerun_enabled);
         assert!(!cfg.load_config.invert_masks);
         assert_eq!(cfg.process_config.export_path, "C:/path with spaces/ckpt");
@@ -1369,6 +1529,8 @@ mod tests {
             eval_split_every: Some(4),
             seed: Some(42),
             extra_args: String::new(),
+            resume_config: None,
+            start_iter: 0,
         };
 
         let start_snap = engine.start(req.clone()).unwrap();
@@ -1431,6 +1593,75 @@ mod tests {
         let decoded = decode_preview_frame(&preview.bytes).unwrap();
         assert_eq!(decoded.header.point_count, splats.num_splats());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires a live GPU adapter (run explicitly with -- --ignored)"]
+    async fn test_native_checkpoint_continues_from_saved_model_and_iteration() {
+        let base = std::env::temp_dir().join(format!("brush_resume_gpu_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dataset = base.join("dataset");
+        std::fs::create_dir_all(dataset.join("images")).unwrap();
+        write_minimal_rgb_png(&dataset.join("images/frame.png"), 32, 32, &vec![128; 32 * 32 * 3]);
+        std::fs::write(dataset.join("transforms.json"), serde_json::to_vec(&serde_json::json!({
+            "fl_x": 30.0, "fl_y": 30.0, "cx": 16.0, "cy": 16.0, "w": 32, "h": 32,
+            "frames": [{"file_path": "images/frame.png", "transform_matrix": [
+                [1.0,0.0,0.0,0.0], [0.0,1.0,0.0,0.0], [0.0,0.0,1.0,3.0], [0.0,0.0,0.0,1.0]]}]
+        })).unwrap()).unwrap();
+        // A small, fully specified trained-style PLY makes a reinitialization visible in the count.
+        let mut ply = "ply\nformat ascii 1.0\nelement vertex 3\n".to_string();
+        for prop in ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
+            "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"] {
+            ply.push_str(&format!("property float {prop}\n"));
+        }
+        ply.push_str("end_header\n-0.1 0 0 0 0 0 1 -2 -2 -2 1 0 0 0\n0.1 0 0 0 0 0 1 -2 -2 -2 1 0 0 0\n0 0.1 0 0 0 0 1 -2 -2 -2 1 0 0 0\n");
+        std::fs::write(dataset.join("init.ply"), ply).unwrap();
+        let (engine, mut events) = BrushEngine::with_channel();
+        let mut request = TrainRequest {
+            session_id: "checkpoint_source".into(), dataset_dir: dataset.clone(),
+            checkpoint_dir: base.join("checkpoints"), output_ply_path: base.join("source.ply"),
+            max_iterations: 5, max_resolution: 32, max_splats: 100,
+            sh_degree: 0, eval_every: 100, eval_split_every: None, seed: Some(42),
+            extra_args: String::new(), resume_config: None, start_iter: 0,
+        };
+        let mut config = None;
+        for run in 0..2 {
+            engine.start(request.clone()).unwrap();
+            engine.set_preview_config(&PreviewUpdateRequest {
+                session_id: request.session_id.clone(), enabled: Some(false), max_points: None,
+                max_hz: None, max_bytes: None, sh_degree: None,
+            }).unwrap();
+            let mut saw_restored_state = false;
+            let terminal = tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    match events.recv().await.expect("engine event stream") {
+                        EngineEvent::ConfigResolved { resolved_config, .. } => config = Some(resolved_config),
+                        EngineEvent::StateChanged { state } if state.status.is_terminal() => break state,
+                        EngineEvent::StateChanged { state } if state.status == EngineStatus::Running && run == 1 => {
+                            assert_eq!(state.metrics.iter, 5);
+                            assert_eq!(state.metrics.splat_count, 3);
+                            saw_restored_state = true;
+                        }
+                        EngineEvent::Progress { state } if run == 1 => assert!(state.metrics.iter > 5),
+                        _ => {}
+                    }
+                }
+            }).await.expect("training must not stall");
+            assert_eq!(terminal.status, EngineStatus::Completed, "{}", terminal.message);
+            assert_eq!(terminal.metrics.iter, if run == 0 { 5 } else { 10 });
+            if run == 1 { assert!(saw_restored_state); }
+            if run == 0 {
+                std::fs::copy(&request.output_ply_path, dataset.join("init.ply")).unwrap();
+                request.session_id = "checkpoint_resumed".into();
+                request.output_ply_path = base.join("resumed.ply");
+                request.resume_config = config.clone();
+                request.start_iter = 5;
+                request.max_iterations = 10;
+            }
+        }
+        assert!(base.join("source.ply").is_file());
+        assert!(base.join("resumed.ply").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -142,7 +142,7 @@ impl NativeTrainingCoordinator {
         &self,
         app: AppHandle,
         pm: &ProcessManager,
-        req: NativeTrainStartRequest,
+        mut req: NativeTrainStartRequest,
     ) -> Result<NativeTrainSessionDto, String> {
         let seq_n = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("native_{}_{}", std::process::id(), seq_n);
@@ -156,18 +156,43 @@ impl NativeTrainingCoordinator {
         )
         .await?;
 
-        let workspace = match prepare_training_workspace(
-            &req.project_dir,
-            req.geometry_run_id.as_deref(),
-            req.mask_set_id.as_deref(),
-            req.use_masks.unwrap_or(false),
-        ) {
+        let prepare_req = req.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            if let Some(selection) = &prepare_req.resume_checkpoint {
+                super::checkpoints::prepare_checkpoint_resume(
+                    Path::new(&prepare_req.project_dir), selection, prepare_req.max_iterations,
+                    prepare_req.resume_max_splats,
+                ).map(|(ws, config, iter)| (ws, Some(config), iter))
+            } else {
+                prepare_training_workspace(
+                    &prepare_req.project_dir, prepare_req.geometry_run_id.as_deref(),
+                    prepare_req.mask_set_id.as_deref(), prepare_req.use_masks.unwrap_or(false),
+                ).map(|ws| (ws, None, 0))
+            }
+        }).await.map_err(|e| format!("准备训练输入失败: {e}")).and_then(|r| r);
+        let (workspace, resume_config, start_iter) = match prepared {
             Ok(ws) => ws,
             Err(err) => {
                 pm.release_slot_if_matching("train", Some(&session_id)).await;
                 return Err(err);
             }
         };
+
+        // Continue with the source run's actual settings and frozen views/masks.
+        // Only the target iteration and explicit splat cap change; sidebar defaults must not replace them.
+        if let Some(config) = &resume_config {
+            let number = |key: &str, fallback: u32| config.get(key).and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()).unwrap_or(fallback);
+            req.max_resolution = number("max-resolution", req.max_resolution);
+            req.max_splats = number("max-splats", req.max_splats);
+            req.sh_degree = number("sh-degree", req.sh_degree);
+            req.eval_every = number("eval-every", req.eval_every);
+            req.eval_split_every = config.get("eval-split-every").and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            req.seed = config.get("seed").and_then(Value::as_u64);
+            req.extra_args = None;
+            req.use_masks = Some(workspace.mask_set_id.is_some());
+        }
 
         pm.update_slot_run_id("train", Some(&session_id), Some(workspace.version_id.clone()))
             .await;
@@ -184,6 +209,9 @@ impl NativeTrainingCoordinator {
             "evalSplitEvery": req.eval_split_every,
             "seed": req.seed,
             "extraArgs": req.extra_args.as_deref().unwrap_or(""),
+            "resumeCheckpoint": req.resume_checkpoint,
+            "resumeMaxSplats": req.resume_max_splats,
+            "startIter": start_iter,
         });
 
         let build_info = native_build_provenance();
@@ -200,6 +228,7 @@ impl NativeTrainingCoordinator {
             "requestedParams": requested_params,
             "datasetSummary": workspace.dataset_summary_val,
             "buildInfo": build_info,
+            "resumeMode": resume_config.as_ref().map(|_| "ply-warm-start"),
         });
 
         if let Err(err) = write_train_config_files(
@@ -252,6 +281,8 @@ impl NativeTrainingCoordinator {
             eval_split_every: req.eval_split_every,
             seed: req.seed,
             extra_args: req.extra_args.unwrap_or_default(),
+            resume_config,
+            start_iter,
         };
 
         let start_snap = match self.engine.start(train_req) {
@@ -271,6 +302,13 @@ impl NativeTrainingCoordinator {
                 return Err(format!("启动原生训练引擎失败: {err}"));
             }
         };
+
+        if start_iter > 0 {
+            let _ = app.emit("process-log", ProcessLogPayload {
+                stage: "train".into(), stream: "system".into(),
+                line: format!("[Studio] 从第 {start_iter} 步 PLY 检查点继续到 {} 步；已保留高斯参数，Adam 动量与随机状态重新初始化，原检查点保持不变", req.max_iterations),
+            });
+        }
 
         if req.preview_enabled.is_some()
             || req.preview_max_points.is_some()

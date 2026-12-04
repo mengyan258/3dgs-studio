@@ -158,6 +158,28 @@ pub struct ImportAssetsRequest {
     pub batch_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetImportPhase {
+    Scanning,
+    Importing,
+    Saving,
+    Completed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetImportProgress {
+    pub phase: AssetImportPhase,
+    pub processed_files: usize,
+    pub total_files: Option<usize>,
+    pub current_file: Option<String>,
+}
+
+// Imports allocate batch paths before registering them. Serialize imports so two
+// background workers cannot allocate the same batch or overwrite each other's files.
+static ASSET_IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaQualitySummary {
@@ -1094,14 +1116,32 @@ pub fn bind_model_geometry_run(
     Ok(())
 }
 
-pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, String> {
+pub fn import_project_assets(
+    req: ImportAssetsRequest,
+    mut on_progress: impl FnMut(AssetImportProgress),
+) -> Result<AssetBatch, String> {
+    let _import_guard = ASSET_IMPORT_LOCK
+        .lock()
+        .map_err(|e| format!("素材导入锁异常: {e}"))?;
+    on_progress(AssetImportProgress {
+        phase: AssetImportPhase::Scanning,
+        processed_files: 0,
+        total_files: None,
+        current_file: None,
+    });
+    if !matches!(req.source_type.as_str(), "video" | "images") {
+        return Err("不支持的素材类型".to_string());
+    }
+    if !matches!(req.import_mode.as_str(), "copy" | "move" | "reference") {
+        return Err("不支持的素材导入策略".to_string());
+    }
     validate_ascii_path(&req.source_path)?;
     let project_dir = PathBuf::from(req.project_dir.trim());
     if !project_dir.is_dir() {
         return Err("项目目录不存在".to_string());
     }
     ensure_project_subdirs(&project_dir)?;
-    let conn = open_project_db(&project_dir)?;
+    let mut conn = open_project_db(&project_dir)?;
 
     let batch_num: i64 = conn
         .query_row("SELECT COUNT(*) FROM batches", [], |r| r.get(0))
@@ -1119,6 +1159,8 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
 
     let src = PathBuf::from(req.source_path.trim());
     let mut item_count = 0usize;
+    let mut total_files = 1usize;
+    let mut media_records = Vec::new();
 
     let local_path = if req.source_type == "video" {
         if !src.is_file() {
@@ -1127,6 +1169,12 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
         let fname = src
             .file_name()
             .ok_or_else(|| "无效的视频文件名".to_string())?;
+        on_progress(AssetImportProgress {
+            phase: AssetImportPhase::Importing,
+            processed_files: 0,
+            total_files: Some(1),
+            current_file: Some(fname.to_string_lossy().to_string()),
+        });
         let dest = project_dir
             .join("assets/videos")
             .join(format!("{batch_id}_{}", fname.to_string_lossy()));
@@ -1157,8 +1205,10 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
         };
 
         let mut files = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&src) {
-            for entry in entries.flatten() {
+        {
+            let entries = std::fs::read_dir(&src).map_err(|e| format!("读取图片目录失败: {e}"))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("读取图片文件信息失败: {e}"))?;
                 let p = entry.path();
                 if p.is_file() {
                     let is_img = p
@@ -1182,6 +1232,16 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
             return Err("所选目录中未找到支持的图片文件 (jpg/png/webp/tif)".to_string());
         }
 
+        total_files = files.len();
+        on_progress(AssetImportProgress {
+            phase: AssetImportPhase::Importing,
+            processed_files: 0,
+            total_files: Some(total_files),
+            current_file: files[0]
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string()),
+        });
+
         for p in files {
             let fname = p.file_name().unwrap().to_string_lossy().to_string();
             let final_p = match req.import_mode.as_str() {
@@ -1201,26 +1261,50 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
                 _ => p,
             };
             let dims = image::image_dimensions(&final_p).ok();
-            conn.execute(
+            media_records.push((final_p, fname.clone(), dims));
+            item_count += 1;
+            on_progress(AssetImportProgress {
+                phase: AssetImportPhase::Importing,
+                processed_files: item_count,
+                total_files: Some(total_files),
+                current_file: Some(fname),
+            });
+        }
+
+        target_dir.to_string_lossy().to_string()
+    };
+
+    on_progress(AssetImportProgress {
+        phase: AssetImportPhase::Saving,
+        processed_files: total_files,
+        total_files: Some(total_files),
+        current_file: None,
+    });
+    // Keep filesystem work outside the write transaction, then register the batch
+    // atomically instead of forcing one disk commit for every individual image.
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启素材导入事务失败: {e}"))?;
+    {
+        let mut insert = tx.prepare_cached(
                 "INSERT INTO media_items (batch_id, file_path, file_name, status, width, height, created_at)
-                 VALUES (?1, ?2, ?3, 'keep', ?4, ?5, ?6)",
-                params![
+                 VALUES (?1, ?2, ?3, 'keep', ?4, ?5, ?6)"
+        ).map_err(|e| format!("准备素材记录写入失败: {e}"))?;
+        for (final_p, fname, dims) in media_records {
+            insert
+                .execute(params![
                     batch_id,
                     final_p.to_string_lossy().to_string(),
                     fname,
                     dims.map(|d| d.0 as i64),
                     dims.map(|d| d.1 as i64),
                     created_at
-                ],
-            )
-            .map_err(|e| format!("写入素材记录失败: {e}"))?;
-            item_count += 1;
+                ])
+                .map_err(|e| format!("写入素材记录失败: {e}"))?;
         }
+    }
 
-        target_dir.to_string_lossy().to_string()
-    };
-
-    conn.execute(
+    tx.execute(
         "INSERT INTO batches (id, name, source_type, import_mode, source_path, local_path, extracted_dir, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
         params![
@@ -1234,6 +1318,14 @@ pub fn import_project_assets(req: ImportAssetsRequest) -> Result<AssetBatch, Str
         ],
     )
     .map_err(|e| format!("保存素材批次失败: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("提交素材导入记录失败: {e}"))?;
+    on_progress(AssetImportProgress {
+        phase: AssetImportPhase::Completed,
+        processed_files: total_files,
+        total_files: Some(total_files),
+        current_file: None,
+    });
 
     Ok(AssetBatch {
         id: batch_id,
@@ -1905,7 +1997,7 @@ pub fn allocate_next_training_version(project_dir: &Path) -> Result<(String, Str
             .unwrap_or(0);
         let model_dir = project_dir.join("models").join(&version_id);
         let run_dir = project_dir.join("training").join(format!("run_{:03}", num));
-        if exists_db == 0 && !model_dir.exists() {
+        if exists_db == 0 && !model_dir.exists() && !run_dir.exists() {
             std::fs::create_dir_all(&run_dir).map_err(|e| format!("创建训练目录失败: {e}"))?;
             std::fs::create_dir_all(&model_dir).map_err(|e| format!("创建模型版本目录失败: {e}"))?;
             return Ok((version_id, version_name, run_dir, model_dir));
@@ -2051,6 +2143,161 @@ pub fn get_mask_set(project_dir: &Path, mask_set_id: &str) -> Result<MaskSet, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asset_import_test_dir(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "3dgs_import_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn write_import_test_images(source: &Path) {
+        std::fs::create_dir_all(source).unwrap();
+        for name in ["a.png", "b.png"] {
+            image::RgbImage::from_pixel(3, 2, image::Rgb([20, 80, 120]))
+                .save(source.join(name))
+                .unwrap();
+        }
+        std::fs::write(source.join("ignored.txt"), b"not an image").unwrap();
+    }
+
+    #[test]
+    fn asset_import_images_report_progress_and_preserve_modes() {
+        let base = asset_import_test_dir("images");
+        for mode in ["copy", "reference", "move"] {
+            let project = base.join(format!("project_{mode}"));
+            let source = base.join(format!("source_{mode}"));
+            std::fs::create_dir_all(&project).unwrap();
+            write_import_test_images(&source);
+            let mut events = Vec::new();
+            let batch = import_project_assets(
+                ImportAssetsRequest {
+                    project_dir: project.to_string_lossy().into_owned(),
+                    source_type: "images".to_string(),
+                    import_mode: mode.to_string(),
+                    source_path: source.to_string_lossy().into_owned(),
+                    batch_name: Some("Test images".to_string()),
+                },
+                |progress| {
+                    if progress.phase == AssetImportPhase::Completed {
+                        let conn = open_project_db(&project).unwrap();
+                        let count: i64 = conn
+                            .query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(count, 2, "Completion must follow the database commit");
+                    }
+                    events.push(progress);
+                },
+            )
+            .unwrap();
+            assert_eq!(batch.item_count, 2);
+            let items = list_batch_media(&project.to_string_lossy(), &batch.id).unwrap();
+            assert_eq!(items.len(), 2);
+            for item in items {
+                assert_eq!((item.width, item.height), (Some(3), Some(2)));
+                assert!(Path::new(&item.file_path).is_file());
+                assert_eq!(source.join(&item.file_name).exists(), mode != "move");
+                assert_eq!(
+                    Path::new(&item.file_path).starts_with(&source),
+                    mode == "reference"
+                );
+            }
+            assert_eq!(events.first().unwrap().phase, AssetImportPhase::Scanning);
+            assert_eq!(events.last().unwrap().phase, AssetImportPhase::Completed);
+            let processed: Vec<_> = events
+                .iter()
+                .filter(|p| p.phase == AssetImportPhase::Importing)
+                .map(|p| p.processed_files)
+                .collect();
+            assert_eq!(processed, vec![0, 1, 2]);
+            assert_eq!(events.last().unwrap().total_files, Some(2));
+            let json = serde_json::to_value(events.last().unwrap()).unwrap();
+            assert_eq!(json["phase"], "completed");
+            assert_eq!(json["processedFiles"], 2);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn asset_import_video_reports_file_progress_without_image_records() {
+        let base = asset_import_test_dir("video");
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let source = base.join("sample.mp4");
+        std::fs::write(&source, b"video fixture").unwrap();
+        let mut events = Vec::new();
+        let batch = import_project_assets(
+            ImportAssetsRequest {
+                project_dir: project.to_string_lossy().into_owned(),
+                source_type: "video".to_string(),
+                import_mode: "copy".to_string(),
+                source_path: source.to_string_lossy().into_owned(),
+                batch_name: None,
+            },
+            |progress| events.push(progress),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(batch.local_path).unwrap(), b"video fixture");
+        assert!(source.is_file());
+        assert_eq!(batch.item_count, 0);
+        assert!(list_batch_media(&project.to_string_lossy(), &batch.id)
+            .unwrap()
+            .is_empty());
+        assert!(events.iter().any(|p| p.phase == AssetImportPhase::Importing
+            && p.current_file.as_deref() == Some("sample.mp4")
+            && p.total_files == Some(1)));
+        assert_eq!(events.last().unwrap().processed_files, 1);
+        assert_eq!(events.last().unwrap().phase, AssetImportPhase::Completed);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn asset_import_failed_registration_rolls_back_all_records() {
+        let base = asset_import_test_dir("rollback");
+        let project = base.join("project");
+        let source = base.join("source");
+        std::fs::create_dir_all(&project).unwrap();
+        write_import_test_images(&source);
+        {
+            let conn = open_project_db(&project).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER reject_second_image BEFORE INSERT ON media_items
+                    WHEN NEW.file_name = 'b.png' BEGIN SELECT RAISE(FAIL, 'test failure'); END;",
+            )
+            .unwrap();
+        }
+        let mut events = Vec::new();
+        let result = import_project_assets(
+            ImportAssetsRequest {
+                project_dir: project.to_string_lossy().into_owned(),
+                source_type: "images".to_string(),
+                import_mode: "reference".to_string(),
+                source_path: source.to_string_lossy().into_owned(),
+                batch_name: None,
+            },
+            |progress| events.push(progress),
+        );
+        assert!(result.is_err());
+        assert!(!events
+            .iter()
+            .any(|p| p.phase == AssetImportPhase::Completed));
+        let conn = open_project_db(&project).unwrap();
+        for table in ["batches", "media_items"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        drop(conn);
+        assert!(source.join("a.png").is_file());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     fn sample_initial_view() -> ModelInitialView {
         ModelInitialView {

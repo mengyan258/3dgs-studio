@@ -126,7 +126,7 @@ export function App() {
 
   const refreshActiveProject = useCallback(() => {
     if (!activeProject) return;
-    invoke<ProjectDetail>("get_project_detail_cmd", {
+    return invoke<ProjectDetail>("get_project_detail_cmd", {
       projectDir: activeProject.summary.projectDir,
     })
       .then((detail) => {

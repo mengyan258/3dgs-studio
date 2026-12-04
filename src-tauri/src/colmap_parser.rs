@@ -178,6 +178,17 @@ fn parse_cameras_bin(path: &Path) -> Result<HashMap<u32, CameraIntrinsics>, Stri
     Ok(map)
 }
 
+pub fn read_registered_images(model_dir: &Path) -> Result<Vec<ColmapCameraPose>, String> {
+    let cameras = HashMap::new();
+    if model_dir.join("images.bin").is_file() {
+        parse_images_bin(&model_dir.join("images.bin"), &cameras)
+    } else if model_dir.join("images.txt").is_file() {
+        parse_images_txt(&model_dir.join("images.txt"), &cameras)
+    } else {
+        Err(format!("未找到已注册图像列表: {}", model_dir.display()))
+    }
+}
+
 fn parse_images_bin(
     path: &Path,
     cameras: &HashMap<u32, CameraIntrinsics>,
@@ -328,11 +339,14 @@ fn parse_images_txt(
     let mut expect_points_line = false;
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.starts_with('#') {
             continue;
         }
         if expect_points_line {
             expect_points_line = false;
+            continue;
+        }
+        if trimmed.is_empty() {
             continue;
         }
         expect_points_line = true;

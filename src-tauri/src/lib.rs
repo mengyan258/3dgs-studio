@@ -34,7 +34,7 @@ use project_store::{
     bind_model_geometry_run, create_studio_project, get_project_detail, import_project_assets,
     list_batch_media, list_studio_projects, mark_all_projects_interrupted_runs_on_startup,
     open_studio_project, preview_vggt_keyframes, register_model_version, set_active_geometry_run,
-    set_active_mask_set, update_media_status, AssetBatch, CreateProjectRequest,
+    set_active_mask_set, update_media_status, AssetBatch, AssetImportProgress, CreateProjectRequest,
     ImportAssetsRequest, KeyframeCandidate, MaskSet, MediaItem, MediaQualitySummary, ModelInitialView,
     ModelVersion, ProjectDetail, StudioProjectSummary,
 };
@@ -105,8 +105,10 @@ fn open_project_cmd(project_dir: String) -> Result<ProjectDetail, String> {
 }
 
 #[tauri::command]
-fn get_project_detail_cmd(project_dir: String) -> Result<ProjectDetail, String> {
-    get_project_detail(&project_dir)
+async fn get_project_detail_cmd(project_dir: String) -> Result<ProjectDetail, String> {
+    tokio::task::spawn_blocking(move || get_project_detail(&project_dir))
+        .await
+        .map_err(|e| format!("读取项目详情任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -139,13 +141,36 @@ async fn save_model_initial_view_cmd(
 }
 
 #[tauri::command]
-fn import_assets_cmd(req: ImportAssetsRequest) -> Result<AssetBatch, String> {
-    import_project_assets(req)
+async fn import_assets_cmd(
+    req: ImportAssetsRequest,
+    on_progress: tauri::ipc::Channel<AssetImportProgress>,
+) -> Result<AssetBatch, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut last_sent: Option<(project_store::AssetImportPhase, std::time::Instant)> = None;
+        import_project_assets(req, |progress| {
+            let now = std::time::Instant::now();
+            let should_send = last_sent.as_ref().map_or(true, |(phase, time)| {
+                *phase != progress.phase || now.duration_since(*time).as_millis() >= 100
+            }) || progress.processed_files == 0
+                || progress.total_files == Some(progress.processed_files);
+            if should_send {
+                last_sent = Some((progress.phase, now));
+                let _ = on_progress.send(progress);
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("素材导入任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn list_batch_media_cmd(project_dir: String, batch_id: String) -> Result<Vec<MediaItem>, String> {
-    list_batch_media(&project_dir, &batch_id)
+async fn list_batch_media_cmd(
+    project_dir: String,
+    batch_id: String,
+) -> Result<Vec<MediaItem>, String> {
+    tokio::task::spawn_blocking(move || list_batch_media(&project_dir, &batch_id))
+        .await
+        .map_err(|e| format!("读取批次素材任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -499,6 +524,15 @@ async fn start_native_training(
 }
 
 #[tauri::command]
+async fn list_training_checkpoints(
+    project_dir: String,
+) -> Result<Vec<training::types::TrainingCheckpointDto>, String> {
+    tokio::task::spawn_blocking(move || {
+        training::checkpoints::list_training_checkpoints(Path::new(&project_dir))
+    }).await.map_err(|e| format!("读取训练检查点失败: {e}"))?
+}
+
+#[tauri::command]
 async fn pause_training(
     state: State<'_, AppState>,
     session_id: String,
@@ -609,6 +643,14 @@ async fn get_geometry_sparse_data(
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn get_geometry_registration_report(
+    project_dir: String, run_id: String,
+) -> Result<reconstruction::registration::GeometryRegistrationReport, String> {
+    tokio::task::spawn_blocking(move || reconstruction::registration::load_registration_report(Path::new(&project_dir), &run_id))
+        .await.map_err(|e| format!("读取注册状态任务异常: {e}"))?
 }
 
 #[derive(serde::Serialize)]
@@ -810,6 +852,7 @@ pub fn run() {
             start_sam2_propagate,
             get_native_engine_info,
             start_native_training,
+            list_training_checkpoints,
             pause_training,
             resume_training,
             cancel_training,
@@ -826,6 +869,7 @@ pub fn run() {
             crop_ply,
             get_colmap_sparse_data,
             get_geometry_sparse_data,
+            get_geometry_registration_report,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

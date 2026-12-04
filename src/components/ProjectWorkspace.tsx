@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
@@ -18,6 +18,7 @@ import {
   Image as ImageIcon,
   Layers,
   LayoutDashboard,
+  LoaderCircle,
   Play,
   Plus,
   RefreshCw,
@@ -30,6 +31,7 @@ import {
 import {
   AiEnvReport,
   AssetBatch,
+  AssetImportProgress,
   ColmapProgressPayload,
   ColmapSparseSnapshot,
   ExportFormat,
@@ -44,15 +46,18 @@ import {
   ProcessLogPayload,
   ProcessStatusPayload,
   ProjectDetail,
+  RegistrationStatus,
   ToolchainInfo,
   TrainProgressPayload,
   TrainSnapshotPayload,
+  TrainingCheckpoint,
   WorkspaceModule,
 } from "../types";
 import { HelpTip } from "./HelpTip";
 import { LossChart } from "./LossChart";
 import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
+import { registrationLabels, useGeometryRegistration } from "../hooks/useGeometryRegistration";
 import { ProcessTab } from "../utils/hashRouter";
 import { formatBytes } from "../utils/splatViewerUtils";
 import { LiveBrushState, nativeTrainer, WebGpuSupportInfo } from "../brush/nativeTrainer";
@@ -98,7 +103,7 @@ interface ProjectWorkspaceProps {
   activeModelPath: string;
   onModelPathChange: (path: string) => void;
   onSelectGeometrySnapshot: (snap: ColmapSparseSnapshot | null) => void;
-  onRefreshProject: () => void;
+  onRefreshProject: () => void | Promise<void>;
   onOpenToolsModal: () => void;
   onStopProcess: () => void;
   onClearLogs: () => void;
@@ -159,11 +164,24 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [importMode, setImportMode] = useState<"copy" | "move" | "reference">("copy");
   const [importSourcePath, setImportSourcePath] = useState("");
   const [importBatchName, setImportBatchName] = useState("");
+  const [importingAssets, setImportingAssets] = useState(false);
+  const [importProgress, setImportProgress] = useState<AssetImportProgress | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importResult, setImportResult] = useState<string | null>(null);
+  const [pendingImportedBatchId, setPendingImportedBatchId] = useState<string | null>(null);
+  const activeImportRef = useRef<object | null>(null);
   const [batchMedia, setBatchMedia] = useState<MediaItem[]>([]);
+  const [loadingBatchMedia, setLoadingBatchMedia] = useState(false);
+  const [batchMediaError, setBatchMediaError] = useState<string | null>(null);
+  const mediaRequestRef = useRef(0);
+  const mediaBatchRef = useRef("");
   const [numFramesTarget, setNumFramesTarget] = useState(150);
   const [mediaFilter, setMediaFilter] = useState<"all" | "keep" | "excluded">("all");
   const [thumbSize, setThumbSize] = useState<"sm" | "md" | "lg">("md");
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [allAssetBatches, setAllAssetBatches] = useState(false);
+  const [registrationRunId, setRegistrationRunId] = useState("");
+  const [registrationFilter, setRegistrationFilter] = useState<RegistrationStatus | "all" | "outside_main">("all");
 
   // Asset quality diagnostics
   const [qualitySummary, setQualitySummary] = useState<MediaQualitySummary | null>(null);
@@ -174,6 +192,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [cameraType, setCameraType] = useState("perspective");
   const [matcherType, setMatcherType] = useState("sequential");
   const [useGpuColmap, setUseGpuColmap] = useState(true);
+  const [colmapMode, setColmapMode] = useState<"new" | "continue">("new");
+  const [baseRunId, setBaseRunId] = useState("");
+  const [startingGeometry, setStartingGeometry] = useState(false);
+  const [geometryStartError, setGeometryStartError] = useState<string | null>(null);
 
   const [vggtMaxFrames, setVggtMaxFrames] = useState<number>(
     aiEnv?.recommendedMaxFrames ?? 24
@@ -192,6 +214,18 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [inspectedRunId, setInspectedRunId] = useState<string>(
     project.activeGeometryRunId || ""
   );
+  const completedColmapRuns = useMemo(() => project.reconRuns.filter(
+    (run) => run.engine === "colmap" && run.status === "completed"
+  ), [project.reconRuns]);
+  const defaultColmapRunId = completedColmapRuns.find((run) => run.id === project.activeGeometryRunId)?.id
+    ?? completedColmapRuns[0]?.id ?? "";
+  const selectedRegistrationRun = completedColmapRuns.some((run) => run.id === registrationRunId)
+    ? registrationRunId : defaultColmapRunId;
+  const selectedBaseRun = completedColmapRuns.some((run) => run.id === baseRunId)
+    ? baseRunId : defaultColmapRunId;
+  const registration = useGeometryRegistration(project.summary.projectDir, selectedRegistrationRun);
+  const baseRegistration = useGeometryRegistration(project.summary.projectDir,
+    colmapMode === "continue" ? selectedBaseRun : "");
 
   // Brush training config + decoupled inputs
   const [trainGeoRunId, setTrainGeoRunId] = useState<string>(
@@ -211,6 +245,29 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [maxResolution, setMaxResolution] = useState(1920);
   const [maxSplats, setMaxSplats] = useState(10000000);
   const [extraArgs, setExtraArgs] = useState("");
+  const [trainingCheckpoints, setTrainingCheckpoints] = useState<TrainingCheckpoint[]>([]);
+  const [checkpointKey, setCheckpointKey] = useState("");
+  const [checkpointLoadError, setCheckpointLoadError] = useState<string | null>(null);
+  const resumeCheckpoint = trainingCheckpoints.find(
+    (checkpoint) => `${checkpoint.runId}/${checkpoint.fileName}` === checkpointKey
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (liveBrushState.isTraining) return;
+    setTrainingCheckpoints([]);
+    setCheckpointKey("");
+    setCheckpointLoadError(null);
+    if (activeModule !== "train") return;
+    invoke<TrainingCheckpoint[]>("list_training_checkpoints", {
+      projectDir: project.summary.projectDir,
+    }).then((checkpoints) => {
+      if (!cancelled) setTrainingCheckpoints(checkpoints);
+    }).catch((error) => {
+      if (!cancelled) setCheckpointLoadError(String(error));
+    });
+    return () => { cancelled = true; };
+  }, [project.summary.projectDir, activeModule, liveBrushState.isTraining]);
 
   // Historical model manual geometry binding
   const [bindGeoChoices, setBindGeoChoices] = useState<Record<string, string>>({});
@@ -232,15 +289,49 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    setImportingAssets(false);
+    setImportProgress(null);
+    setImportError(null);
+    setImportResult(null);
+    setPendingImportedBatchId(null);
+    setAllAssetBatches(false);
+    setRegistrationRunId("");
+    setRegistrationFilter("all");
+    setColmapMode("new");
+    setBaseRunId("");
+    setGeometryStartError(null);
+    setBatchMedia([]);
+    setLightboxIndex(null);
+    mediaBatchRef.current = "";
+    return () => {
+      activeImportRef.current = null;
+      mediaRequestRef.current += 1;
+    };
+  }, [project.summary.projectDir]);
+
+  useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
   // Select first batch automatically if none selected
   useEffect(() => {
+    // Wait for project refresh before selecting a newly imported batch, otherwise
+    // the old batch list would immediately reset the selection to an older batch.
+    if (pendingImportedBatchId) {
+      if (project.batches.some((b) => b.id === pendingImportedBatchId)) {
+        setSelectedBatchId(pendingImportedBatchId);
+        setPendingImportedBatchId(null);
+        setMediaFilter("all");
+        setAllAssetBatches(false);
+        setRegistrationFilter("all");
+        setLightboxIndex(null);
+      }
+      return;
+    }
     if (project.batches.length > 0 && !project.batches.some((b) => b.id === selectedBatchId)) {
       setSelectedBatchId(project.batches[0].id);
     }
-  }, [project.batches, selectedBatchId]);
+  }, [project.batches, selectedBatchId, pendingImportedBatchId]);
 
   // Sync export default path
   useEffect(() => {
@@ -253,27 +344,43 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     () => project.batches.find((b) => b.id === selectedBatchId) ?? null,
     [project.batches, selectedBatchId]
   );
-  const selectedBatchSyncKey = selectedBatch
+  const selectedBatchSyncKey = allAssetBatches ? project.batches.map((batch) => `${batch.id}:${batch.itemCount}:${batch.extractedDir}`).join("|") : selectedBatch
     ? `${selectedBatch.id}:${selectedBatch.itemCount}:${selectedBatch.extractedDir ?? ""}`
     : "";
 
   const loadBatchMedia = useCallback(
     async (batchId: string) => {
-      if (!batchId) {
+      const requestId = ++mediaRequestRef.current;
+      setBatchMediaError(null);
+      if (mediaBatchRef.current !== batchId) {
+        mediaBatchRef.current = batchId;
         setBatchMedia([]);
+      }
+      if (!batchId && !allAssetBatches) {
+        setBatchMedia([]);
+        setLoadingBatchMedia(false);
         return;
       }
+      setLoadingBatchMedia(true);
       try {
-        const items = await invoke<MediaItem[]>("list_batch_media_cmd", {
+        const fetchBatch = (id: string) => invoke<MediaItem[]>("list_batch_media_cmd", {
           projectDir: project.summary.projectDir,
-          batchId,
+          batchId: id,
         });
-        setBatchMedia(items);
+        const items = allAssetBatches
+          ? (await Promise.all(project.batches.map((batch) => fetchBatch(batch.id)))).flat()
+          : await fetchBatch(batchId);
+        if (requestId === mediaRequestRef.current) setBatchMedia(items);
       } catch (err) {
-        onSystemLog(`[Assets] 读取批次素材失败: ${String(err)}`);
+        if (requestId === mediaRequestRef.current) {
+          setBatchMediaError(String(err));
+          onSystemLog(`[Assets] 读取批次素材失败: ${String(err)}`);
+        }
+      } finally {
+        if (requestId === mediaRequestRef.current) setLoadingBatchMedia(false);
       }
     },
-    [project.summary.projectDir, onSystemLog]
+    [project.summary.projectDir, onSystemLog, allAssetBatches, selectedBatchSyncKey]
   );
 
   useEffect(() => {
@@ -304,8 +411,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   };
 
   const handleImportAssets = async () => {
-    if (!importSourcePath.trim()) return;
+    if (!importSourcePath.trim() || activeImportRef.current) return;
+    const request = {};
+    activeImportRef.current = request;
+    setImportingAssets(true);
+    setImportError(null);
+    setImportResult(null);
+    setImportProgress({ phase: "scanning", processedFiles: 0, totalFiles: null, currentFile: null });
     try {
+      const onProgress = new Channel<AssetImportProgress>((progress) => {
+        if (activeImportRef.current === request) setImportProgress(progress);
+      });
       const batch = await invoke<AssetBatch>("import_assets_cmd", {
         req: {
           projectDir: project.summary.projectDir,
@@ -314,16 +430,42 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           sourcePath: importSourcePath.trim(),
           batchName: importBatchName.trim() || null,
         },
+        onProgress,
       });
+      if (activeImportRef.current !== request) return;
       setImportSourcePath("");
       setImportBatchName("");
-      setSelectedBatchId(batch.id);
-      onRefreshProject();
+      setPendingImportedBatchId(batch.id);
+      setImportProgress((prev) => prev ? { ...prev, phase: "completed", currentFile: null } : prev);
+      await onRefreshProject();
+      if (activeImportRef.current !== request) return;
+      setImportResult(batch.sourceType === "video"
+        ? `已导入视频「${batch.name}」，可在右侧开始抽帧。`
+        : `已导入「${batch.name}」，共 ${batch.itemCount.toLocaleString()} 张图片。`);
       onSystemLog(`[Assets] 已导入素材批次 ${batch.name} (${batch.id})`);
     } catch (err) {
-      onSystemLog(`[Assets Error] ${String(err)}`);
+      if (activeImportRef.current === request) {
+        setImportError(String(err));
+        onSystemLog(`[Assets Error] ${String(err)}`);
+      }
+    } finally {
+      if (activeImportRef.current === request) {
+        activeImportRef.current = null;
+        setImportingAssets(false);
+      }
     }
   };
+
+  const importProgressPercent = importProgress?.phase === "importing" && importProgress.totalFiles
+    ? Math.min(100, Math.floor(importProgress.processedFiles / importProgress.totalFiles * 100))
+    : null;
+  const importPhaseLabel = importProgress?.phase === "saving"
+    ? "正在保存素材记录…"
+    : importProgress?.phase === "completed"
+    ? "正在刷新素材列表…"
+    : importProgress?.phase === "importing"
+    ? ({ copy: "正在复制素材…", move: "正在移动素材…", reference: "正在登记素材…" }[importMode])
+    : "正在扫描素材…";
 
   const handleExtractFrames = async (batch: AssetBatch) => {
     try {
@@ -433,11 +575,23 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     return { keepCount: keep, excludedCount: batchMedia.length - keep };
   }, [batchMedia]);
 
-  const filteredMedia = useMemo(() => {
-    if (mediaFilter === "keep") return batchMedia.filter((m) => m.status === "keep");
-    if (mediaFilter === "excluded") return batchMedia.filter((m) => m.status !== "keep");
-    return batchMedia;
-  }, [batchMedia, mediaFilter]);
+  const registrationStatuses = useMemo(() => {
+    if (!registration.report) return undefined;
+    const statuses = new Map<number, RegistrationStatus>(registration.report.images.map((image) => [image.mediaId, image.status]));
+    for (const item of batchMedia) if (!statuses.has(item.id)) statuses.set(item.id, "not_in_run");
+    return statuses;
+  }, [registration.report, batchMedia]);
+  const filteredMedia = useMemo(() => batchMedia.filter((item) => {
+    if (mediaFilter === "keep" && item.status !== "keep") return false;
+    if (mediaFilter === "excluded" && item.status === "keep") return false;
+    if (registrationFilter === "all") return true;
+    if (!registrationStatuses) return false;
+    const status = registrationStatuses.get(item.id);
+    return registrationFilter === "outside_main"
+      ? status === "unregistered" || status === "not_extracted" || status === "other_model"
+      : status === registrationFilter;
+  }), [batchMedia, mediaFilter, registrationFilter, registrationStatuses]);
+  useEffect(() => { setLightboxIndex(null); }, [mediaFilter, registrationFilter, selectedRegistrationRun, selectedBatchId, allAssetBatches]);
 
   // Preload adjacent full-res images when lightbox is open
   useEffect(() => {
@@ -605,6 +759,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   };
 
   const handleRunColmap = async () => {
+    if (startingGeometry) return;
+    setStartingGeometry(true);
+    setGeometryStartError(null);
     onResetColmap();
     setConsoleCollapsed(false);
     try {
@@ -613,14 +770,26 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           projectDir: project.summary.projectDir,
           engine: "colmap",
           selectedMediaIds: null,
+          baseGeometryRunId: colmapMode === "continue" ? selectedBaseRun : null,
           cameraType,
           matcherType,
           useGpuColmap,
         },
       });
     } catch (err) {
+      setGeometryStartError(String(err));
       onSystemLog(`[COLMAP Error] ${String(err)}`);
+    } finally {
+      setStartingGeometry(false);
     }
+  };
+
+  const showRegistrationPhotos = (runId: string) => {
+    setRegistrationRunId(runId);
+    setRegistrationFilter("outside_main");
+    setMediaFilter("all");
+    setAllAssetBatches(true);
+    setActiveModule("assets");
   };
 
   const handleRunVggt = async (overrideMaxFrames?: number) => {
@@ -720,6 +889,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         evalEvery: evalEvery > 0 ? evalEvery : 1000,
         evalSplitEvery: evalSplitEvery > 0 ? evalSplitEvery : null,
         extraArgs,
+        resumeCheckpoint: resumeCheckpoint
+          ? { runId: resumeCheckpoint.runId, fileName: resumeCheckpoint.fileName }
+          : null,
+        resumeMaxSplats: resumeCheckpoint ? maxSplats : null,
       });
     } catch (err) {
       const msg = String(err);
@@ -1017,12 +1190,14 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <div className="segmented">
                       <button
                         className={importType === "video" ? "active" : ""}
+                        disabled={importingAssets}
                         onClick={() => setImportType("video")}
                       >
                         视频
                       </button>
                       <button
                         className={importType === "images" ? "active" : ""}
+                        disabled={importingAssets}
                         onClick={() => setImportType("images")}
                       >
                         图片文件夹
@@ -1041,6 +1216,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     </label>
                     <select
                       value={importMode}
+                      disabled={importingAssets}
                       onChange={(e) =>
                         setImportMode(e.target.value as "copy" | "move" | "reference")
                       }
@@ -1055,6 +1231,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <label>批次名称（选填）</label>
                     <input
                       value={importBatchName}
+                      disabled={importingAssets}
                       onChange={(e) => setImportBatchName(e.target.value)}
                       placeholder="例如：厂房东侧补拍"
                     />
@@ -1065,10 +1242,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <div className="input-with-btn">
                       <input
                         value={importSourcePath}
+                        disabled={importingAssets}
                         onChange={(e) => setImportSourcePath(e.target.value)}
                         placeholder="选择路径..."
                       />
-                      <button onClick={handlePickImportSource}>
+                      <button onClick={handlePickImportSource} disabled={importingAssets}>
                         <FolderOpen size={14} />
                       </button>
                     </div>
@@ -1076,15 +1254,38 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
 
                   <button
                     className="primary-btn full-width"
-                    disabled={!importSourcePath.trim()}
+                    disabled={importingAssets || !importSourcePath.trim()}
                     onClick={handleImportAssets}
                   >
-                    <Plus size={14} /> 导入素材批次
+                    {importingAssets ? <LoaderCircle size={14} className="loading-spin" /> : <Plus size={14} />}
+                    {importingAssets ? "正在导入…" : "导入素材批次"}
                   </button>
+                  {importingAssets && (
+                    <div className="asset-import-status" role="status" aria-live="polite">
+                      <strong>{importPhaseLabel}</strong>
+                      {importProgress?.totalFiles != null && (
+                        <span>已处理 {importProgress.processedFiles.toLocaleString()} / {importProgress.totalFiles.toLocaleString()} 个文件</span>
+                      )}
+                      {importProgress?.currentFile && (
+                        <span className="asset-import-file" title={importProgress.currentFile}>{importProgress.currentFile}</span>
+                      )}
+                      <div className="progress-track" role="progressbar" aria-label="素材导入进度"
+                        aria-valuemin={0} aria-valuemax={100} aria-valuenow={importProgressPercent ?? undefined}>
+                        <div className={`progress-fill ${importProgressPercent === null ? "indeterminate" : ""}`}
+                          style={importProgressPercent === null ? undefined : { width: `${importProgressPercent}%` }} />
+                      </div>
+                    </div>
+                  )}
+                  {importError && <div className="asset-import-status error-text" role="alert">导入失败：{importError}</div>}
+                  {importResult && <div className="asset-import-status tag-ok" role="status">{importResult}</div>}
                 </section>
 
                 <section className="config-card">
                   <h3>已有素材批次 ({project.batches.length})</h3>
+                  {project.batches.length > 0 && (
+                    <button className={allAssetBatches ? "primary-btn full-width" : "mini-btn full-width"}
+                      onClick={() => setAllAssetBatches(true)}>查看全部批次照片</button>
+                  )}
                   {project.batches.length === 0 ? (
                     <div className="empty-hint">尚未导入任何素材</div>
                   ) : (
@@ -1092,8 +1293,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       {project.batches.map((b) => (
                         <div
                           key={b.id}
-                          className={`batch-item ${selectedBatchId === b.id ? "selected" : ""}`}
-                          onClick={() => setSelectedBatchId(b.id)}
+                          className={`batch-item ${!allAssetBatches && selectedBatchId === b.id ? "selected" : ""}`}
+                          onClick={() => { setAllAssetBatches(false); setSelectedBatchId(b.id); }}
                         >
                           <div className="batch-item-top">
                             <strong>
@@ -1112,15 +1313,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 </section>
               </div>
 
-              <div className="assets-right">
-                {selectedBatch ? (
+              <div className="assets-right" aria-busy={loadingBatchMedia}>
+                {selectedBatch || allAssetBatches ? (
                   <>
                     <div className="assets-toolbar">
                       <div>
-                        <strong>{selectedBatch.name}</strong> ({selectedBatch.id}) —{" "}
-                        {selectedBatch.sourceType === "video" ? "视频源" : "图片集"}
+                        {allAssetBatches ? <strong>全部批次照片</strong> : selectedBatch && <>
+                          <strong>{selectedBatch.name}</strong> ({selectedBatch.id}) —{" "}
+                          {selectedBatch.sourceType === "video" ? "视频源" : "图片集"}
+                        </>}
                       </div>
-                      {selectedBatch.sourceType === "video" && (
+                      {!allAssetBatches && selectedBatch?.sourceType === "video" && (
                         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                           <span className="label-with-tip" style={{ fontSize: 12, color: "#94a3b8" }}>
                             目标帧数
@@ -1187,6 +1390,36 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </div>
                     )}
 
+                    {completedColmapRuns.length > 0 && (
+                      <div className="registration-toolbar">
+                        <div className="registration-controls">
+                          <label>注册状态版本
+                            <select value={selectedRegistrationRun} onChange={(event) => setRegistrationRunId(event.target.value)}>
+                              {completedColmapRuns.map((run) => <option key={run.id} value={run.id}>{run.id}</option>)}
+                            </select>
+                          </label>
+                          <label>筛选照片
+                            <select value={registrationFilter} onChange={(event) => setRegistrationFilter(event.target.value as typeof registrationFilter)}>
+                              <option value="all">全部注册状态</option>
+                              <option value="outside_main">未进入主模型（含其他子模型）</option>
+                              <option value="unregistered">未注册到任何模型</option>
+                              <option value="other_model">仅在其他子模型</option>
+                              <option value="not_extracted">未提取特征</option>
+                              <option value="registered">主模型已注册</option>
+                              <option value="not_in_run">未参与此版本（含补拍）</option>
+                            </select>
+                          </label>
+                        </div>
+                        {registration.loading && <span role="status"><LoaderCircle size={13} className="loading-spin" /> 正在读取注册状态…</span>}
+                        {registration.error && <div className="error-text" role="alert">{registration.error} <button className="mini-btn" onClick={registration.reload}>重试</button></div>}
+                        {registration.report && <>
+                          <div>此版本 {registration.report.totalImages} 张：主模型 {registration.report.registeredCount} · 其他子模型 {registration.report.otherModelCount} · 未注册 {registration.report.unregisteredCount} · 未提取 {registration.report.notExtractedCount}。当前筛选 {filteredMedia.length} 张。</div>
+                          <div className="muted">状态对应所选历史版本；点击照片可保留 / 排除，排除后可恢复。补拍导入后在「几何重建 → 增量续建」处理。</div>
+                          {registration.report.warnings.map((warning) => <div className="error-text" key={warning}>{warning}</div>)}
+                        </>}
+                      </div>
+                    )}
+
                     {batchMedia.length > 0 && (
                       <div className="media-curation-bar">
                         <div className="segmented">
@@ -1215,23 +1448,23 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             className="mini-btn"
                             onClick={() =>
                               handleBatchStatus(
-                                batchMedia.filter((m) => m.status !== "keep").map((m) => m.id),
+                                filteredMedia.filter((m) => m.status !== "keep").map((m) => m.id),
                                 "keep"
                               )
                             }
                           >
-                            全部保留
+                            保留当前筛选 ({filteredMedia.length})
                           </button>
                           <button
                             className="mini-btn"
                             onClick={() =>
                               handleBatchStatus(
-                                batchMedia.filter((m) => m.status !== "excluded").map((m) => m.id),
+                                filteredMedia.filter((m) => m.status !== "excluded").map((m) => m.id),
                                 "excluded"
                               )
                             }
                           >
-                            全部排除
+                            排除当前筛选 ({filteredMedia.length})
                           </button>
                           <button
                             className="mini-btn"
@@ -1242,7 +1475,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           </button>
                           <button
                             className="mini-btn"
-                            disabled={analyzingQuality}
+                            disabled={analyzingQuality || allAssetBatches}
                             onClick={() => handleAnalyzeBatchQuality(false)}
                             title="计算清晰度与近似重复帧（仅提示低纹理/模糊风险，不自动删除图片）"
                           >
@@ -1272,7 +1505,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </div>
                     )}
 
-                    {qualitySummary && qualitySummary.batchId === selectedBatch.id && (
+                    {!allAssetBatches && qualitySummary && qualitySummary.batchId === selectedBatch?.id && (
                       <div
                         style={{
                           padding: "6px 12px",
@@ -1299,19 +1532,29 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </div>
                     )}
 
-                    {filteredMedia.length === 0 ? (
+                    {loadingBatchMedia && batchMedia.length === 0 ? (
+                      <div className="empty-hint" style={{ padding: 40 }} role="status">
+                        <LoaderCircle size={20} className="loading-spin" /> 正在加载批次素材…
+                      </div>
+                    ) : batchMediaError ? (
+                      <div className="empty-hint error-text" style={{ padding: 40 }} role="alert">
+                        <p>加载素材失败：{batchMediaError}</p>
+                        <button className="mini-btn" onClick={() => void loadBatchMedia(selectedBatchId)}>重试加载</button>
+                      </div>
+                    ) : filteredMedia.length === 0 ? (
                       <div className="empty-hint" style={{ padding: 40 }}>
                         {runningStage === "extract-frames"
                           ? "FFmpeg 正在抽帧中，完成后将自动展示所有帧缩略图..."
                           : batchMedia.length > 0
                           ? "当前筛选条件下没有图片。"
-                          : selectedBatch.sourceType === "video"
+                          : !allAssetBatches && selectedBatch?.sourceType === "video"
                           ? "该视频批次尚未抽帧，请点击右上角「FFmpeg 抽帧」。"
                           : "该批次下暂无图片记录。"}
                       </div>
                     ) : (
                       <VirtualizedMediaGrid
                         items={filteredMedia}
+                        registrationStatuses={registrationStatuses}
                         staticPort={staticPort}
                         thumbSize={thumbSize}
                         onToggleStatus={handleToggleMediaStatus}
@@ -1332,6 +1575,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           <div className="lightbox-header">
                             <div>
                               <strong>{filteredMedia[lightboxIndex].fileName}</strong>
+                              {registrationStatuses && <span className="tag-dim">{selectedRegistrationRun} · {registrationLabels[registrationStatuses.get(filteredMedia[lightboxIndex].id) ?? "not_in_run"]}</span>}
                               <span style={{ marginLeft: 10, fontSize: 12, color: "#94a3b8" }}>
                                 {lightboxIndex + 1} / {filteredMedia.length}（快捷键：← → 切换 · Space 保留/排除 · Esc 关闭）
                               </span>
@@ -1438,10 +1682,26 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         <p className="hub-desc">
                           汇总所有「保留」图片（共 <strong>{project.summary.keepImageCount}</strong> 张），在独立运行目录中运行 COLMAP 稀疏重建，不覆盖历史版本。
                         </p>
+                        <div className="field">
+                          <label>重建方式</label>
+                          <select value={colmapMode} onChange={(event) => { setColmapMode(event.target.value as "new" | "continue"); setGeometryStartError(null); }}>
+                            <option value="new">新建重建（完整提取与匹配）</option>
+                            <option value="continue" disabled={completedColmapRuns.length === 0}>增量续建（复用已有几何版本）</option>
+                          </select>
+                        </div>
+                        {colmapMode === "continue" && <div className="field">
+                          <label>续建基础版本</label>
+                          <select value={selectedBaseRun} onChange={(event) => setBaseRunId(event.target.value)}>
+                            {completedColmapRuns.map((run) => <option key={run.id} value={run.id}>{run.id} · {run.registeredImages} 个相机</option>)}
+                          </select>
+                          <p className="hub-desc">复用旧特征和匹配，仅提取未缓存照片并匹配到保留照片，再从已有主模型继续注册与优化；生成新的几何版本。</p>
+                          {baseRegistration.loading && <span role="status">正在检查基础版本…</span>}
+                          {(baseRegistration.error || baseRegistration.report?.continuationHint) && <div className="error-text" role="alert">{baseRegistration.error || baseRegistration.report?.continuationHint}</div>}
+                        </div>}
                         <div className="two-col">
                           <div className="field">
                             <label className="label-with-tip">
-                              相机模型
+                              {colmapMode === "continue" ? "新增照片相机模型" : "相机模型"}
                               <HelpTip title="相机模型选择">
                                 <p><strong>OPENCV</strong>：普通手机、微单、无人机镜头选此项。</p>
                                 <p><strong>OPENCV_FISHEYE</strong>：运动相机广角/鱼眼畸变明显时使用。</p>
@@ -1460,10 +1720,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                                 <p><strong>exhaustive</strong>：多段视频合并、补拍照片或无序拍照时推荐。</p>
                               </HelpTip>
                             </label>
-                            <select value={matcherType} onChange={(e) => setMatcherType(e.target.value)}>
+                            <select disabled={colmapMode === "continue"} value={matcherType} onChange={(e) => setMatcherType(e.target.value)}>
                               <option value="sequential">sequential (视频序列推荐)</option>
                               <option value="exhaustive">exhaustive (多角度照片推荐)</option>
                             </select>
+                            {colmapMode === "continue" && <small className="muted">续建自动匹配新增照片与所有保留照片</small>}
                           </div>
                         </div>
                         <label className="checkbox-row">
@@ -1478,13 +1739,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           className="primary-btn full-width"
                           disabled={
                             !!runningStage ||
+                            startingGeometry ||
+                            (colmapMode === "continue" && !baseRegistration.report?.canContinue) ||
                             !toolchain?.colmapPath ||
                             project.summary.keepImageCount === 0
                           }
                           onClick={handleRunColmap}
                         >
-                          <Play size={14} /> 新建运行 COLMAP 重建
+                          {startingGeometry ? <LoaderCircle size={14} className="loading-spin" /> : <Play size={14} />}
+                          {startingGeometry ? "正在启动…" : colmapMode === "continue" ? "增量续建 COLMAP" : "新建运行 COLMAP 重建"}
                         </button>
+                        {geometryStartError && <div className="error-text" role="alert">{geometryStartError}</div>}
                       </>
                     ) : (
                       <>
@@ -1764,6 +2029,12 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </div>
                     )}
 
+                    {completedColmapRuns.some((run) => run.id === inspectedRunId) && (
+                      <div className="registration-history-actions">
+                        <button className="mini-btn" onClick={() => showRegistrationPhotos(inspectedRunId)}>查看未进入主模型的照片</button>
+                        <button className="mini-btn" onClick={() => { setGeoEngine("colmap"); setBaseRunId(inspectedRunId); setColmapMode("continue"); }}>基于此版本续建</button>
+                      </div>
+                    )}
                     {(() => {
                       const insp = project.reconRuns.find((r) => r.id === inspectedRunId);
                       if (!insp?.qualityJson) return null;
@@ -1812,11 +2083,45 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 <section className="config-card">
                   <div className="field-row">
                     <h3>05 · 3DGS 训练 (原版 Brush)</h3>
-                    <span className="tag-ok">下一版本: V{project.modelVersions.length + 1}</span>
+                    <span className="tag-ok">{resumeCheckpoint ? "另存新版本" : `下一版本: V${project.modelVersions.length + 1}`}</span>
                   </div>
                   <p className="hub-desc">
-                    启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。
+                    {resumeCheckpoint
+                      ? "从检查点创建新版本，沿用原训练冻结的图片、Mask 和参数，保留原版本与检查点。"
+                      : <>启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。</>}
                   </p>
+
+                  <div className="field">
+                    <label>训练起点</label>
+                    <select
+                      value={checkpointKey}
+                      disabled={!!runningStage || liveBrushState.isTraining}
+                      onChange={(event) => {
+                        setCheckpointKey(event.target.value);
+                        const checkpoint = trainingCheckpoints.find(
+                          (item) => `${item.runId}/${item.fileName}` === event.target.value
+                        );
+                        if (checkpoint) {
+                          setMaxIterations(Math.max(checkpoint.totalIterations, checkpoint.iteration + 1));
+                          setMaxSplats(checkpoint.splatCount);
+                        }
+                      }}
+                    >
+                      <option value="">从头训练（几何点云初始化）</option>
+                      {trainingCheckpoints.map((checkpoint) => (
+                        <option key={`${checkpoint.runId}/${checkpoint.fileName}`} value={`${checkpoint.runId}/${checkpoint.fileName}`}>
+                          继续 {checkpoint.versionName} · 第 {checkpoint.iteration.toLocaleString()} 步 · {checkpoint.splatCount.toLocaleString()} 高斯
+                        </option>
+                      ))}
+                    </select>
+                    {resumeCheckpoint && (
+                      <p className="hub-desc">
+                        保留已有高斯模型，从第 {resumeCheckpoint.iteration.toLocaleString()} 步继续至下方“总步数”。
+                        原训练参数自动沿用，可调整下方高斯数量上限；Adam 动量和随机状态重新初始化。
+                      </p>
+                    )}
+                    {checkpointLoadError && <p className="hub-desc">检查点读取失败：{checkpointLoadError}</p>}
+                  </div>
 
                   <div className="field">
                     <label>训练引擎</label>
@@ -1850,6 +2155,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <label>几何输入版本 (COLMAP / VGGT)</label>
                     <select
                       value={trainGeoRunId}
+                      disabled={Boolean(resumeCheckpoint)}
                       onChange={(e) => setTrainGeoRunId(e.target.value)}
                     >
                       <option value="">-- 使用当前激活几何 ({project.activeGeometryRunId || "无"}) --</option>
@@ -1867,6 +2173,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <input
                       type="checkbox"
                       checked={trainUseMasks}
+                      disabled={Boolean(resumeCheckpoint)}
                       onChange={(e) => setTrainUseMasks(e.target.checked)}
                     />
                     启用训练 Mask 排除无关区域 (Brush masks/)
@@ -1877,6 +2184,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <label>Mask 集合版本</label>
                       <select
                         value={trainMaskSetId}
+                        disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setTrainMaskSetId(e.target.value)}
                       >
                         <option value="">-- 选择 Mask 集合 --</option>
@@ -1933,6 +2241,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         min={0}
                         max={3}
                         value={shDegree}
+                        disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setShDegree(Math.max(0, Math.min(3, Number(e.target.value))))}
                       />
                     </div>
@@ -1949,6 +2258,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         type="number"
                         min={0}
                         value={evalSplitEvery}
+                        disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setEvalSplitEvery(Math.max(0, Number(e.target.value)))}
                       />
                     </div>
@@ -1958,6 +2268,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         type="number"
                         min={100}
                         value={evalEvery}
+                        disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setEvalEvery(Math.max(100, Number(e.target.value)))}
                       />
                     </div>
@@ -1973,6 +2284,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <input
                         type="number"
                         value={maxResolution}
+                        disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setMaxResolution(Number(e.target.value))}
                       />
                     </div>
@@ -1980,20 +2292,25 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <label className="label-with-tip">
                         最大高斯点数
                         <HelpTip title="最大高斯点数上限">
-                          <p>默认 <strong>10000000</strong>（1000万）。小场景或显存不足可设为 <strong>3000000 ~ 5000000</strong>。</p>
+                          <p>这是允许的高斯数量上限，并非目标点数。续训时设为检查点已有点数，可停止继续增密以控制显存，保留已有高斯继续优化。</p>
                         </HelpTip>
                       </label>
                       <input
                         type="number"
                         value={maxSplats}
+                        min={resumeCheckpoint?.splatCount ?? 1}
                         onChange={(e) => setMaxSplats(Number(e.target.value))}
                       />
+                      {resumeCheckpoint && <p className="hub-desc">
+                        默认保持检查点已有点数，停止继续增密以控制显存；已有高斯参数仍会优化。上限不能低于 {resumeCheckpoint.splatCount.toLocaleString()}。
+                      </p>}
                     </div>
                   </div>
                   <div className="field">
                     <label>附加 Brush 参数</label>
                     <input
                       value={extraArgs}
+                      disabled={Boolean(resumeCheckpoint)}
                       onChange={(e) => setExtraArgs(e.target.value)}
                       placeholder="可选，例如 --ssim-weight 0.2"
                     />
@@ -2003,12 +2320,16 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     disabled={
                       !!runningStage ||
                       liveBrushState.isTraining ||
-                      !project.summary.hasGeometry ||
+                      (!resumeCheckpoint && !project.summary.hasGeometry) ||
+                      (resumeCheckpoint !== undefined && maxIterations <= resumeCheckpoint.iteration) ||
+                      (resumeCheckpoint !== undefined && maxSplats < resumeCheckpoint.splatCount) ||
                       (nativeEngineInfo !== null && !nativeEngineInfo.available)
                     }
                     onClick={handleRunTrain}
                   >
-                    <Cpu size={14} /> 启动原生训练 (生成 V{project.modelVersions.length + 1})
+                    <Cpu size={14} /> {resumeCheckpoint
+                      ? `从第 ${resumeCheckpoint.iteration.toLocaleString()} 步继续训练（新版本）`
+                      : `启动原生训练 (生成 V${project.modelVersions.length + 1})`}
                   </button>
                   {!project.summary.hasGeometry && (
                     <button

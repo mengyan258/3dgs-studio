@@ -434,6 +434,7 @@ impl ProcessManager {
             project_dir: req.project_dir,
             engine: "colmap".to_string(),
             selected_media_ids: None,
+            base_geometry_run_id: None,
             camera_type: req.camera_type,
             matcher_type: req.matcher_type,
             use_gpu_colmap: Some(req.use_gpu_colmap),
@@ -463,6 +464,13 @@ impl ProcessManager {
         } else {
             "colmap"
         };
+        if let Some(base_id) = req.base_geometry_run_id.as_deref() {
+            if engine_norm != "colmap" { return Err("增量续建仅支持 COLMAP".to_string()); }
+            let project = PathBuf::from(&req.project_dir);
+            let base_id = base_id.to_string();
+            tokio::task::spawn_blocking(move || crate::reconstruction::incremental::validate_base_run(&project, &base_id))
+                .await.map_err(|e| format!("检查续建版本任务异常: {e}"))??;
+        }
 
         let colmap_exe_opt = if engine_norm == "colmap" {
             let tc = detect_toolchain();
@@ -473,16 +481,12 @@ impl ProcessManager {
             None
         };
 
-        {
-            let guard = self.active.lock().await;
-            if guard.is_some() {
-                return Err("已有正在运行的任务，请先停止当前任务".to_string());
-            }
-        }
-
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         {
             let mut guard = self.active.lock().await;
+            if guard.is_some() {
+                return Err("已有正在运行的任务，请先停止当前任务".to_string());
+            }
             *guard = Some(ActiveProcess {
                 stage: engine_norm.to_string(),
                 project_dir: Some(req.project_dir.clone()),

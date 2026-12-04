@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use brush_process::args_file::{config_to_args, split_args_str};
 use brush_process::config::TrainStreamConfig;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -27,6 +27,10 @@ pub struct TrainRequest {
     pub eval_split_every: Option<u32>,
     pub seed: Option<u64>,
     pub extra_args: String,
+    #[serde(default)]
+    pub resume_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub start_iter: u32,
 }
 
 /// Merge `initial` (from `args.txt` or defaults), Studio parameters, and user `extra_args`.
@@ -55,6 +59,15 @@ pub fn build_train_stream_config(
         ));
     }
 
+    let restored;
+    let initial = if let Some(config) = &req.resume_config {
+        let mut config: TrainStreamConfig = serde_json::from_value(config.clone())
+            .map_err(|e| EngineError::ConfigRejected(format!("Invalid checkpoint config: {e}")))?;
+        // Host paths are applied directly below; do not split paths containing spaces into CLI tokens.
+        config.process_config.export_path = TrainStreamConfig::default().process_config.export_path;
+        restored = config;
+        &restored
+    } else { initial };
     let mut tokens = vec!["brush".to_string()];
     for arg in config_to_args(initial) {
         tokens.extend(arg.split_whitespace().map(str::to_owned));
@@ -80,8 +93,17 @@ pub fn build_train_stream_config(
     }
     tokens.extend(split_args_str(&req.extra_args));
 
-    let mut cfg = TrainStreamConfig::try_parse_from(&tokens)
+    let matches = TrainStreamConfig::command().args_override_self(true).try_get_matches_from(&tokens)
         .map_err(|e| EngineError::ConfigRejected(format!("Invalid Brush training args: {e}")))?;
+    let mut cfg = TrainStreamConfig::from_arg_matches(&matches)
+        .map_err(|e| EngineError::ConfigRejected(format!("Invalid Brush training args: {e}")))?;
+    if req.resume_config.is_some() {
+        cfg.process_config.start_iter = req.start_iter;
+        cfg.load_config.subsample_points = None;
+    }
+    if cfg.process_config.start_iter >= cfg.train_config.total_train_iters {
+        return Err(EngineError::ConfigRejected("目标总步数必须大于恢复起始步数".into()));
+    }
 
     // Set path and invariant flags directly after CLI parsing so whitespace in paths is preserved
     // and host-baked mask polarity / rerun isolation cannot be overridden inadvertently.

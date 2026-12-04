@@ -1,6 +1,8 @@
 pub mod artifact;
 pub mod colmap;
 pub mod vggt;
+pub mod registration;
+pub mod incremental;
 
 use crate::colmap_parser::{load_sparse_snapshot_from_dataset_dir, ColmapSparseSnapshot};
 use crate::env_detector::sha256_file;
@@ -21,6 +23,8 @@ pub struct GeometryRunRequest {
     pub project_dir: String,
     pub engine: String, // "colmap" | "vggt"
     pub selected_media_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub base_geometry_run_id: Option<String>,
     // COLMAP options
     pub camera_type: Option<String>,
     pub matcher_type: Option<String>,

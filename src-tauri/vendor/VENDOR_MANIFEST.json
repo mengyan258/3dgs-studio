@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-02",
+  "updatedAt": "2026-12-03",
   "vendors": {
     "brush": {
       "path": "src-tauri/vendor/brush",
@@ -10,6 +10,11 @@
       "upstreamCommitSubject": "Bump Rust to 1.100, rerun, glam and CI actions (#566)",
       "license": "Apache-2.0",
       "localPatches": [
+        {
+          "path": "crates/brush-process/src/train_stream.rs, crates/brush-train/src/train.rs",
+          "scope": "native-training",
+          "summary": "Continue the mean learning-rate schedule at start_iter when warm-starting from a PLY checkpoint; Adam and RNG state are not restored"
+        },
         {
           "path": "Cargo.toml, Cargo.lock",
           "scope": "shared",

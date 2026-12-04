@@ -107,6 +107,13 @@ export interface AssetBatch {
   createdAt: string;
 }
 
+export interface AssetImportProgress {
+  phase: "scanning" | "importing" | "saving" | "completed";
+  processedFiles: number;
+  totalFiles: number | null;
+  currentFile: string | null;
+}
+
 export interface MediaItem {
   id: number;
   batchId: string;
@@ -179,6 +186,32 @@ export interface ReconRun {
   isLegacy: boolean;
   createdAt: string;
   updatedAt: string | null;
+}
+
+export type RegistrationStatus = "registered" | "other_model" | "unregistered" | "not_extracted" | "not_in_run";
+
+export interface GeometryImageRegistration {
+  mediaId: number;
+  batchId: string;
+  originalFileName: string;
+  datasetFileName: string;
+  previewPath: string;
+  status: RegistrationStatus;
+  modelIds: string[];
+}
+
+export interface GeometryRegistrationReport {
+  runId: string;
+  mainModelId: string;
+  totalImages: number;
+  registeredCount: number;
+  otherModelCount: number;
+  unregisteredCount: number;
+  notExtractedCount: number;
+  canContinue: boolean;
+  continuationHint: string | null;
+  warnings: string[];
+  images: GeometryImageRegistration[];
 }
 
 export interface InputManifestImage {
@@ -549,6 +582,18 @@ export interface NativeTrainStartRequest {
   previewMaxPoints?: number;
   previewMaxHz?: number;
   previewMaxBytes?: number;
+  resumeCheckpoint?: { runId: string; fileName: string } | null;
+  resumeMaxSplats?: number | null;
+}
+
+export interface TrainingCheckpoint {
+  runId: string;
+  fileName: string;
+  versionName: string;
+  iteration: number;
+  totalIterations: number;
+  splatCount: number;
+  fileSizeBytes: number;
 }
 
 export interface NativeTrainSession {

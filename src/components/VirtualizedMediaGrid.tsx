@@ -1,6 +1,7 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, X, ZoomIn } from "lucide-react";
-import { MediaItem } from "../types";
+import { MediaItem, RegistrationStatus } from "../types";
+import { registrationLabels } from "../hooks/useGeometryRegistration";
 
 export type ThumbSize = "sm" | "md" | "lg";
 
@@ -8,6 +9,7 @@ interface VirtualizedMediaGridProps {
   items: MediaItem[];
   staticPort: number | null;
   thumbSize: ThumbSize;
+  registrationStatuses?: Map<number, RegistrationStatus>;
   onToggleStatus: (item: MediaItem) => void;
   onZoom: (index: number) => void;
 }
@@ -28,12 +30,13 @@ interface MediaCardProps {
   item: MediaItem;
   index: number;
   thumbUrl: string;
+  registrationStatus?: RegistrationStatus;
   onToggleStatus: (item: MediaItem) => void;
   onZoom: (index: number) => void;
 }
 
 const MediaCard = memo<MediaCardProps>(
-  ({ item, index, thumbUrl, onToggleStatus, onZoom }) => {
+  ({ item, index, thumbUrl, registrationStatus, onToggleStatus, onZoom }) => {
     const isKeep = item.status === "keep";
     return (
       <div
@@ -66,6 +69,11 @@ const MediaCard = memo<MediaCardProps>(
             {isKeep ? <Check size={11} /> : <X size={11} />}
             {isKeep ? "保留" : "排除"}
           </span>
+          {registrationStatus && (
+            <span className={`media-registration-pill ${registrationStatus}`}>
+              {registrationLabels[registrationStatus]}
+            </span>
+          )}
         </div>
         <div className="media-card-footer">
           <span className="media-name">{item.fileName}</span>
@@ -81,6 +89,7 @@ export const VirtualizedMediaGrid: React.FC<VirtualizedMediaGridProps> = ({
   items,
   staticPort,
   thumbSize,
+  registrationStatuses,
   onToggleStatus,
   onZoom,
 }) => {
@@ -201,6 +210,7 @@ export const VirtualizedMediaGrid: React.FC<VirtualizedMediaGridProps> = ({
                   item={item}
                   index={index}
                   thumbUrl={thumbUrl}
+                  registrationStatus={registrationStatuses?.get(item.id)}
                   onToggleStatus={onToggleStatus}
                   onZoom={onZoom}
                 />

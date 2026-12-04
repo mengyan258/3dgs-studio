@@ -1,4 +1,5 @@
 pub mod dataset;
+pub mod checkpoints;
 #[cfg(feature = "brush-native")]
 pub mod native;
 pub mod types;
