@@ -153,8 +153,17 @@ pub fn resolve_safe_relative_path(root: &Path, rel: &str) -> Result<PathBuf, Str
     if trimmed.is_empty() {
         return Err("相对路径不能为空".to_string());
     }
-    let rel_path = Path::new(trimmed);
-    if rel_path.is_absolute() {
+    // Artifact manifests can be opened on a different OS than the one that created
+    // them. Treat backslashes as separators and reject Windows drive prefixes even
+    // on Unix, where `C:\...` or `..\...` would otherwise be ordinary file names.
+    let normalized = trimmed.replace('\\', "/");
+    let has_windows_drive_prefix = normalized
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+        && normalized.as_bytes().get(1) == Some(&b':');
+    let rel_path = Path::new(&normalized);
+    if rel_path.is_absolute() || has_windows_drive_prefix {
         return Err(format!("禁止使用绝对路径: {trimmed}"));
     }
     let mut joined = root.to_path_buf();
@@ -635,7 +644,9 @@ mod tests {
         let root = Path::new(r"D:\tmp\run_001");
         assert!(resolve_safe_relative_path(root, "dataset/sparse/0").is_ok());
         assert!(resolve_safe_relative_path(root, "../other/file").is_err());
+        assert!(resolve_safe_relative_path(root, r"..\other\file").is_err());
         assert!(resolve_safe_relative_path(root, r"C:\Windows\System32").is_err());
+        assert!(resolve_safe_relative_path(root, r"\\server\share\file").is_err());
         assert!(resolve_safe_relative_path(root, "/etc/passwd").is_err());
         assert!(resolve_safe_relative_path(root, "").is_err());
     }
