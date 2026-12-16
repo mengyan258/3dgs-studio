@@ -151,3 +151,7 @@ macOS 与 Linux 应使用匹配平台的工具和 AI 运行时，通过 Tauri �
 ## 协作约定
 
 开发前阅读 [AGENTS.md](AGENTS.md)。路径处理、进程管理和构建逻辑需兼顾 Windows、macOS 与 Linux。文件处理与系统能力优先使用现有 Rust 模块，Python 仅用于需要相应 AI 生态的适配器。新增外部依赖时，同时考虑工具区布局、资源体积、校验和发布方式。
+
+## 许可证
+
+本项目自有代码采用 [MIT License](LICENSE)。`src-tauri/crates/brush-engine/`、`src-tauri/vendor/` 等带有单独许可证声明的组件继续遵循其各自许可证。
