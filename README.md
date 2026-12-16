@@ -6,6 +6,16 @@
 
 训练采用内嵌的 Rust Brush 引擎，通过本机 GPU 运行。COLMAP 用于摄影测量重建，VGGT 和 SAM 2 通过独立 Python AI 运行时提供可选的几何估计与分割能力。
 
+## 界面预览
+
+以下截图来自实际运行的桌面应用。
+
+| 项目首页 | 项目概览 |
+| :---: | :---: |
+| [![项目首页：新建项目、最近项目与工具链状态](docs/images/project-hub.png)](docs/images/project-hub.png) | [![项目概览：批次、图片、几何与模型状态](docs/images/project-overview.png)](docs/images/project-overview.png) |
+| **素材管理** | **工具链与 AI 环境设置** |
+| [![素材管理：按批次浏览照片缩略图并筛选保留](docs/images/assets.png)](docs/images/assets.png) | [![工具链与 AI 环境设置：Brush、FFmpeg、COLMAP 与 AI 环境检测结果](docs/images/toolchain-settings.png)](docs/images/toolchain-settings.png) |
+
 ## 功能
 
 - 管理本地项目、素材批次、几何版本、Mask 集合与模型版本。
