@@ -58,7 +58,8 @@ jobs:
         os:
           - ubuntu-24.04
           - windows-latest
-          - macos-latest
+          # arm64 (macos-latest) capacity is constrained; the Intel image is more reliable.
+          - macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -115,10 +116,10 @@ jobs:
             bundles: nsis
             artifact-name: 3dgs-studio-windows-x64
             artifact-path: src-tauri/target/release/bundle/nsis/*.exe
-          - name: macOS
-            os: macos-latest
+          - name: macOS x64
+            os: macos-15-intel
             bundles: dmg
-            artifact-name: 3dgs-studio-macos
+            artifact-name: 3dgs-studio-macos-x64
             artifact-path: src-tauri/target/release/bundle/dmg/*.dmg
     steps:
       - name: Checkout
