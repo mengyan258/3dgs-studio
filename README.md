@@ -1,5 +1,7 @@
 # 3DGS Studio
 
+[![CI](https://github.com/mengyan258/3dgs-studio/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mengyan258/3dgs-studio/actions/workflows/ci.yml)
+
 3DGS Studio 是基于 Tauri 2、React、TypeScript 和 Rust 的桌面端 3D Gaussian Splatting 工作台，覆盖照片与视频素材管理、几何重建、Mask 遮罩、模型训练、预览、处理与导出。
 
 训练采用内嵌的 Rust Brush 引擎，通过本机 GPU 运行。COLMAP 用于摄影测量重建，VGGT 和 SAM 2 通过独立 Python AI 运行时提供可选的几何估计与分割能力。
@@ -109,6 +111,8 @@ pnpm build
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
+
+GitHub Actions 会在推送到 `master`、提交拉取请求或手动触发时执行前端类型检查与构建，并在 Windows、macOS 和 Linux 上运行 Rust 单元测试、构建对应平台的桌面包（Windows NSIS、macOS DMG、Linux DEB），作为工作流产物保存 14 天。需要显卡的集成测试仍需在本机显式运行。
 
 停止保存与续训的 GPU 集成测试需要本机可用 GPU，可显式运行。
 
