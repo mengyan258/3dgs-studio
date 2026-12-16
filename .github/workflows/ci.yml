@@ -4,8 +4,16 @@ on:
   push:
     branches:
       - master
+    tags:
+      - "**"
   pull_request:
   workflow_dispatch:
+    inputs:
+      build:
+        description: "Build desktop bundles (normally only tags do this)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -97,6 +105,7 @@ jobs:
 
   desktop-build:
     name: Build (${{ matrix.name }})
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.build == true)
     needs:
       - frontend
       - rust-tests

@@ -112,7 +112,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
 
-GitHub Actions 会在推送到 `master`、提交拉取请求或手动触发时执行前端类型检查与构建，并在 Windows、macOS 和 Linux 上运行 Rust 单元测试、构建对应平台的桌面包（Windows NSIS、macOS DMG、Linux DEB），作为工作流产物保存 14 天。需要显卡的集成测试仍需在本机显式运行。
+GitHub Actions 会在推送到 `master` 或提交拉取请求时执行前端类型检查与构建，并在 Windows、macOS 和 Linux 上运行 Rust 单元测试。只有推送标签（或手动触发时勾选 `build`）才会构建对应平台的桌面包（Windows NSIS、macOS DMG、Linux DEB），并作为工作流产物保存 14 天。需要显卡的集成测试仍需在本机显式运行。
 
 停止保存与续训的 GPU 集成测试需要本机可用 GPU，可显式运行。
 
