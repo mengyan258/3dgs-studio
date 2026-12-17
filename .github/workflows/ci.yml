@@ -5,7 +5,7 @@ on:
     branches:
       - master
     tags:
-      - "**"
+      - "v*"
   pull_request:
   workflow_dispatch:
     inputs:
@@ -20,7 +20,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -101,7 +101,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -p nerfstudio-3dgs-studio -p brush-engine --lib
 
   desktop-build:
     name: Build (${{ matrix.name }})
@@ -215,6 +215,7 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           gh release create "$TAG_NAME" release-assets/* \
