@@ -89,6 +89,7 @@ pub struct AppPaths {
     pub install_dir: String,
     pub tools_dir: String,
     pub projects_dir: String,
+    pub logs_dir: String,
 }
 
 /// Resolve the application installation directory:
@@ -98,6 +99,24 @@ pub fn resolve_install_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// Resolve the writable application data root:
+/// - Windows: always the installation directory (`resolve_install_dir()`), keeping tools, configs,
+///   databases, and projects self-contained alongside the executable.
+/// - macOS/Linux: Tauri `app_local_data_dir()` when initialized, falling back to `resolve_install_dir()`.
+pub fn resolve_data_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_install_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::tool_manager::runtime_roots()
+            .and_then(|r| r.app_local_data_dir.as_ref())
+            .cloned()
+            .unwrap_or_else(resolve_install_dir)
+    }
 }
 
 fn dir_has_tools(dir: &Path) -> bool {
@@ -178,8 +197,9 @@ pub fn ensure_app_paths() -> AppPaths {
         }
     };
     let projects_dir = install_dir.join("projects");
+    let logs_dir = resolve_data_root().join("logs");
 
-    for dir in [&tools_dir, &projects_dir] {
+    for dir in [&tools_dir, &projects_dir, &logs_dir] {
         let _ = std::fs::create_dir_all(dir);
     }
 
@@ -187,24 +207,40 @@ pub fn ensure_app_paths() -> AppPaths {
         install_dir: install_dir.to_string_lossy().to_string(),
         tools_dir: tools_dir.to_string_lossy().to_string(),
         projects_dir: projects_dir.to_string_lossy().to_string(),
+        logs_dir: logs_dir.to_string_lossy().to_string(),
     }
 }
 
 pub fn tools_config_path() -> PathBuf {
-    // Prefer writable app_local_data_dir when Tauri runtime roots are initialized
-    // so release installs in read-only directories (Program Files / /Applications) can save config.
-    if let Some(roots) = crate::tool_manager::runtime_roots() {
-        if let Some(ref app_local) = roots.app_local_data_dir {
-            return app_local.join("tools_config.json");
-        }
+    #[cfg(windows)]
+    {
+        resolve_install_dir().join("tools").join("tools_config.json")
     }
-    resolve_install_dir().join("tools").join("tools_config.json")
+    #[cfg(not(windows))]
+    {
+        if let Some(roots) = crate::tool_manager::runtime_roots() {
+            if let Some(ref app_local) = roots.app_local_data_dir {
+                return app_local.join("tools_config.json");
+            }
+        }
+        resolve_install_dir().join("tools").join("tools_config.json")
+    }
+}
+
+fn legacy_app_local_tools_config_path() -> Option<PathBuf> {
+    crate::tool_manager::runtime_roots()
+        .and_then(|r| r.app_local_data_dir.as_ref())
+        .map(|d| d.join("tools_config.json"))
 }
 
 fn load_tools_config_raw() -> ToolsConfig {
     let primary = tools_config_path();
     let install_cfg = resolve_install_dir().join("tools").join("tools_config.json");
-    for path in [primary, install_cfg] {
+    let mut candidates = vec![primary, install_cfg];
+    if let Some(legacy) = legacy_app_local_tools_config_path() {
+        candidates.push(legacy);
+    }
+    for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(cfg) = serde_json::from_str::<ToolsConfig>(&raw) {
                 return cfg;
@@ -218,7 +254,11 @@ pub fn load_tools_config() -> ToolsConfig {
     let primary = tools_config_path();
     let install_cfg = resolve_install_dir().join("tools").join("tools_config.json");
     let fallback = PathBuf::from(&ensure_app_paths().tools_dir).join("tools_config.json");
-    for path in [primary, install_cfg, fallback] {
+    let mut candidates = vec![primary, install_cfg, fallback];
+    if let Some(legacy) = legacy_app_local_tools_config_path() {
+        candidates.push(legacy);
+    }
+    for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(cfg) = serde_json::from_str::<ToolsConfig>(&raw) {
                 return cfg;
@@ -813,7 +853,9 @@ pub fn probe_ai_environment() -> AiEnvReport {
     }
 }
 
-/// COLMAP on Windows fails on paths with non-ASCII characters (e.g. Chinese) or spaces.
+/// COLMAP on Windows fails on paths with non-ASCII characters (e.g. Chinese).
+/// Spaces are supported because executables are invoked directly via Command::args without shell splitting
+/// (including the default `3DGS Studio` installation directory).
 pub fn validate_ascii_path(path: &str) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -822,11 +864,6 @@ pub fn validate_ascii_path(path: &str) -> Result<(), String> {
     if !trimmed.is_ascii() {
         return Err(format!(
             "路径包含非 ASCII 字符（如中文），COLMAP 将无法兼容: {trimmed}"
-        ));
-    }
-    if trimmed.contains(' ') {
-        return Err(format!(
-            "路径包含空格，COLMAP 可能报错，请使用无空格路径: {trimmed}"
         ));
     }
     Ok(())
@@ -839,9 +876,9 @@ mod tests {
     #[test]
     fn test_validate_ascii_path() {
         assert!(validate_ascii_path(r"D:\cxkf\datasets\room").is_ok());
+        assert!(validate_ascii_path(r"D:\3DGS Studio\projects\room").is_ok());
         assert!(validate_ascii_path("").is_err());
         assert!(validate_ascii_path(r"D:\测试\room").is_err());
-        assert!(validate_ascii_path(r"D:\my datasets\room").is_err());
     }
 
     #[test]
@@ -862,6 +899,18 @@ mod tests {
                 !s.contains(r"d:\cxkf\tools"),
                 "tools search dir must never hardcode external D:\\cxkf\\tools: {s}"
             );
+        }
+    }
+
+    #[test]
+    fn test_windows_data_root_and_tools_config_stay_under_install_dir() {
+        let install = resolve_install_dir();
+        let data_root = resolve_data_root();
+        let cfg_path = tools_config_path();
+        if cfg!(windows) {
+            assert_eq!(data_root, install);
+            assert!(cfg_path.starts_with(install.join("tools")));
+            assert!(crate::tool_manager::app_local_tools_dir().is_none());
         }
     }
 }

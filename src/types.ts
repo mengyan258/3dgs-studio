@@ -82,6 +82,7 @@ export interface AppPaths {
   installDir: string;
   toolsDir: string;
   projectsDir: string;
+  logsDir: string;
 }
 
 export interface StudioProjectSummary {
@@ -341,6 +342,7 @@ export interface ProcessLogPayload {
 
 export interface TrainSnapshotPayload {
   plyPath: string;
+  projectDir?: string;
   fileName: string;
   fileSizeBytes: number;
 }

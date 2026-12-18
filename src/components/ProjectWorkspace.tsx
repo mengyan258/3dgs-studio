@@ -53,6 +53,7 @@ import {
   TrainingCheckpoint,
   WorkspaceModule,
 } from "../types";
+import { AssetReferenceImpact } from "../scene/types";
 import { HelpTip } from "./HelpTip";
 import { LossChart } from "./LossChart";
 import { MaskWorkspace } from "./MaskWorkspace";
@@ -76,11 +77,15 @@ const TrainLiveViewport = lazy(() =>
 );
 
 interface ProjectWorkspaceProps {
+  onProjectList: () => void;
+  hasActiveScene?: boolean;
+  onAddModelToScene: (plyPaths: string[], mode?: "library" | "add" | "new") => void;
   project: ProjectDetail;
   toolchain: ToolchainInfo | null;
   aiEnv: AiEnvReport | null;
   staticPort: number | null;
   runningStage: string | null;
+  taskOwnedByProject: boolean;
   runningEngine: string | null;
   nativeEngineInfo: NativeEngineInfo | null;
   liveBrushState: LiveBrushState;
@@ -112,15 +117,15 @@ interface ProjectWorkspaceProps {
   onResetColmap: () => void;
 }
 
-const MODULES: { id: WorkspaceModule; code: string; label: string; icon: React.ReactNode }[] = [
-  { id: "overview", code: "01", label: "项目概览", icon: <LayoutDashboard size={16} /> },
-  { id: "assets", code: "02", label: "素材管理", icon: <ImageIcon size={16} /> },
-  { id: "colmap", code: "03", label: "几何重建", icon: <Camera size={16} /> },
-  { id: "masks", code: "04", label: "Mask 遮罩", icon: <ShieldCheck size={16} /> },
-  { id: "train", code: "05", label: "3DGS 模型训练", icon: <Cpu size={16} /> },
-  { id: "scene", code: "06", label: "三维场景", icon: <Box size={16} /> },
-  { id: "process", code: "07", label: "模型处理", icon: <Scissors size={16} /> },
-  { id: "export", code: "08", label: "导出与发布", icon: <Download size={16} /> },
+const MODULES: { id: WorkspaceModule; label: string; icon: React.ReactNode }[] = [
+  { id: "overview", label: "概览", icon: <LayoutDashboard size={16} /> },
+  { id: "assets", label: "素材", icon: <ImageIcon size={16} /> },
+  { id: "colmap", label: "几何", icon: <Camera size={16} /> },
+  { id: "masks", label: "遮罩", icon: <ShieldCheck size={16} /> },
+  { id: "train", label: "训练", icon: <Cpu size={16} /> },
+  { id: "scene", label: "成果", icon: <Box size={16} /> },
+  { id: "process", label: "单模型处理", icon: <Scissors size={16} /> },
+  { id: "export", label: "单模型导出", icon: <Download size={16} /> },
 ];
 
 export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
@@ -129,6 +134,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   aiEnv,
   staticPort,
   runningStage,
+  taskOwnedByProject,
   runningEngine,
   nativeEngineInfo,
   liveBrushState,
@@ -152,6 +158,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   onModelPathChange,
   onSelectGeometrySnapshot,
   onRefreshProject,
+  onProjectList,
+  hasActiveScene,
+  onAddModelToScene,
   onOpenToolsModal,
   onStopProcess,
   onClearLogs,
@@ -247,6 +256,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [extraArgs, setExtraArgs] = useState("");
   const [trainingCheckpoints, setTrainingCheckpoints] = useState<TrainingCheckpoint[]>([]);
   const [continueTraining, setContinueTraining] = useState(false);
+  const [selectedOutcomePaths, setSelectedOutcomePaths] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [resumeRunId, setResumeRunId] = useState("");
@@ -545,9 +555,28 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     setDeleteError(null);
     setDeleting(true);
     try {
-      const description = target.kind === "model" || target.kind === "training"
+      let description = target.kind === "model" || target.kind === "training"
         ? "将永久删除此模型版本及其独占的训练文件。"
         : "将永久删除项目内对应素材与记录。引用导入的源文件会保留，已冻结的几何与训练输入也会保留。";
+      if (target.kind === "model" || target.kind === "training") {
+        try {
+          const impact = await invoke<AssetReferenceImpact>("list_asset_references", {
+            projectDir: project.summary.projectDir,
+            modelId: target.kind === "model" ? target.modelId : null,
+            runId: target.kind === "training" ? target.runId : null,
+          });
+          if (impact.scenes.length > 0) {
+            const names = impact.scenes.slice(0, 4).map((s) => `「${s.sceneName}」`).join("、");
+            const more = impact.scenes.length > 4 ? `等 ${impact.scenes.length} 个场景` : `${impact.scenes.length} 个场景`;
+            const extraSpace = impact.unpinnedBytes > 0
+              ? `删除前将先保留旧内容副本（需约 ${formatBytes(impact.unpinnedBytes)}）。`
+              : "受管历史副本已保留，删除后场景仍可正常打开。";
+            description = `该模型正被 ${names}（共 ${more}）引用。\n${extraSpace}\n\n${description}`;
+          }
+        } catch {
+          // Proceed with backend pre-delete preservation check
+        }
+      }
       if (!await confirm(`确定删除${name}？\n${description}`, { title: "确认删除", kind: "warning" })) return;
       await invoke("delete_project_items_cmd", { projectDir: project.summary.projectDir, target });
       setLightboxIndex(null);
@@ -1025,6 +1054,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
       <nav className="ws-nav">
         <div className="ws-nav-project">
           <div className="ws-nav-title">{project.summary.name}</div>
+          <button className="mini-btn" onClick={onProjectList}>全部项目</button>
           <button
             className="mini-btn"
             onClick={() => openPath(project.summary.projectDir)}
@@ -1041,7 +1071,6 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               className={`ws-nav-item ${activeModule === m.id ? "active" : ""}`}
               onClick={() => setActiveModule(m.id)}
             >
-              <span className="ws-nav-code">{m.code}</span>
               {m.icon}
               <span>{m.label}</span>
             </button>
@@ -1063,7 +1092,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         {activeModule === "overview" && (
           <div className="ws-page">
             <div className="ws-page-header">
-              <h2>01 项目概览 — {project.summary.name}</h2>
+              <h2>项目概览 — {project.summary.name}</h2>
               <button className="icon-btn" onClick={onRefreshProject}>
                 <RefreshCw size={14} /> 刷新状态
               </button>
@@ -1244,7 +1273,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         {activeModule === "assets" && (
           <div className="ws-page">
             <div className="ws-page-header">
-              <h2>02 素材管理（多批次独立存储）</h2>
+              <h2>素材管理（多批次独立存储）</h2>
             </div>
 
             <div className="assets-layout">
@@ -1735,7 +1764,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 <>
                   <section className="config-card">
                     <div className="field-row">
-                      <h3>03 · 几何重建 ({geoEngine === "vggt" ? "VGGT AI" : "COLMAP"})</h3>
+                      <h3>几何重建 ({geoEngine === "vggt" ? "VGGT AI" : "COLMAP"})</h3>
                       <span className={project.summary.hasGeometry ? "tag-ok" : "tag-dim"}>
                         {project.activeGeometryRunId || (project.summary.hasGeometry ? "已有几何" : "未重建")}
                       </span>
@@ -2161,7 +2190,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               ) : (
                 <section className="config-card">
                   <div className="field-row">
-                    <h3>05 · 3DGS 训练 (原版 Brush)</h3>
+                    <h3>3DGS 训练 (原版 Brush)</h3>
                     {resumeCheckpoint && <span className="tag-ok">{resumeCheckpoint.versionName}</span>}
                   </div>
                   <p className="hub-desc">
@@ -2456,7 +2485,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       snapshot={colmapSnapshot}
                       progress={colmapProgress}
                       geometryProgress={geometryProgress}
-                      isRunning={runningStage === "colmap" || runningStage === "vggt"}
+                      isRunning={taskOwnedByProject && (runningStage === "colmap" || runningStage === "vggt")}
                       runningEngine={runningEngine || geoEngine}
                       hasColmap={project.summary.hasGeometry}
                       keepImageCount={project.summary.keepImageCount}
@@ -2477,7 +2506,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   >
                     <TrainLiveViewport
                       staticPort={staticPort}
-                      isTraining={runningStage === "train" || liveBrushState.isTraining}
+                      isTraining={taskOwnedByProject && runningStage === "train" || liveBrushState.isTraining}
                       hasColmap={project.summary.hasGeometry}
                       progress={progress}
                       trainSnapshot={trainSnapshot}
@@ -2651,7 +2680,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               <div className="scene-version-bar">
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Layers size={15} />
-                  <strong>06 三维场景预览（质检 · 相机视锥 · 测距）</strong>
+                  <strong>模型质检</strong>
                   {sceneGeoNote && (
                     <span className={activeVer?.geometryRunId ? "tag-ok" : "tag-dim"}>
                       {sceneGeoNote}
@@ -2672,12 +2701,34 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       </option>
                     ))}
                   </select>
+                  <button className="mini-btn" disabled={!activeVer} onClick={() => onAddModelToScene([resolvedModelPath], hasActiveScene ? "add" : "library")}>
+                    {hasActiveScene ? "加入当前场景" : "在模型库查看"}
+                  </button>
+                  {project.modelVersions.length > 1 && (
+                    <button className="mini-btn" disabled={!selectedOutcomePaths.length}
+                      onClick={() => onAddModelToScene(selectedOutcomePaths, "new")}>
+                      用所选 {selectedOutcomePaths.length} 个新建场景
+                    </button>
+                  )}
                   <button className="mini-btn" disabled={deletionDisabled || !activeVer}
                     onClick={() => activeVer && handleDelete({ kind: "model", modelId: activeVer.id }, `模型 ${activeVer.name}`)}>
                     <Trash2 size={13} /> 删除版本
                   </button>
                 </div>
               </div>
+              {project.modelVersions.length > 1 && (
+                <div className="scene-version-multi" style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 12px", background: "#0f172a", borderBottom: "1px solid #263248", flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 12, color: "#94a3b8" }}>多选拼接:</span>
+                  {project.modelVersions.map((v) => (
+                    <label key={v.id} style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, cursor: "pointer" }}>
+                      <input type="checkbox" checked={selectedOutcomePaths.includes(v.plyPath)}
+                        onChange={(e) => setSelectedOutcomePaths((prev) =>
+                          e.target.checked ? [...prev, v.plyPath] : prev.filter((p) => p !== v.plyPath))} />
+                      <span>{v.name}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
 
               <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
                 <Suspense
@@ -2689,7 +2740,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 >
                   <SceneViewport
                     projectDir={project.summary.projectDir}
-                    isTraining={runningStage === "train"}
+                    isTraining={taskOwnedByProject && runningStage === "train"}
                     exportDir={
                       project.modelVersions[0]?.runDir
                         ? `${project.summary.projectDir}\\models`
@@ -2720,7 +2771,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               <div className="scene-version-bar">
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Scissors size={15} />
-                  <strong>07 模型处理工作台（框选删伪影 · 裁剪去噪 · 姿态校准）</strong>
+                  <strong>单模型处理工作台（框选删伪影 · 裁剪去噪 · 姿态校准）</strong>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span style={{ fontSize: 12, color: "#94a3b8" }}>源模型版本:</span>
@@ -2774,7 +2825,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         {activeModule === "export" && (
           <div className="ws-page">
             <div className="ws-page-header">
-              <h2>08 导出与发布</h2>
+              <h2>单模型导出与发布</h2>
               <button className="icon-btn" onClick={() => openPath(project.exportsDir)}>
                 <FolderOpen size={14} /> 打开项目导出目录
               </button>

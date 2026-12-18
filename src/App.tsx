@@ -23,9 +23,11 @@ import { ProjectHub } from "./components/ProjectHub";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TitleBar } from "./components/TitleBar";
 import { ToolsModal } from "./components/ToolsModal";
-import { navigateHash, parseHashRoute, ProcessTab } from "./utils/hashRouter";
+import { AppRoute, navigateHash, parseHashRoute, ProcessTab } from "./utils/hashRouter";
+import { Workbench } from "./scene/Workbench";
 import {
   getNativeEngineInfo,
+  IDLE_BRUSH_STATE,
   LiveBrushState,
   nativeTrainer,
   probeWebGpuSupport,
@@ -35,6 +37,16 @@ import {
 export function App() {
   const initialRouteRef = useRef(parseHashRoute());
   const initialRoute = initialRouteRef.current;
+  const [route, setRoute] = useState<AppRoute>(initialRoute);
+  const [activeSceneId, setActiveSceneId] = useState<string | null>(null);
+  const [requestedModel, setRequestedModel] = useState<{ paths: string[]; mode: "library" | "add" | "new" } | null>(null);
+  const [projectRevision, setProjectRevision] = useState(0);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const go = useCallback((next: AppRoute) => {
+    setRoute(next);
+    navigateHash(next);
+  }, []);
+  const clearRequestedModel = useCallback(() => setRequestedModel(null), []);
 
   const [toolchain, setToolchain] = useState<ToolchainInfo | null>(null);
   const [appPaths, setAppPaths] = useState<AppPaths | null>(null);
@@ -64,6 +76,8 @@ export function App() {
   const [aiEnv, setAiEnv] = useState<AiEnvReport | null>(null);
   const [probingAi, setProbingAi] = useState(false);
   const [runningStage, setRunningStage] = useState<string | null>(null);
+  const [runningProject, setRunningProject] = useState<string | null>(null);
+  const taskRef = useRef<ProcessStatusPayload | null>(null);
   const [runningEngine, setRunningEngine] = useState<string | null>(null);
   const [statusText, setStatusText] = useState("就绪");
   const [logs, setLogs] = useState<ProcessLogPayload[]>([]);
@@ -91,6 +105,7 @@ export function App() {
   const appendSystemLog = useCallback(
     (line: string) => {
       appendLog({ stage: "studio", stream: "system", line });
+      void invoke("append_app_log", { stage: "studio", stream: "frontend", line }).catch(() => {});
     },
     [appendLog]
   );
@@ -121,6 +136,7 @@ export function App() {
       projectDir: activeProject.summary.projectDir,
     })
       .then((detail) => {
+        if (activeProjectRef.current?.summary.projectDir !== detail.summary.projectDir) return;
         setActiveProject(detail);
         if (!activeModelPath && detail.summary.latestPly) {
           setActiveModelPath(detail.summary.latestPly);
@@ -146,18 +162,20 @@ export function App() {
     if (initialRoute.page === "workspace") {
       invoke<ProjectDetail>("open_project_cmd", { projectDir: initialRoute.dir })
         .then((detail) => {
+          const current = parseHashRoute();
+          if (current.page !== "workspace" || current.dir !== initialRoute.dir) return;
           applyOpenedProject(
             detail,
-            initialRoute.module,
-            initialRoute.model || detail.summary.latestPly || "",
-            initialRoute.batch || "",
-            initialRoute.sub || "crop",
+            current.module,
+            current.model || detail.summary.latestPly || "",
+            current.batch || "",
+            current.sub || "crop",
             false
           );
         })
         .catch((e) => {
           appendSystemLog(`[Route] 恢复项目工作台失败: ${String(e)}`);
-          navigateHash({ page: "hub" }, true);
+          if (parseHashRoute().page === "workspace") go({ page: "training" });
         })
         .finally(() => setRestoringProject(false));
     }
@@ -168,8 +186,9 @@ export function App() {
   useEffect(() => {
     const onHashChange = () => {
       const route = parseHashRoute();
-      if (route.page === "hub") {
-        setActiveProject(null);
+      setRoute(route);
+      if (route.page !== "workspace") {
+        setRestoringProject(false);
         return;
       }
       setActiveModule(route.module);
@@ -182,17 +201,20 @@ export function App() {
         setRestoringProject(true);
         invoke<ProjectDetail>("open_project_cmd", { projectDir: route.dir })
           .then((detail) => {
+            const current = parseHashRoute();
+            if (current.page !== "workspace" || current.dir !== route.dir) return;
             applyOpenedProject(
               detail,
-              route.module,
-              route.model || detail.summary.latestPly || "",
-              route.batch || "",
-              route.sub || "crop",
+              current.module,
+              current.model || detail.summary.latestPly || "",
+              current.batch || "",
+              current.sub || "crop",
               false
             );
           })
           .catch(() => {
-            navigateHash({ page: "hub" }, true);
+            const current = parseHashRoute();
+            if (current.page === "workspace" && current.dir === route.dir) go({ page: "training" });
           })
           .finally(() => setRestoringProject(false));
       }
@@ -208,6 +230,7 @@ export function App() {
     });
 
     const unlistenProgress = listen<TrainProgressPayload>("train-progress", (ev) => {
+      if (!taskRef.current?.projectDir || taskRef.current.projectDir !== activeProjectRef.current?.summary.projectDir) return;
       const p = ev.payload;
       setProgress(p);
       if (p.loss !== null || p.psnr !== null || p.iterMs !== null) {
@@ -226,13 +249,14 @@ export function App() {
     });
 
     const unlistenColmapProgress = listen<ColmapProgressPayload>("colmap-progress", (ev) => {
+      if (!taskRef.current?.projectDir || taskRef.current.projectDir !== activeProjectRef.current?.summary.projectDir) return;
       setColmapProgress(ev.payload);
     });
 
     const unlistenGeoProgress = listen<GeometryProgressPayload>("geometry-progress", (ev) => {
       const gp = ev.payload;
-      const curProjName = activeProjectRef.current?.summary.name;
-      if (curProjName && gp.projectId && gp.projectId !== curProjName) {
+      const current = activeProjectRef.current?.summary.projectDir;
+      if (!current || taskRef.current?.projectDir !== current) {
         return;
       }
       setGeometryProgress(gp);
@@ -257,6 +281,8 @@ export function App() {
     });
 
     const unlistenTrainSnapshot = listen<TrainSnapshotPayload>("train-snapshot", (ev) => {
+      const curDir = activeProjectRef.current?.summary.projectDir;
+      if (!curDir || (ev.payload.projectDir ?? taskRef.current?.projectDir) !== curDir) return;
       setTrainSnapshot(ev.payload);
       setActiveModelPath(ev.payload.plyPath);
     });
@@ -265,7 +291,8 @@ export function App() {
       onStateChange: (nextState) => {
         setLiveNativeState(nextState);
       },
-      onProgress: (p, metric) => {
+      onProgress: (p, metric, projectDir) => {
+        if (projectDir && activeProjectRef.current?.summary.projectDir !== projectDir) return;
         setProgress(p);
         if (metric) {
           setMetrics((prev) => {
@@ -277,44 +304,49 @@ export function App() {
       onLog: (entry) => {
         appendLog(entry);
       },
-      onFinished: (plyPath) => {
-        setActiveModelPath(plyPath);
+      onFinished: (plyPath, projectDir) => {
+        if (activeProjectRef.current?.summary.projectDir === projectDir) setActiveModelPath(plyPath);
       },
     });
 
     const unlistenStatus = listen<ProcessStatusPayload>("process-status", (ev) => {
       const s = ev.payload;
       const curDir = activeProjectRef.current?.summary.projectDir;
-      if (s.projectDir && curDir && s.projectDir !== curDir) {
-        if (s.status !== "running") {
-          refreshProjects();
-        }
-        return;
-      }
-      setLastProcessStatus(s);
+      const active = taskRef.current;
+      if (s.status !== "running" && active && (active.stage !== s.stage ||
+          (active.projectDir ?? null) !== (s.projectDir ?? null) ||
+          (active.runId && s.runId && active.runId !== s.runId))) return;
       setStatusText(s.message);
+      if (s.projectDir ? s.projectDir === curDir : !curDir) setLastProcessStatus(s);
       if (s.status === "running") {
+        taskRef.current = s;
         setRunningStage(s.stage);
         setRunningEngine(s.engine ?? null);
+        setRunningProject(s.projectDir ?? null);
       } else {
+        taskRef.current = null;
         setRunningStage(null);
         setRunningEngine(null);
+        setRunningProject(null);
         if (s.stage === "env-setup") {
           setToolsProgress(null);
         }
         refreshProjects();
+        if (s.stage === "train") setProjectRevision((value) => value + 1);
         if (s.status === "completed" && s.stage === "env-setup") {
           refreshToolchain();
           probeAiEnv();
         }
-        if ((s.status === "completed" || s.status === "cancelled") && s.stage === "train" && s.outputArtifact) {
+        if ((s.status === "completed" || s.status === "cancelled") && s.stage === "train" && s.outputArtifact && s.projectDir === curDir) {
           setActiveModelPath(s.outputArtifact);
         }
-        if (curDir) {
+        if (curDir && (!s.projectDir || s.projectDir === curDir)) {
           invoke<ProjectDetail>("get_project_detail_cmd", {
             projectDir: curDir,
           })
-            .then(setActiveProject)
+            .then((detail) => {
+              if (activeProjectRef.current?.summary.projectDir === curDir) setActiveProject(detail);
+            })
             .catch(() => {});
         }
       }
@@ -356,7 +388,7 @@ export function App() {
     setTrainSnapshot(null);
     setLastProcessStatus(null);
     if (pushHash) {
-      navigateHash(
+      go(
         {
           page: "workspace",
           dir: detail.summary.projectDir,
@@ -364,8 +396,7 @@ export function App() {
           model: modelPath || undefined,
           batch: batchId || undefined,
           sub: mod === "process" ? subTab : undefined,
-        },
-        false
+        }
       );
     }
     if (detail.summary.hasColmap || detail.summary.hasGeometry) {
@@ -374,18 +405,25 @@ export function App() {
         runId: detail.activeGeometryRunId || null,
         modelPlyPath: null,
       })
-        .then(setColmapSnapshot)
+        .then((snapshot) => {
+          if (activeProjectRef.current?.summary.projectDir === detail.summary.projectDir) setColmapSnapshot(snapshot);
+        })
         .catch(() => {});
     }
   };
 
-  const handleOpenProject = (detail: ProjectDetail) => {
-    applyOpenedProject(detail, "overview", detail.summary.latestPly || "", "", "crop", true);
+  const handleOpenProject = (detail: ProjectDetail, mode: WorkspaceModule = "overview", plyPath = detail.summary.latestPly || "") => {
+    setCreatingProject(false);
+    applyOpenedProject(detail, mode, plyPath, "", "crop", true);
   };
 
-  const handleBackToHub = () => {
-    setActiveProject(null);
-    navigateHash({ page: "hub" }, false);
+  const openTraining = () => {
+    if (!activeProject) return go({ page: "training" });
+    go({
+      page: "workspace", dir: activeProject.summary.projectDir, module: activeModule,
+      model: activeModelPath || undefined, batch: selectedBatchId || undefined,
+      sub: activeModule === "process" ? processTab : undefined,
+    });
   };
 
   const handleModuleChange = (mod: WorkspaceModule) => {
@@ -471,7 +509,8 @@ export function App() {
   return (
     <div className="studio-root">
       <TitleBar
-        activeProject={activeProject}
+        section={route.page === "workspace" || route.page === "training" ? "training" : route.page === "scene" ? "scenes" : route.page}
+        taskLabel={runningProject ? projects.find((project) => project.projectDir === runningProject)?.name ?? runningProject.split(/[\\/]/).pop() : undefined}
         appPaths={appPaths}
         toolchain={toolchain}
         runningStage={runningStage}
@@ -479,21 +518,29 @@ export function App() {
         isNativeTraining={liveNativeState.isTraining}
         toolsProgress={toolsProgress}
         showToolsModal={showToolsModal}
-        onBackToHub={() => {
-          setShowToolsModal(false);
-          handleBackToHub();
+        onNavigate={(section) => {
+          if (section === "training") openTraining();
+          else if (section === "scenes" && activeSceneId) go({ page: "scene", id: activeSceneId });
+          else go({ page: section });
         }}
         onToggleToolsModal={() => setShowToolsModal((prev) => !prev)}
         onStop={handleStop}
       />
 
-      {/* Body: Restoring / Project Hub / 7-Module Project Workspace */}
-      {restoringProject ? (
+      <Workbench route={route} navigate={go} port={staticPort} projects={projects} running={Boolean(runningStage) || liveNativeState.isTraining}
+        runningStage={runningStage} statusText={statusText} logs={logs}
+        projectRevision={projectRevision} requestedModel={requestedModel} onModelRequestHandled={clearRequestedModel}
+        onOpenProject={handleOpenProject} onActiveScene={setActiveSceneId}
+        onCreateProject={() => { setCreatingProject(true); go({ page: "training" }); }} />
+      {route.page === "workspace" && restoringProject && (
         <div className="hub-container" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div style={{ color: "#94a3b8", fontSize: 13 }}>正在恢复项目工作台与当前模块...</div>
         </div>
-      ) : !activeProject ? (
+      )}
+      {route.page === "training" && (
         <ProjectHub
+          key={creatingProject ? "create" : "browse"}
+          initiallyCreating={creatingProject}
           projects={projects}
           appPaths={appPaths}
           toolchain={toolchain}
@@ -502,16 +549,24 @@ export function App() {
           onOpenToolsModal={() => setShowToolsModal(true)}
           onLog={appendSystemLog}
         />
-      ) : (
+      )}
+      {route.page === "workspace" && !restoringProject && activeProject && (
         <ProjectWorkspace
           project={activeProject}
+          onProjectList={() => { setCreatingProject(false); go({ page: "training" }); }}
+          hasActiveScene={Boolean(activeSceneId)}
+          onAddModelToScene={(paths, mode = "library") => {
+            setRequestedModel({ paths, mode });
+            if (mode === "library" || mode === "new") go({ page: "library" });
+          }}
           toolchain={toolchain}
           aiEnv={aiEnv}
           staticPort={staticPort}
           runningStage={runningStage}
+          taskOwnedByProject={runningProject === activeProject.summary.projectDir}
           runningEngine={runningEngine}
           nativeEngineInfo={nativeEngineInfo}
-          liveBrushState={liveNativeState}
+          liveBrushState={liveNativeState.projectDir === activeProject.summary.projectDir ? liveNativeState : IDLE_BRUSH_STATE}
           webGpuSupport={webGpuSupport}
           statusText={statusText}
           logs={logs}
@@ -551,6 +606,7 @@ export function App() {
 
       {showToolsModal && (
         <ToolsModal
+          appPaths={appPaths}
           toolchain={toolchain}
           aiEnv={aiEnv}
           probingAi={probingAi}

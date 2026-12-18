@@ -20,6 +20,7 @@ export interface WebGpuSupportInfo {
 }
 
 export interface LiveBrushState {
+  projectDir: string | null;
   isTraining: boolean;
   isPaused: boolean;
   phaseLabel: string;
@@ -38,9 +39,9 @@ export interface LiveBrushState {
 
 export interface BrushTrainerCallbacks {
   onStateChange: (state: LiveBrushState) => void;
-  onProgress: (progress: TrainProgressPayload, metric?: MetricPoint) => void;
+  onProgress: (progress: TrainProgressPayload, metric: MetricPoint | undefined, projectDir: string) => void;
   onLog: (entry: ProcessLogPayload) => void;
-  onFinished?: (plyPath: string) => void;
+  onFinished?: (plyPath: string, projectDir: string) => void;
   onError?: (message: string) => void;
 }
 
@@ -87,7 +88,8 @@ export async function createRenderOnlyWebGpuDevice(): Promise<GPUDevice> {
   return adapter.requestDevice();
 }
 
-const INITIAL_STATE: LiveBrushState = {
+export const IDLE_BRUSH_STATE: LiveBrushState = {
+  projectDir: null,
   isTraining: false,
   isPaused: false,
   phaseLabel: "空闲",
@@ -116,7 +118,7 @@ class NativeTrainerController {
   private unlistenState: UnlistenFn | null = null;
   private listenPromise: Promise<void> | null = null;
   private listeners = new Set<BrushTrainerCallbacks>();
-  private state: LiveBrushState = { ...INITIAL_STATE };
+  private state: LiveBrushState = { ...IDLE_BRUSH_STATE };
 
   subscribe(cb: BrushTrainerCallbacks): () => void {
     this.listeners.add(cb);
@@ -158,9 +160,9 @@ class NativeTrainerController {
     }
   }
 
-  private emitProgress(progress: TrainProgressPayload, metric?: MetricPoint) {
+  private emitProgress(progress: TrainProgressPayload, metric: MetricPoint | undefined, projectDir: string) {
     for (const cb of this.listeners) {
-      cb.onProgress(progress, metric);
+      cb.onProgress(progress, metric, projectDir);
     }
   }
 
@@ -215,6 +217,7 @@ class NativeTrainerController {
     }
 
     this.updateState({
+      projectDir: ev.projectDir,
       isTraining: !isTerminal,
       isPaused,
       phaseLabel: ev.phaseLabel || ev.status,
@@ -260,12 +263,12 @@ class NativeTrainerController {
           iterMs: ev.iterMs,
         };
       }
-      this.emitProgress(progress, metric);
+      this.emitProgress(progress, metric, ev.projectDir);
     }
 
     if (ev.status === "completed" && ev.outputPlyPath) {
       for (const cb of this.listeners) {
-        cb.onFinished?.(ev.outputPlyPath);
+        cb.onFinished?.(ev.outputPlyPath, ev.projectDir);
       }
     } else if (ev.status === "failed") {
       for (const cb of this.listeners) {
@@ -303,7 +306,8 @@ class NativeTrainerController {
     this.lastStatus = "preparing";
 
     this.updateState({
-      ...INITIAL_STATE,
+      ...IDLE_BRUSH_STATE,
+      projectDir: params.projectDir,
       isTraining: true,
       phaseLabel: "正在准备原生训练...",
     });

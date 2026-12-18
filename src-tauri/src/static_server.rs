@@ -1,7 +1,8 @@
 use crate::env_detector::find_tool_executable;
 use axum::{
+    body::Body,
     extract::Query,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -15,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::ServeFile;
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -169,9 +171,13 @@ async fn serve_path_with_headers(
         return resp;
     }
 
-    match tokio::fs::read(path).await {
-        Ok(bytes) => {
-            let mut resp = Response::new(axum::body::Body::from(bytes));
+    let mut request = Request::new(());
+    if let Some(range) = req_headers.get(header::RANGE) {
+        request.headers_mut().insert(header::RANGE, range.clone());
+    }
+    match ServeFile::new(path).try_call(request).await {
+        Ok(response) => {
+            let mut resp = response.map(Body::new);
             apply_common_headers(&mut resp, content_type, Some(&etag), cache_control);
             resp
         }
@@ -335,8 +341,9 @@ async fn serve_thumb(req_headers: HeaderMap, Query(query): Query<ThumbQuery>) ->
     } else {
         let (mtime_secs, _) = mtime_secs_and_nanos(&orig_meta);
         let hash = fnv1a_64(&query.path);
-        std::env::temp_dir()
-            .join("3dgs_studio_thumbs")
+        crate::env_detector::resolve_data_root()
+            .join("workbench")
+            .join("media-thumbs")
             .join(format!("{hash:016x}_{width}_{}_{mtime_secs}.jpg", orig_meta.len()))
     };
 

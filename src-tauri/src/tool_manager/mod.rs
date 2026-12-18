@@ -74,10 +74,17 @@ pub fn runtime_roots() -> Option<&'static ToolRuntimeRoots> {
 }
 
 pub fn app_local_tools_dir() -> Option<PathBuf> {
-    RUNTIME_ROOTS
-        .get()
-        .and_then(|r| r.app_local_data_dir.as_ref())
-        .map(|d| d.join("tools"))
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        RUNTIME_ROOTS
+            .get()
+            .and_then(|r| r.app_local_data_dir.as_ref())
+            .map(|d| d.join("tools"))
+    }
 }
 
 pub fn resource_tools_dir() -> Option<PathBuf> {
@@ -88,7 +95,8 @@ pub fn resource_tools_dir() -> Option<PathBuf> {
 }
 
 /// Resolve the writable tools directory used for on-demand downloads and updates.
-/// Priority: explicit `customToolsDir` override -> Tauri `app_local_data_dir()/tools` -> `<install_dir>/tools`.
+/// On Windows, always resolves to `<install_dir>/tools` unless `customToolsDir` is explicitly set.
+/// On macOS/Linux, prefers `<app_local_data_dir>/tools` over `<install_dir>/tools`.
 pub fn resolve_writable_tools_dir(custom_tools_dir: Option<&str>, fallback_install_tools: &Path) -> PathBuf {
     if let Some(custom) = custom_tools_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(custom);
@@ -655,9 +663,17 @@ where
         .map_err(|e| format!("创建工具暂存目录失败 ({}): {e}", staging_root.display()))?;
     let archive_path = staging_root.join(format!("{tool_name}-{resolved_version}.{archive_ext}"));
     let extract_dir = staging_root.join(format!("{tool_name}-{resolved_version}-extract"));
+    let part_path = staging_root.join(format!("{tool_name}-{resolved_version}.{archive_ext}.part"));
 
+    let action_note = if archive_path.is_file() {
+        "检查本地缓存安装包"
+    } else if part_path.is_file() {
+        "继续断点续传"
+    } else {
+        "开始下载"
+    };
     on_log(format!(
-        "[ToolManager] 开始下载 {tool_name} ({resolved_version} · {platform_key}/{variant_name}) -> {}",
+        "[ToolManager] {action_note} {tool_name} ({resolved_version} · {platform_key}/{variant_name}) -> {}",
         archive_path.display()
     ));
 
@@ -700,11 +716,10 @@ where
         .map_err(|e| format!("下载线程异常: {e}"))??;
 
     if cancel_flag.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&archive_path);
         return Err("下载已取消".to_string());
     }
 
-    on_log(format!("[ToolManager] 下载与 SHA-256 校验通过 ({actual_sha256})，正在解压..."));
+    on_log(format!("[ToolManager] 安装包就绪且 SHA-256 校验通过 ({actual_sha256})，正在解压..."));
     on_progress(InstallProgressUpdate {
         phase: "extracting".to_string(),
         percent: 100.0,
@@ -712,9 +727,7 @@ where
         total_mb: None,
     });
 
-    let extract_res = extract_archive_safe(&archive_path, &extract_dir, archive_fmt).await;
-    let _ = std::fs::remove_file(&archive_path);
-    extract_res?;
+    extract_archive_safe(&archive_path, &extract_dir, archive_fmt).await?;
 
     cleanup_extracted_files(&extract_dir, &spec.cleanup_globs);
     ensure_unix_executable_permissions(&extract_dir, &spec.executable);
@@ -744,7 +757,7 @@ where
         std::fs::remove_dir_all(&final_version_dir)
             .map_err(|e| format!("清理旧版本目录失败 ({}): {e}", final_version_dir.display()))?;
     }
-    if let Err(err) = std::fs::rename(&extract_dir, &final_version_dir) {
+    if let Err(err) = downloader::move_dir_or_file_with_retry(&extract_dir, &final_version_dir) {
         return Err(format!("提交工具安装目录失败 ({}): {err}", final_version_dir.display()));
     }
 
@@ -759,6 +772,9 @@ where
         .map_err(|e| format!("序列化 active.json 失败: {e}"))?;
     std::fs::write(tool_base_dir.join("active.json"), active_json)
         .map_err(|e| format!("写入 active.json 失败: {e}"))?;
+
+    // Only clean up cached archive after extraction and final commit succeed.
+    downloader::remove_cached_archive(&archive_path);
 
     on_progress(InstallProgressUpdate {
         phase: "done".to_string(),

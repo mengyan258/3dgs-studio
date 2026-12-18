@@ -19,7 +19,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 brush-engine = { path = "crates/brush-engine", optional = true }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 # Brush's vendored rrfd enables rfd's default xdg-portal backend. Match it here:
 # enabling the plugin's default gtk3 backend as well makes rfd fail to build on Linux.
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
@@ -48,6 +48,7 @@ tauri-plugin-updater = "2.14.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

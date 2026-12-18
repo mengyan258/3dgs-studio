@@ -4,7 +4,6 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { AppVersion } from "./AppVersion";
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
   Cpu,
   FolderOpen,
@@ -13,13 +12,13 @@ import {
 } from "lucide-react";
 import {
   AppPaths,
-  ProjectDetail,
   ToolchainInfo,
   ToolsProgressPayload,
 } from "../types";
 
 interface TitleBarProps {
-  activeProject: ProjectDetail | null;
+  section: "hub" | "training" | "library" | "scenes";
+  taskLabel?: string;
   appPaths: AppPaths | null;
   toolchain: ToolchainInfo | null;
   runningStage: string | null;
@@ -27,7 +26,7 @@ interface TitleBarProps {
   isNativeTraining: boolean;
   toolsProgress: ToolsProgressPayload | null;
   showToolsModal: boolean;
-  onBackToHub: () => void;
+  onNavigate: (section: TitleBarProps["section"]) => void;
   onToggleToolsModal: () => void;
   onStop: () => void;
 }
@@ -37,7 +36,8 @@ function isTauriRuntime(): boolean {
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
-  activeProject,
+  section,
+  taskLabel,
   appPaths,
   toolchain,
   runningStage,
@@ -45,7 +45,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   isNativeTraining,
   toolsProgress,
   showToolsModal,
-  onBackToHub,
+  onNavigate,
   onToggleToolsModal,
   onStop,
 }) => {
@@ -108,37 +108,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   const allToolsReady = Boolean(toolchain?.valid && toolchain?.canProcessData);
 
   return (
-    <header className="studio-header" data-tauri-drag-region>
-      <div className="titlebar-left" data-tauri-drag-region>
-        {activeProject && (
-          <button
-            type="button"
-            className="icon-btn titlebar-back-btn"
-            onClick={onBackToHub}
-            title="返回项目管理首页"
-          >
-            <ArrowLeft size={14} />
-            <span>项目首页</span>
-          </button>
-        )}
-
+    <header className="studio-header">
+      <div className="titlebar-left">
         <div className="brand" data-tauri-drag-region>
           <Cpu size={18} className="brand-icon" />
           <div className="brand-text">
             <h1>3DGS Studio</h1>
-            <span className="subtitle">
-              {activeProject
-                ? `当前项目: ${activeProject.summary.name}`
-                : "Brush Native (Rust GPU) 三维重建工作台"}
-            </span>
           </div>
         </div>
-        <AppVersion busy={Boolean(runningStage) || isNativeTraining} />
+        <nav className="workbench-nav" aria-label="工作台">
+          {([["hub", "首页"], ["training", "训练"], ["library", "模型库"], ["scenes", "场景"]] as const).map(([id, title]) =>
+            <button key={id} className="icon-btn" aria-current={id === section ? "page" : undefined} onClick={() => onNavigate(id)}>{title}</button>)}
+        </nav>
       </div>
 
       <div className="titlebar-drag-spacer" data-tauri-drag-region />
 
-      <div className="header-right" data-tauri-drag-region>
+      <div className="header-right">
+        {runningStage && taskLabel && <span className="titlebar-task" title={taskLabel}>{taskLabel}</span>}
         <button
           type="button"
           className={`env-pill ${allToolsReady ? "ok" : "warn"}`}
@@ -149,11 +136,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <span>
             {runningStage === "env-setup" && toolsProgress
               ? `正在${toolsProgress.phase === "extracting" ? "解压" : "下载"} ${toolsProgress.tool} (${toolsProgress.percent.toFixed(0)}%)`
-              : allToolsReady
-              ? "工具链就绪 (Rust GPU + FFmpeg + COLMAP)"
-              : toolchain?.valid
-              ? "原生引擎已内置 (缺少 FFmpeg/COLMAP)"
-              : "工具链未就绪 (点击配置)"}
+              : allToolsReady ? "工具链就绪" : "工具链未就绪"}
           </span>
         </button>
 
@@ -165,7 +148,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             title={appPaths.installDir}
           >
             <FolderOpen size={14} />
-            <span>安装目录</span>
           </button>
         )}
 
@@ -175,21 +157,22 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           onClick={onToggleToolsModal}
         >
           <Settings size={14} />
-          <span>工具链设置</span>
+          <span className="workbench-tools-label">工具</span>
         </button>
 
-        {runningStage && (
+        <AppVersion busy={Boolean(runningStage) || isNativeTraining} />
+        {(runningStage || isNativeTraining) && (
           <button type="button" className="danger-btn" onClick={onStop}>
             <Square size={13} />
             <span>
               {runningEngine === "brush-native" || isNativeTraining
                 ? "保存并停止训练"
-                : "停止任务并释放显存"}
+                : "停止任务"}
             </span>
           </button>
         )}
 
-        <div className="titlebar-divider" data-tauri-drag-region />
+        <div className="titlebar-divider" />
 
         <div className="window-controls" role="group" aria-label="窗口控制">
           <button

@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import {
   AiEnvReport,
+  AppPaths,
   ProcessLogPayload,
   ToolchainInfo,
   ToolsConfig,
@@ -28,6 +29,7 @@ import {
 } from "../types";
 
 interface ToolsModalProps {
+  appPaths: AppPaths | null;
   toolchain: ToolchainInfo | null;
   aiEnv: AiEnvReport | null;
   probingAi: boolean;
@@ -45,6 +47,7 @@ interface ToolsModalProps {
 type ToolsTab = "core" | "ai" | "advanced";
 
 export const ToolsModal: React.FC<ToolsModalProps> = ({
+  appPaths,
   toolchain,
   aiEnv,
   probingAi,
@@ -261,6 +264,16 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                 title={toolsDirToOpen}
               >
                 <FolderOpen size={12} /> 打开 tools 目录
+              </button>
+            )}
+            {appPaths?.logsDir && (
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => void openPath(appPaths.logsDir)}
+                title={appPaths.logsDir}
+              >
+                <FolderOpen size={12} /> 打开 logs 目录
               </button>
             )}
             <button

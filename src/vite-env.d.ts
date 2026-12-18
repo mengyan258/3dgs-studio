@@ -34,6 +34,11 @@ declare module "@mkkellogg/gaussian-splats-3d" {
         [key: string]: unknown;
       }
     ): Promise<void>;
+    addSplatScenes(
+      scenes: Array<{ path: string; format?: number; splatAlphaRemovalThreshold?: number }>,
+      showLoadingUI?: boolean,
+      onProgress?: (percent: number) => void,
+    ): Promise<void>;
     start(): void;
     stop(): void;
     dispose(): Promise<void>;
