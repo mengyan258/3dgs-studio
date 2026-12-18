@@ -17,6 +17,7 @@ pub struct ToolsConfig {
     pub ai_cache_dir: Option<String>,
     pub ai_pack_url: Option<String>,
     pub ai_pack_sha256: Option<String>,
+    pub custom_tools_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,12 +25,16 @@ pub struct ToolsConfig {
 pub struct ToolchainInfo {
     pub valid: bool,
     pub can_process_data: bool,
+    pub platform: String,
     pub tools_dir: String,
+    pub writable_tools_dir: String,
     pub native_engine_compiled: bool,
     pub native_brush_commit: String,
     pub native_cubecl_commit: String,
     pub ffmpeg_path: Option<String>,
+    pub ffmpeg_source: Option<String>,
     pub colmap_path: Option<String>,
+    pub colmap_source: Option<String>,
     pub python_path: Option<String>,
     pub ai_cache_dir: String,
 }
@@ -103,15 +108,29 @@ fn dir_has_tools(dir: &Path) -> bool {
 }
 
 /// Ordered candidate tool directories:
-/// 1) `<install_dir>/tools` (user-selected install root in release, or debug binary dir)
-/// 2) `<install_dir>/resources/tools` (Tauri resource fallback)
-/// 3) `src-tauri/tools` in debug dev builds so dev & packaging share one unified location
+/// 1) `<app_local_data_dir>/tools` (writable runtime downloads/updates via Tauri path API)
+/// 2) `<install_dir>/tools` (user-selected install root in release, or debug binary dir)
+/// 3) `<resource_dir>/tools` & `<install_dir>/resources/tools` (Tauri resource fallback)
+/// 4) `src-tauri/tools` in debug dev builds so dev & packaging share one unified location
 pub fn resolve_tools_search_dirs() -> Vec<PathBuf> {
     let install_dir = resolve_install_dir();
-    let mut dirs = vec![
+    let mut dirs = Vec::new();
+    if let Some(app_local_tools) = crate::tool_manager::app_local_tools_dir() {
+        dirs.push(app_local_tools);
+    }
+    for cand in [
         install_dir.join("tools"),
         install_dir.join("resources/tools"),
-    ];
+    ] {
+        if !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    }
+    if let Some(res_tools) = crate::tool_manager::resource_tools_dir() {
+        if !dirs.contains(&res_tools) {
+            dirs.push(res_tools);
+        }
+    }
     #[cfg(debug_assertions)]
     {
         let dev_tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools");
@@ -122,14 +141,25 @@ pub fn resolve_tools_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+pub fn resolve_writable_tools_root() -> PathBuf {
+    let cfg = load_tools_config_raw();
+    let fallback = resolve_install_dir().join("tools");
+    crate::tool_manager::resolve_writable_tools_dir(cfg.custom_tools_dir.as_deref(), &fallback)
+}
+
 pub fn ensure_app_paths() -> AppPaths {
     let install_dir = resolve_install_dir();
     let runtime_tools = install_dir.join("tools");
     let resources_tools = install_dir.join("resources/tools");
-    let tools_dir = if dir_has_tools(&runtime_tools) {
+    let app_local_tools = crate::tool_manager::app_local_tools_dir();
+    let tools_dir = if let Some(ref local) = app_local_tools.as_ref().filter(|d| dir_has_tools(d)) {
+        (*local).clone()
+    } else if dir_has_tools(&runtime_tools) {
         runtime_tools
     } else if dir_has_tools(&resources_tools) {
         resources_tools
+    } else if let Some(res_tools) = crate::tool_manager::resource_tools_dir().filter(|d| dir_has_tools(d)) {
+        res_tools
     } else {
         #[cfg(debug_assertions)]
         {
@@ -137,12 +167,12 @@ pub fn ensure_app_paths() -> AppPaths {
             if dev_tools.exists() {
                 dev_tools
             } else {
-                runtime_tools
+                app_local_tools.unwrap_or(runtime_tools)
             }
         }
         #[cfg(not(debug_assertions))]
         {
-            runtime_tools
+            app_local_tools.unwrap_or(runtime_tools)
         }
     };
     let projects_dir = install_dir.join("projects");
@@ -159,15 +189,34 @@ pub fn ensure_app_paths() -> AppPaths {
 }
 
 pub fn tools_config_path() -> PathBuf {
-    // Store local overrides alongside the running binary (not in src-tauri/tools/)
-    // so dev overrides never pollute the packable resources directory.
+    // Prefer writable app_local_data_dir when Tauri runtime roots are initialized
+    // so release installs in read-only directories (Program Files / /Applications) can save config.
+    if let Some(roots) = crate::tool_manager::runtime_roots() {
+        if let Some(ref app_local) = roots.app_local_data_dir {
+            return app_local.join("tools_config.json");
+        }
+    }
     resolve_install_dir().join("tools").join("tools_config.json")
+}
+
+fn load_tools_config_raw() -> ToolsConfig {
+    let primary = tools_config_path();
+    let install_cfg = resolve_install_dir().join("tools").join("tools_config.json");
+    for path in [primary, install_cfg] {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<ToolsConfig>(&raw) {
+                return cfg;
+            }
+        }
+    }
+    ToolsConfig::default()
 }
 
 pub fn load_tools_config() -> ToolsConfig {
     let primary = tools_config_path();
+    let install_cfg = resolve_install_dir().join("tools").join("tools_config.json");
     let fallback = PathBuf::from(&ensure_app_paths().tools_dir).join("tools_config.json");
-    for path in [primary, fallback] {
+    for path in [primary, install_cfg, fallback] {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(cfg) = serde_json::from_str::<ToolsConfig>(&raw) {
                 return cfg;
@@ -370,19 +419,30 @@ pub fn find_tool_executable(names: &[&str]) -> Option<PathBuf> {
     find_in_path(names)
 }
 
-pub fn detect_toolchain_with_app(_app: Option<&tauri::AppHandle>) -> ToolchainInfo {
+pub fn resolve_managed_tool(tool_name: &str) -> Option<crate::tool_manager::ResolvedTool> {
+    let writable = resolve_writable_tools_root();
+    let search_dirs: Vec<PathBuf> = resolve_tools_search_dirs()
+        .into_iter()
+        .filter(|d| d != &writable)
+        .collect();
+    crate::tool_manager::resolve_tool(tool_name, &writable, &search_dirs)
+}
+
+pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInfo {
+    if let Some(handle) = app {
+        use tauri::Manager;
+        crate::tool_manager::init_runtime_roots(
+            handle.path().app_local_data_dir().ok(),
+            handle.path().resource_dir().ok(),
+        );
+    }
     let paths = ensure_app_paths();
+    let writable_tools_dir = resolve_writable_tools_root();
     let cfg = load_tools_config();
     let ai_cache_dir = resolve_ai_cache_dir(&cfg);
-    let ffmpeg_names: &[&str] = if cfg!(windows) { &["ffmpeg.exe"] } else { &["ffmpeg"] };
-    let colmap_names: &[&str] = if cfg!(windows) {
-        &["colmap.exe", "COLMAP.bat"]
-    } else {
-        &["colmap"]
-    };
 
-    let ffmpeg = find_tool_executable(ffmpeg_names);
-    let colmap = find_tool_executable(colmap_names);
+    let ffmpeg_resolved = resolve_managed_tool("ffmpeg");
+    let colmap_resolved = resolve_managed_tool("colmap");
     let python = resolve_ai_python_path(&cfg).map(|(p, _)| p);
 
     let prov = crate::training::dataset::native_build_provenance();
@@ -399,13 +459,21 @@ pub fn detect_toolchain_with_app(_app: Option<&tauri::AppHandle>) -> ToolchainIn
 
     ToolchainInfo {
         valid: cfg!(feature = "brush-native"),
-        can_process_data: ffmpeg.is_some() && colmap.is_some(),
+        can_process_data: ffmpeg_resolved.is_some() && colmap_resolved.is_some(),
+        platform: crate::tool_manager::get_platform(),
         tools_dir: paths.tools_dir,
+        writable_tools_dir: writable_tools_dir.to_string_lossy().to_string(),
         native_engine_compiled: cfg!(feature = "brush-native"),
         native_brush_commit,
         native_cubecl_commit,
-        ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
-        colmap_path: colmap.map(|p| p.to_string_lossy().to_string()),
+        ffmpeg_path: ffmpeg_resolved
+            .as_ref()
+            .map(|r| r.executable.to_string_lossy().to_string()),
+        ffmpeg_source: ffmpeg_resolved.map(|r| r.source),
+        colmap_path: colmap_resolved
+            .as_ref()
+            .map(|r| r.executable.to_string_lossy().to_string()),
+        colmap_source: colmap_resolved.map(|r| r.source),
         python_path: python.map(|p| p.to_string_lossy().to_string()),
         ai_cache_dir: ai_cache_dir.to_string_lossy().to_string(),
     }

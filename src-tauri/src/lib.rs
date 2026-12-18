@@ -8,6 +8,7 @@ mod project_store;
 mod reconstruction;
 mod splat_exporter;
 mod static_server;
+mod tool_manager;
 mod training;
 
 use colmap_parser::ColmapSparseSnapshot;
@@ -66,6 +67,22 @@ fn get_app_paths() -> AppPaths {
 #[tauri::command]
 fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
     detect_toolchain_with_app(Some(&app))
+}
+
+#[tauri::command]
+fn get_cross_platform_tools_status(
+    app: AppHandle,
+) -> Result<Vec<tool_manager::CrossPlatformToolStatus>, String> {
+    tool_manager::init_runtime_roots(
+        app.path().app_local_data_dir().ok(),
+        app.path().resource_dir().ok(),
+    );
+    let writable = env_detector::resolve_writable_tools_root();
+    let search_dirs: Vec<std::path::PathBuf> = env_detector::resolve_tools_search_dirs()
+        .into_iter()
+        .filter(|d| d != &writable)
+        .collect();
+    tool_manager::list_tool_statuses(&writable, &search_dirs)
 }
 
 #[tauri::command]
@@ -815,6 +832,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(|app| {
+            tool_manager::init_runtime_roots(
+                app.path().app_local_data_dir().ok(),
+                app.path().resource_dir().ok(),
+            );
             let app_handle = app.handle().clone();
             let pm = app.state::<AppState>().process_manager.clone();
             let training = app.state::<AppState>().training.clone();
@@ -839,6 +860,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_paths,
             get_toolchain_info,
+            get_cross_platform_tools_status,
             get_tools_config_cmd,
             save_tools_config_cmd,
             probe_ai_environment_cmd,

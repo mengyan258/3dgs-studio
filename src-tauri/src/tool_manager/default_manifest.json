@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "tools": [
+    {
+      "name": "ffmpeg",
+      "displayName": "FFmpeg",
+      "version": "latest",
+      "platforms": {
+        "windows-x86_64": {
+          "defaultVariant": "default",
+          "variants": {
+            "default": {
+              "sourceType": "direct_url",
+              "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+              "archive": "zip",
+              "executable": "bin/ffmpeg.exe",
+              "libDirs": ["bin"],
+              "cleanupGlobs": ["ffplay.exe", "ffprobe.exe"],
+              "systemBinaryNames": ["ffmpeg.exe"]
+            }
+          }
+        },
+        "linux-x86_64": {
+          "defaultVariant": "default",
+          "variants": {
+            "default": {
+              "sourceType": "direct_url",
+              "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+              "archive": "tar.xz",
+              "executable": "bin/ffmpeg",
+              "libDirs": ["lib"],
+              "cleanupGlobs": ["ffplay", "ffprobe"],
+              "systemBinaryNames": ["ffmpeg"]
+            }
+          }
+        },
+        "macos-x86_64": {
+          "defaultVariant": "default",
+          "variants": {
+            "default": {
+              "sourceType": "manual_or_system",
+              "executable": "bin/ffmpeg",
+              "systemBinaryNames": ["ffmpeg"],
+              "installHint": "请运行 brew install ffmpeg，或在本地 tool_manifest.json 中配置 macOS x86_64 静态构建压缩包 URL"
+            }
+          }
+        },
+        "macos-aarch64": {
+          "defaultVariant": "default",
+          "variants": {
+            "default": {
+              "sourceType": "manual_or_system",
+              "executable": "bin/ffmpeg",
+              "systemBinaryNames": ["ffmpeg"],
+              "installHint": "请运行 brew install ffmpeg，或在本地 tool_manifest.json 中配置 macOS ARM64 静态构建压缩包 URL"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "colmap",
+      "displayName": "COLMAP",
+      "version": "latest",
+      "platforms": {
+        "windows-x86_64": {
+          "defaultVariant": "cpu",
+          "variants": {
+            "cuda": {
+              "sourceType": "github_release_asset",
+              "githubRepo": "colmap/colmap",
+              "assetPattern": "*windows*cuda*.zip",
+              "assetExcludePattern": "*nocuda*",
+              "archive": "zip",
+              "executable": "bin/colmap.exe",
+              "libDirs": ["bin", "lib"],
+              "qtPluginDir": "plugins",
+              "cleanupGlobs": ["*_test.exe", "*.pdb"],
+              "systemBinaryNames": ["colmap.exe", "COLMAP.bat"]
+            },
+            "cpu": {
+              "sourceType": "github_release_asset",
+              "githubRepo": "colmap/colmap",
+              "assetPattern": "*windows*nocuda*.zip",
+              "archive": "zip",
+              "executable": "bin/colmap.exe",
+              "libDirs": ["bin", "lib"],
+              "qtPluginDir": "plugins",
+              "cleanupGlobs": ["*_test.exe", "*.pdb"],
+              "systemBinaryNames": ["colmap.exe", "COLMAP.bat"]
+            }
+          }
+        },
+        "linux-x86_64": {
+          "defaultVariant": "cpu",
+          "variants": {
+            "cuda": {
+              "sourceType": "manual_or_system",
+              "executable": "bin/colmap",
+              "libDirs": ["lib", "lib64"],
+              "qtPluginDir": "plugins",
+              "systemBinaryNames": ["colmap"],
+              "installHint": "COLMAP 上游暂未提供通用 Linux CUDA 便携压缩包；请通过系统/Conda 安装 colmap，或在本地 tool_manifest.json 中配置自建 tar.gz URL"
+            },
+            "cpu": {
+              "sourceType": "manual_or_system",
+              "executable": "bin/colmap",
+              "libDirs": ["lib", "lib64"],
+              "qtPluginDir": "plugins",
+              "systemBinaryNames": ["colmap"],
+              "installHint": "请通过 apt / conda 安装 colmap，或在本地 tool_manifest.json 中配置自建 Linux 便携包 tar.gz URL"
+            }
+          }
+        },
+        "macos-x86_64": {
+          "defaultVariant": "cpu",
+          "variants": {
+            "cpu": {
+              "sourceType": "manual_or_system",
+              "executable": "bin/colmap",
+              "libDirs": ["lib"],
+              "qtPluginDir": "plugins",
+              "systemBinaryNames": ["colmap"],
+              "installHint": "请运行 brew install colmap，或在本地 tool_manifest.json 中配置自建 macOS x86_64 便携包 URL"
+            }
+          }
+        },
+        "macos-aarch64": {
+          "defaultVariant": "cpu",
+          "variants": {
+            "cpu": {
+              "sourceType": "manual_or_system",
+              "executable": "bin/colmap",
+              "libDirs": ["lib"],
+              "qtPluginDir": "plugins",
+              "systemBinaryNames": ["colmap"],
+              "installHint": "请运行 brew install colmap，或在本地 tool_manifest.json 中配置自建 macOS ARM64 便携包 URL"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -18,17 +18,22 @@ export interface ToolsConfig {
   aiCacheDir: string | null;
   aiPackUrl?: string | null;
   aiPackSha256?: string | null;
+  customToolsDir?: string | null;
 }
 
 export interface ToolchainInfo {
   valid: boolean;
   canProcessData: boolean;
+  platform?: string;
   toolsDir: string;
+  writableToolsDir?: string;
   nativeEngineCompiled?: boolean;
   nativeBrushCommit?: string;
   nativeCubeclCommit?: string;
   ffmpegPath: string | null;
+  ffmpegSource?: string | null;
   colmapPath: string | null;
+  colmapSource?: string | null;
   pythonPath: string | null;
   aiCacheDir: string;
 }

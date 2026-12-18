@@ -5892,22 +5892,27 @@ name = "nerfstudio-3dgs-studio"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async_zip",
  "axum",
  "brush-engine",
  "chrono",
  "flate2",
  "image",
+ "liblzma",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tokio",
+ "tokio-util",
  "tower-http",
+ "ureq",
  "windows-sys 0.59.0",
 ]
 
