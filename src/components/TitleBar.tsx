@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openPath } from "@tauri-apps/plugin-opener";
+import { AppVersion } from "./AppVersion";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -132,6 +133,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             </span>
           </div>
         </div>
+        <AppVersion busy={Boolean(runningStage) || isNativeTraining} />
       </div>
 
       <div className="titlebar-drag-spacer" data-tauri-drag-region />

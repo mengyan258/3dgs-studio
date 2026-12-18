@@ -1,3 +1,4 @@
+mod app_updates;
 mod colmap_parser;
 mod env_detector;
 mod job_object;
@@ -72,6 +73,17 @@ fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
 #[tauri::command]
 async fn get_core_tool_version(tool_name: String) -> Option<String> {
     env_detector::probe_core_tool_version(&tool_name).await
+}
+
+#[tauri::command]
+async fn check_app_update(app: AppHandle) -> Result<app_updates::AppUpdateStatus, String> {
+    tokio::task::spawn_blocking(move || app_updates::check(&app)).await
+        .map_err(|err| format!("更新检查失败：{err}"))?
+}
+
+#[tauri::command]
+async fn install_app_update(app: AppHandle, state: State<'_, AppState>, version: String) -> Result<(), String> {
+    app_updates::install(&app, &state.process_manager, &version).await
 }
 
 #[tauri::command]
@@ -835,6 +847,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .setup(|app| {
             tool_manager::init_runtime_roots(
@@ -866,6 +879,8 @@ pub fn run() {
             get_app_paths,
             get_toolchain_info,
             get_core_tool_version,
+            check_app_update,
+            install_app_update,
             get_cross_platform_tools_status,
             get_tools_config_cmd,
             save_tools_config_cmd,
