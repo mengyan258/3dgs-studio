@@ -1,16 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openPath } from "@tauri-apps/plugin-opener";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  Cpu,
-  FolderOpen,
-  Settings,
-  Square,
-} from "lucide-react";
 import {
   AiEnvReport,
   AppPaths,
@@ -31,6 +21,7 @@ import {
 } from "./types";
 import { ProjectHub } from "./components/ProjectHub";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
+import { TitleBar } from "./components/TitleBar";
 import { ToolsModal } from "./components/ToolsModal";
 import { navigateHash, parseHashRoute, ProcessTab } from "./utils/hashRouter";
 import {
@@ -477,74 +468,24 @@ export function App() {
     }
   };
 
-  const allToolsReady = Boolean(toolchain?.valid && toolchain?.canProcessData);
-
   return (
     <div className="studio-root">
-      {/* Header */}
-      <header className="studio-header">
-        <div className="brand">
-          {activeProject && (
-            <button
-              className="icon-btn"
-              onClick={handleBackToHub}
-              title="返回项目管理首页"
-            >
-              <ArrowLeft size={15} /> 项目首页
-            </button>
-          )}
-          <Cpu size={20} className="brand-icon" />
-          <div>
-            <h1>3DGS Studio</h1>
-            <span className="subtitle">
-              {activeProject
-                ? `当前项目: ${activeProject.summary.name}`
-                : "Brush Native (Rust GPU) 三维重建生产工作台"}
-            </span>
-          </div>
-        </div>
-
-        <div className="header-right">
-          <div
-            className={`env-pill ${allToolsReady ? "ok" : "warn"}`}
-            onClick={() => setShowToolsModal(true)}
-            title="点击查看或自动下载 Brush / FFmpeg / COLMAP 工具链"
-          >
-            {allToolsReady ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
-            <span>
-              {runningStage === "env-setup" && toolsProgress
-                ? `正在${toolsProgress.phase === "extracting" ? "解压" : "下载"} ${toolsProgress.tool} (${toolsProgress.percent.toFixed(0)}%)`
-                : allToolsReady
-                ? "工具链就绪 (Rust GPU + FFmpeg + COLMAP)"
-                : toolchain?.valid
-                ? "原生引擎已内置 (缺少 FFmpeg/COLMAP)"
-                : "工具链未就绪 (点击配置)"}
-            </span>
-          </div>
-
-          {appPaths && (
-            <button
-              className="icon-btn"
-              onClick={() => openPath(appPaths.installDir)}
-              title={appPaths.installDir}
-            >
-              <FolderOpen size={15} /> 安装目录
-            </button>
-          )}
-
-          <button className="icon-btn" onClick={() => setShowToolsModal(true)}>
-            <Settings size={15} /> 工具链设置
-          </button>
-
-          {runningStage && (
-            <button className="danger-btn" onClick={handleStop}>
-              <Square size={14} /> {runningEngine === "brush-native" || liveNativeState.isTraining
-                ? "保存并停止训练"
-                : "停止任务并释放显存"}
-            </button>
-          )}
-        </div>
-      </header>
+      <TitleBar
+        activeProject={activeProject}
+        appPaths={appPaths}
+        toolchain={toolchain}
+        runningStage={runningStage}
+        runningEngine={runningEngine}
+        isNativeTraining={liveNativeState.isTraining}
+        toolsProgress={toolsProgress}
+        showToolsModal={showToolsModal}
+        onBackToHub={() => {
+          setShowToolsModal(false);
+          handleBackToHub();
+        }}
+        onToggleToolsModal={() => setShowToolsModal((prev) => !prev)}
+        onStop={handleStop}
+      />
 
       {/* Body: Restoring / Project Hub / 7-Module Project Workspace */}
       {restoringProject ? (
