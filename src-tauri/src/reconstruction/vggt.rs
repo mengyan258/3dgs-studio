@@ -294,12 +294,14 @@ pub async fn execute_vggt_run(
                             }
                             let st = ev.stage.as_deref().unwrap_or("infer");
                             let msg = ev.message.clone().unwrap_or_else(|| line.clone());
+                            let formatted = format!("[VGGT/{st}] {msg}");
+                            crate::app_logger::log_line("vggt", "stdout", &formatted);
                             let _ = app_h.emit(
                                 "process-log",
                                 ProcessLogPayload {
                                     stage: "vggt".to_string(),
                                     stream: "stdout".to_string(),
-                                    line: format!("[VGGT/{st}] {msg}"),
+                                    line: formatted,
                                 },
                             );
                             let pct = ev.progress.unwrap_or(0.0) as f32;
@@ -322,6 +324,7 @@ pub async fn execute_vggt_run(
                                 },
                             );
                         } else {
+                            crate::app_logger::log_line("vggt", "stdout", &line);
                             let _ = app_h.emit(
                                 "process-log",
                                 ProcessLogPayload {
@@ -378,6 +381,7 @@ pub async fn execute_vggt_run(
                             use std::io::Write;
                             let _ = writeln!(f, "[stderr] {line}");
                         }
+                        crate::app_logger::log_line("vggt", "stderr", &line);
                         let _ = app_h.emit(
                             "process-log",
                             ProcessLogPayload {

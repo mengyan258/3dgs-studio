@@ -17,6 +17,7 @@ pub struct ToolsConfig {
     pub ai_cache_dir: Option<String>,
     pub ai_pack_url: Option<String>,
     pub ai_pack_sha256: Option<String>,
+    pub custom_tools_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,12 +25,16 @@ pub struct ToolsConfig {
 pub struct ToolchainInfo {
     pub valid: bool,
     pub can_process_data: bool,
+    pub platform: String,
     pub tools_dir: String,
+    pub writable_tools_dir: String,
     pub native_engine_compiled: bool,
     pub native_brush_commit: String,
     pub native_cubecl_commit: String,
     pub ffmpeg_path: Option<String>,
+    pub ffmpeg_source: Option<String>,
     pub colmap_path: Option<String>,
+    pub colmap_source: Option<String>,
     pub python_path: Option<String>,
     pub ai_cache_dir: String,
 }
@@ -58,6 +63,7 @@ pub struct AiEnvReport {
     pub cuda_available: bool,
     pub cuda_version: Option<String>,
     pub vggt_available: bool,
+    pub vggt_version: Option<String>,
     pub vggt_commit: Option<String>,
     pub vggt_import_error: Option<String>,
     pub pycolmap_version: Option<String>,
@@ -66,6 +72,7 @@ pub struct AiEnvReport {
     pub vggt_checkpoint_exists: bool,
     pub vggt_license_note: Option<String>,
     pub sam2_available: bool,
+    pub sam2_version: Option<String>,
     pub sam2_commit: Option<String>,
     pub sam2_import_error: Option<String>,
     pub sam2_checkpoint_path: Option<String>,
@@ -82,6 +89,7 @@ pub struct AppPaths {
     pub install_dir: String,
     pub tools_dir: String,
     pub projects_dir: String,
+    pub logs_dir: String,
 }
 
 /// Resolve the application installation directory:
@@ -91,6 +99,24 @@ pub fn resolve_install_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// Resolve the writable application data root:
+/// - Windows: always the installation directory (`resolve_install_dir()`), keeping tools, configs,
+///   databases, and projects self-contained alongside the executable.
+/// - macOS/Linux: Tauri `app_local_data_dir()` when initialized, falling back to `resolve_install_dir()`.
+pub fn resolve_data_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        resolve_install_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::tool_manager::runtime_roots()
+            .and_then(|r| r.app_local_data_dir.as_ref())
+            .cloned()
+            .unwrap_or_else(resolve_install_dir)
+    }
 }
 
 fn dir_has_tools(dir: &Path) -> bool {
@@ -103,15 +129,29 @@ fn dir_has_tools(dir: &Path) -> bool {
 }
 
 /// Ordered candidate tool directories:
-/// 1) `<install_dir>/tools` (user-selected install root in release, or debug binary dir)
-/// 2) `<install_dir>/resources/tools` (Tauri resource fallback)
-/// 3) `src-tauri/tools` in debug dev builds so dev & packaging share one unified location
+/// 1) `<app_local_data_dir>/tools` (writable runtime downloads/updates via Tauri path API)
+/// 2) `<install_dir>/tools` (user-selected install root in release, or debug binary dir)
+/// 3) `<resource_dir>/tools` & `<install_dir>/resources/tools` (Tauri resource fallback)
+/// 4) `src-tauri/tools` in debug dev builds so dev & packaging share one unified location
 pub fn resolve_tools_search_dirs() -> Vec<PathBuf> {
     let install_dir = resolve_install_dir();
-    let mut dirs = vec![
+    let mut dirs = Vec::new();
+    if let Some(app_local_tools) = crate::tool_manager::app_local_tools_dir() {
+        dirs.push(app_local_tools);
+    }
+    for cand in [
         install_dir.join("tools"),
         install_dir.join("resources/tools"),
-    ];
+    ] {
+        if !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    }
+    if let Some(res_tools) = crate::tool_manager::resource_tools_dir() {
+        if !dirs.contains(&res_tools) {
+            dirs.push(res_tools);
+        }
+    }
     #[cfg(debug_assertions)]
     {
         let dev_tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools");
@@ -122,14 +162,25 @@ pub fn resolve_tools_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+pub fn resolve_writable_tools_root() -> PathBuf {
+    let cfg = load_tools_config_raw();
+    let fallback = resolve_install_dir().join("tools");
+    crate::tool_manager::resolve_writable_tools_dir(cfg.custom_tools_dir.as_deref(), &fallback)
+}
+
 pub fn ensure_app_paths() -> AppPaths {
     let install_dir = resolve_install_dir();
     let runtime_tools = install_dir.join("tools");
     let resources_tools = install_dir.join("resources/tools");
-    let tools_dir = if dir_has_tools(&runtime_tools) {
+    let app_local_tools = crate::tool_manager::app_local_tools_dir();
+    let tools_dir = if let Some(ref local) = app_local_tools.as_ref().filter(|d| dir_has_tools(d)) {
+        (*local).clone()
+    } else if dir_has_tools(&runtime_tools) {
         runtime_tools
     } else if dir_has_tools(&resources_tools) {
         resources_tools
+    } else if let Some(res_tools) = crate::tool_manager::resource_tools_dir().filter(|d| dir_has_tools(d)) {
+        res_tools
     } else {
         #[cfg(debug_assertions)]
         {
@@ -137,17 +188,18 @@ pub fn ensure_app_paths() -> AppPaths {
             if dev_tools.exists() {
                 dev_tools
             } else {
-                runtime_tools
+                app_local_tools.unwrap_or(runtime_tools)
             }
         }
         #[cfg(not(debug_assertions))]
         {
-            runtime_tools
+            app_local_tools.unwrap_or(runtime_tools)
         }
     };
     let projects_dir = install_dir.join("projects");
+    let logs_dir = resolve_data_root().join("logs");
 
-    for dir in [&tools_dir, &projects_dir] {
+    for dir in [&tools_dir, &projects_dir, &logs_dir] {
         let _ = std::fs::create_dir_all(dir);
     }
 
@@ -155,19 +207,58 @@ pub fn ensure_app_paths() -> AppPaths {
         install_dir: install_dir.to_string_lossy().to_string(),
         tools_dir: tools_dir.to_string_lossy().to_string(),
         projects_dir: projects_dir.to_string_lossy().to_string(),
+        logs_dir: logs_dir.to_string_lossy().to_string(),
     }
 }
 
 pub fn tools_config_path() -> PathBuf {
-    // Store local overrides alongside the running binary (not in src-tauri/tools/)
-    // so dev overrides never pollute the packable resources directory.
-    resolve_install_dir().join("tools").join("tools_config.json")
+    #[cfg(windows)]
+    {
+        resolve_install_dir().join("tools").join("tools_config.json")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(roots) = crate::tool_manager::runtime_roots() {
+            if let Some(ref app_local) = roots.app_local_data_dir {
+                return app_local.join("tools_config.json");
+            }
+        }
+        resolve_install_dir().join("tools").join("tools_config.json")
+    }
+}
+
+fn legacy_app_local_tools_config_path() -> Option<PathBuf> {
+    crate::tool_manager::runtime_roots()
+        .and_then(|r| r.app_local_data_dir.as_ref())
+        .map(|d| d.join("tools_config.json"))
+}
+
+fn load_tools_config_raw() -> ToolsConfig {
+    let primary = tools_config_path();
+    let install_cfg = resolve_install_dir().join("tools").join("tools_config.json");
+    let mut candidates = vec![primary, install_cfg];
+    if let Some(legacy) = legacy_app_local_tools_config_path() {
+        candidates.push(legacy);
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<ToolsConfig>(&raw) {
+                return cfg;
+            }
+        }
+    }
+    ToolsConfig::default()
 }
 
 pub fn load_tools_config() -> ToolsConfig {
     let primary = tools_config_path();
+    let install_cfg = resolve_install_dir().join("tools").join("tools_config.json");
     let fallback = PathBuf::from(&ensure_app_paths().tools_dir).join("tools_config.json");
-    for path in [primary, fallback] {
+    let mut candidates = vec![primary, install_cfg, fallback];
+    if let Some(legacy) = legacy_app_local_tools_config_path() {
+        candidates.push(legacy);
+    }
+    for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(cfg) = serde_json::from_str::<ToolsConfig>(&raw) {
                 return cfg;
@@ -370,19 +461,61 @@ pub fn find_tool_executable(names: &[&str]) -> Option<PathBuf> {
     find_in_path(names)
 }
 
-pub fn detect_toolchain_with_app(_app: Option<&tauri::AppHandle>) -> ToolchainInfo {
+pub fn resolve_managed_tool(tool_name: &str) -> Option<crate::tool_manager::ResolvedTool> {
+    let writable = resolve_writable_tools_root();
+    let search_dirs: Vec<PathBuf> = resolve_tools_search_dirs()
+        .into_iter()
+        .filter(|d| d != &writable)
+        .collect();
+    crate::tool_manager::resolve_tool(tool_name, &writable, &search_dirs)
+}
+
+pub async fn probe_core_tool_version(tool_name: &str) -> Option<String> {
+    let (arg, prefix) = match tool_name {
+        "ffmpeg" => ("-version", "ffmpeg version "),
+        "colmap" => ("-h", "COLMAP "),
+        _ => return None,
+    };
+    let tool = resolve_managed_tool(tool_name)?;
+    let mut cmd = tokio::process::Command::new(&tool.executable);
+    cmd.arg(arg)
+        .envs(tool.build_env_overrides(tool_name))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.lines().chain(stderr.lines()).find_map(|line| {
+        let version = line.trim().strip_prefix(prefix)?.split_whitespace().next()?;
+        Some(version.to_string())
+    })
+}
+
+pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInfo {
+    if let Some(handle) = app {
+        use tauri::Manager;
+        crate::tool_manager::init_runtime_roots(
+            handle.path().app_local_data_dir().ok(),
+            handle.path().resource_dir().ok(),
+        );
+    }
     let paths = ensure_app_paths();
+    let writable_tools_dir = resolve_writable_tools_root();
     let cfg = load_tools_config();
     let ai_cache_dir = resolve_ai_cache_dir(&cfg);
-    let ffmpeg_names: &[&str] = if cfg!(windows) { &["ffmpeg.exe"] } else { &["ffmpeg"] };
-    let colmap_names: &[&str] = if cfg!(windows) {
-        &["colmap.exe", "COLMAP.bat"]
-    } else {
-        &["colmap"]
-    };
 
-    let ffmpeg = find_tool_executable(ffmpeg_names);
-    let colmap = find_tool_executable(colmap_names);
+    let ffmpeg_resolved = resolve_managed_tool("ffmpeg");
+    let colmap_resolved = resolve_managed_tool("colmap");
     let python = resolve_ai_python_path(&cfg).map(|(p, _)| p);
 
     let prov = crate::training::dataset::native_build_provenance();
@@ -399,13 +532,21 @@ pub fn detect_toolchain_with_app(_app: Option<&tauri::AppHandle>) -> ToolchainIn
 
     ToolchainInfo {
         valid: cfg!(feature = "brush-native"),
-        can_process_data: ffmpeg.is_some() && colmap.is_some(),
+        can_process_data: ffmpeg_resolved.is_some() && colmap_resolved.is_some(),
+        platform: crate::tool_manager::get_platform(),
         tools_dir: paths.tools_dir,
+        writable_tools_dir: writable_tools_dir.to_string_lossy().to_string(),
         native_engine_compiled: cfg!(feature = "brush-native"),
         native_brush_commit,
         native_cubecl_commit,
-        ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
-        colmap_path: colmap.map(|p| p.to_string_lossy().to_string()),
+        ffmpeg_path: ffmpeg_resolved
+            .as_ref()
+            .map(|r| r.executable.to_string_lossy().to_string()),
+        ffmpeg_source: ffmpeg_resolved.map(|r| r.source),
+        colmap_path: colmap_resolved
+            .as_ref()
+            .map(|r| r.executable.to_string_lossy().to_string()),
+        colmap_source: colmap_resolved.map(|r| r.source),
         python_path: python.map(|p| p.to_string_lossy().to_string()),
         ai_cache_dir: ai_cache_dir.to_string_lossy().to_string(),
     }
@@ -551,6 +692,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
             cuda_available: false,
             cuda_version: None,
             vggt_available: false,
+            vggt_version: None,
             vggt_commit: None,
             vggt_import_error: None,
             pycolmap_version: None,
@@ -559,6 +701,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
             vggt_checkpoint_exists: false,
             vggt_license_note: None,
             sam2_available: false,
+            sam2_version: None,
             sam2_commit: None,
             sam2_import_error: None,
             sam2_checkpoint_path: bundled_sam2_ckpt,
@@ -610,6 +753,9 @@ pub fn probe_ai_environment() -> AiEnvReport {
     let vggt_available = v
         .and_then(|x| x.get("vggtAvailable").and_then(|j| j.as_bool()))
         .unwrap_or(false);
+    let vggt_version = v
+        .and_then(|x| x.get("vggtVersion").and_then(|j| j.as_str()))
+        .map(str::to_string);
     let vggt_commit = v
         .and_then(|x| x.get("vggtCommit").and_then(|j| j.as_str()))
         .map(str::to_string);
@@ -636,6 +782,9 @@ pub fn probe_ai_environment() -> AiEnvReport {
     let sam2_available = s
         .and_then(|x| x.get("sam2Available").and_then(|j| j.as_bool()))
         .unwrap_or(false);
+    let sam2_version = s
+        .and_then(|x| x.get("sam2Version").and_then(|j| j.as_str()))
+        .map(str::to_string);
     let sam2_commit = s
         .and_then(|x| x.get("sam2Commit").and_then(|j| j.as_str()))
         .map(str::to_string);
@@ -684,6 +833,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
         cuda_available,
         cuda_version,
         vggt_available,
+        vggt_version,
         vggt_commit,
         vggt_import_error,
         pycolmap_version,
@@ -692,6 +842,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
         vggt_checkpoint_exists,
         vggt_license_note,
         sam2_available,
+        sam2_version,
         sam2_commit,
         sam2_import_error,
         sam2_checkpoint_path,
@@ -702,7 +853,9 @@ pub fn probe_ai_environment() -> AiEnvReport {
     }
 }
 
-/// COLMAP on Windows fails on paths with non-ASCII characters (e.g. Chinese) or spaces.
+/// COLMAP on Windows fails on paths with non-ASCII characters (e.g. Chinese).
+/// Spaces are supported because executables are invoked directly via Command::args without shell splitting
+/// (including the default `3DGS Studio` installation directory).
 pub fn validate_ascii_path(path: &str) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -711,11 +864,6 @@ pub fn validate_ascii_path(path: &str) -> Result<(), String> {
     if !trimmed.is_ascii() {
         return Err(format!(
             "路径包含非 ASCII 字符（如中文），COLMAP 将无法兼容: {trimmed}"
-        ));
-    }
-    if trimmed.contains(' ') {
-        return Err(format!(
-            "路径包含空格，COLMAP 可能报错，请使用无空格路径: {trimmed}"
         ));
     }
     Ok(())
@@ -728,9 +876,9 @@ mod tests {
     #[test]
     fn test_validate_ascii_path() {
         assert!(validate_ascii_path(r"D:\cxkf\datasets\room").is_ok());
+        assert!(validate_ascii_path(r"D:\3DGS Studio\projects\room").is_ok());
         assert!(validate_ascii_path("").is_err());
         assert!(validate_ascii_path(r"D:\测试\room").is_err());
-        assert!(validate_ascii_path(r"D:\my datasets\room").is_err());
     }
 
     #[test]
@@ -751,6 +899,18 @@ mod tests {
                 !s.contains(r"d:\cxkf\tools"),
                 "tools search dir must never hardcode external D:\\cxkf\\tools: {s}"
             );
+        }
+    }
+
+    #[test]
+    fn test_windows_data_root_and_tools_config_stay_under_install_dir() {
+        let install = resolve_install_dir();
+        let data_root = resolve_data_root();
+        let cfg_path = tools_config_path();
+        if cfg!(windows) {
+            assert_eq!(data_root, install);
+            assert!(cfg_path.starts_with(install.join("tools")));
+            assert!(crate::tool_manager::app_local_tools_dir().is_none());
         }
     }
 }

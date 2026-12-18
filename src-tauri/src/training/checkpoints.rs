@@ -254,6 +254,8 @@ pub fn prepare_checkpoint_resume(
     }
     let version_name = config.get("versionName").and_then(Value::as_str).unwrap_or(version_id).to_owned();
     let model_dir = models.join(version_id);
+    crate::scene_store::SceneStore::default()
+        .preserve_path_if_referenced(&model_dir.join("point_cloud.ply"))?;
     let input_dataset_dir = source;
     let checkpoint_dir = run_dir.join("checkpoints");
     let retained = checkpoint_dir.join(&selection.file_name);

@@ -161,7 +161,9 @@ pub fn delete_project_items(project: &Path, target: DeletionTarget) -> Result<()
                 params![format!("model_initial_view:{model_id}")],
             )
             .map_err(|error| error.to_string())?;
-            candidates.push(model);
+            candidates.push(model.clone());
+            let _ = crate::scene_store::SceneStore::default()
+                .preserve_path_if_referenced(&model.join("point_cloud.ply"))?;
             let users: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM model_versions WHERE run_dir = ?1",

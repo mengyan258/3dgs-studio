@@ -14,6 +14,7 @@ import { AppPaths, ProjectDetail, StudioProjectSummary, ToolchainInfo } from "..
 import { validateColmapPath } from "../utils/pathCheck";
 
 interface ProjectHubProps {
+  initiallyCreating?: boolean;
   projects: StudioProjectSummary[];
   appPaths: AppPaths | null;
   toolchain: ToolchainInfo | null;
@@ -24,6 +25,7 @@ interface ProjectHubProps {
 }
 
 export const ProjectHub: React.FC<ProjectHubProps> = ({
+  initiallyCreating = false,
   projects,
   appPaths,
   toolchain,
@@ -32,6 +34,7 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
   onOpenToolsModal,
   onLog,
 }) => {
+  const [showCreate, setShowCreate] = useState(initiallyCreating);
   const [name, setName] = useState("");
   const [parentDir, setParentDir] = useState("");
   const [description, setDescription] = useState("");
@@ -39,8 +42,9 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const effectiveParent = parentDir.trim() || appPaths?.projectsDir || "";
+  const nameWarning = name.trim() ? validateColmapPath(name, false) : null;
   const pathWarning = name.trim()
-    ? validateColmapPath(name) || (effectiveParent ? validateColmapPath(effectiveParent) : null)
+    ? (nameWarning ? `项目名称${nameWarning}` : null) || (effectiveParent ? validateColmapPath(effectiveParent, true) : null)
     : null;
 
   const handlePickParentDir = async () => {
@@ -106,12 +110,13 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
 
   return (
     <div className="hub-container">
-      <div className="hub-grid">
+      <div className={"hub-grid" + (showCreate ? "" : " hub-list-only")}>
         {/* Left: Create New Project */}
-        <section className="hub-card hub-create-card">
+        {showCreate && <section className="hub-card hub-create-card">
           <div className="hub-card-header">
             <FolderPlus size={18} />
             <h2>新建 3DGS 重建项目</h2>
+            <button className="mini-btn" onClick={() => setShowCreate(false)} disabled={creating}>关闭</button>
           </div>
           <p className="hub-desc">
             采用独立项目制：原始素材、COLMAP 相机位姿、多轮 Brush 训练与模型版本全部隔离存储，互不覆盖。
@@ -191,16 +196,19 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
               </div>
             </div>
           </div>
-        </section>
+        </section>}
 
         {/* Right: Existing / Recent Projects */}
         <section className="hub-card hub-list-card">
           <div className="hub-list-header">
             <div className="hub-card-header">
               <Layers size={18} />
-              <h2>项目管理中心（最近项目）</h2>
+              <h2>训练项目</h2>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
+              {!showCreate && <button className="primary-btn" onClick={() => { setErrorMsg(null); setShowCreate(true); }}>
+                <FolderPlus size={14} /> 新建训练项目
+              </button>}
               <button className="icon-btn" onClick={handleOpenExistingFolder}>
                 <FolderOpen size={14} /> 打开已有项目目录
               </button>
@@ -209,11 +217,12 @@ export const ProjectHub: React.FC<ProjectHubProps> = ({
               </button>
             </div>
           </div>
+          {!showCreate && errorMsg && <p className="workbench-error" role="alert">{errorMsg}</p>}
 
           {projects.length === 0 ? (
             <div className="hub-empty">
               <p>当前还没有任何项目</p>
-              <span>请在左侧新建一个 3DGS 项目，或点击上方打开已有项目目录。</span>
+              <span>新建训练项目或打开已有项目目录。</span>
             </div>
           ) : (
             <div className="project-grid">

@@ -15,7 +15,7 @@ export interface WorkspaceRoute {
   sub?: ProcessTab;
 }
 
-export type AppRoute = HubRoute | WorkspaceRoute;
+export type AppRoute = HubRoute | WorkspaceRoute | { page: "training" | "library" | "scenes" } | { page: "scene"; id: string };
 
 const VALID_MODULES = new Set<WorkspaceModule>([
   "overview",
@@ -37,7 +37,13 @@ const VALID_PROCESS_TABS = new Set<ProcessTab>([
 
 export function parseHashRoute(rawHash: string = window.location.hash): AppRoute {
   const cleaned = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
-  if (!cleaned || cleaned === "/" || !cleaned.startsWith("/workspace")) {
+  const path = cleaned.split("?")[0];
+  if (path === "/training") return { page: "training" };
+  if (path === "/library") return { page: "library" };
+  if (path === "/scenes") return { page: "scenes" };
+  const scene = /^\/scenes\/([a-zA-Z0-9_-]{1,128})$/.exec(path);
+  if (scene) return { page: "scene", id: scene[1] };
+  if (path !== "/workspace") {
     return { page: "hub" };
   }
 
@@ -75,6 +81,8 @@ export function buildHashFromRoute(route: AppRoute): string {
   if (route.page === "hub") {
     return "#/";
   }
+  if (route.page === "scene") return "#/scenes/" + route.id;
+  if (route.page !== "workspace") return "#/" + route.page;
   const params = new URLSearchParams();
   params.set("dir", route.dir);
   params.set("module", route.module);

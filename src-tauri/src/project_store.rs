@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const CURRENT_DB_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_DB_SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -196,27 +196,37 @@ pub fn now_iso() -> String {
 }
 
 fn open_index_db() -> Result<Connection, String> {
-    let paths = ensure_app_paths();
-    let db_path = PathBuf::from(&paths.install_dir).join("studio_index.db");
-    let conn = Connection::open(&db_path).map_err(|e| format!("打开全局项目索引失败: {e}"))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS projects (
-            project_dir TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            last_opened TEXT NOT NULL
-        );",
-    )
-    .map_err(|e| format!("初始化全局项目表失败: {e}"))?;
-    Ok(conn)
+    crate::scene_store::SceneStore::default().connect()
+}
+
+fn read_project_uid(project_dir: &Path) -> Option<String> {
+    let db = Connection::open_with_flags(
+        project_dir.join("project.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).ok()?;
+    get_project_setting(&db, "project_uid")
 }
 
 fn register_project_in_index(project_dir: &Path, name: &str) {
+    let canonical = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
+    let uid = read_project_uid(&canonical);
     if let Ok(conn) = open_index_db() {
-        let dir_str = project_dir.to_string_lossy().to_string();
+        let dir_str = canonical.to_string_lossy().to_string();
+        if let Some(ref project_uid) = uid {
+            if let Ok(mut stmt) = conn.prepare("SELECT project_dir FROM projects WHERE project_uid = ?1") {
+                if let Ok(rows) = stmt.query_map(params![project_uid], |row| row.get::<_, String>(0)) {
+                    for old_dir in rows.flatten() {
+                        if old_dir != dir_str && !Path::new(&old_dir).is_dir() {
+                            let _ = conn.execute("DELETE FROM projects WHERE project_dir = ?1", params![old_dir]);
+                        }
+                    }
+                }
+            }
+        }
         let _ = conn.execute(
-            "INSERT INTO projects (project_dir, name, last_opened) VALUES (?1, ?2, ?3)
-             ON CONFLICT(project_dir) DO UPDATE SET name=excluded.name, last_opened=excluded.last_opened",
-            params![dir_str, name, now_iso()],
+            "INSERT INTO projects (project_dir, name, last_opened, project_uid) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(project_dir) DO UPDATE SET name=excluded.name, last_opened=excluded.last_opened, project_uid=COALESCE(excluded.project_uid, projects.project_uid)",
+            params![dir_str, name, now_iso(), uid],
         );
     }
 }
@@ -301,7 +311,7 @@ pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("初始化项目数据库基础表失败: {e}"))?;
 
     // Migration v2: geometry runs, active run selection, media metadata, model provenance, mask sets
-    if ver < CURRENT_DB_SCHEMA_VERSION || !table_has_column(&tx, "recon_runs", "engine")? {
+    if ver < 2 || !table_has_column(&tx, "recon_runs", "engine")? {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS project_settings (
                 key TEXT PRIMARY KEY,
@@ -347,6 +357,18 @@ pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
         ensure_column(&tx, "model_versions", "dataset_summary_json", "TEXT")?;
         ensure_column(&tx, "model_versions", "tool_versions_json", "TEXT")?;
 
+    }
+
+    if ver < 3 {
+        ensure_column(&tx, "model_versions", "model_uid", "TEXT")?;
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO project_settings(key, value) VALUES ('project_uid', lower(hex(randomblob(16))));
+             UPDATE model_versions SET model_uid = lower(hex(randomblob(16))) WHERE model_uid IS NULL;
+             CREATE TRIGGER IF NOT EXISTS model_uid_after_insert AFTER INSERT ON model_versions
+             WHEN NEW.model_uid IS NULL BEGIN
+                 UPDATE model_versions SET model_uid = lower(hex(randomblob(16))) WHERE id = NEW.id;
+             END;",
+        ).map_err(|e| format!("初始化项目和模型身份失败: {e}"))?;
         tx.pragma_update(None, "user_version", CURRENT_DB_SCHEMA_VERSION)
             .map_err(|e| format!("更新数据库 schema 版本失败: {e}"))?;
     }
@@ -732,6 +754,9 @@ fn read_or_init_project_meta(project_dir: &Path) -> ProjectMetaJson {
 pub fn create_studio_project(req: CreateProjectRequest) -> Result<ProjectDetail, String> {
     let trimmed = req.name.trim();
     validate_ascii_path(trimmed)?;
+    if trimmed.contains(' ') {
+        return Err("项目名称不能包含空格".to_string());
+    }
     if trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
         return Err("项目名不能包含路径分隔符或特殊字符".to_string());
     }
@@ -890,6 +915,29 @@ pub fn list_studio_projects() -> Vec<StudioProjectSummary> {
     }
 
     out
+}
+
+pub(crate) fn catalog_project_dirs() -> Vec<PathBuf> {
+    let paths = ensure_app_paths();
+    let mut dirs = Vec::new();
+    if let Ok(db) = open_index_db() {
+        if let Ok(mut stmt) = db.prepare("SELECT project_dir FROM projects ORDER BY last_opened DESC") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                dirs.extend(rows.flatten().map(PathBuf::from));
+            }
+        }
+    }
+    for root in [
+        PathBuf::from(&paths.projects_dir),
+        crate::env_detector::resolve_install_dir().join("projects"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            dirs.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    let mut seen = HashSet::new();
+    dirs.into_iter().filter_map(|dir| dir.canonicalize().ok())
+        .filter(|dir| dir.join("project.db").is_file() && seen.insert(dir.clone())).collect()
 }
 
 pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String> {

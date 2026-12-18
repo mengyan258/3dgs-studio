@@ -1,8 +1,8 @@
 use crate::colmap_parser::ColmapProgressPayload;
 use crate::env_detector::{
     detect_toolchain, ensure_app_paths, load_tools_config, probe_ai_environment,
-    resolve_ai_cache_dir, resolve_ai_python_path, resolve_python_script, sha256_file,
-    validate_ascii_path,
+    resolve_ai_cache_dir, resolve_ai_python_path, resolve_managed_tool, resolve_python_script,
+    resolve_writable_tools_root, sha256_file, validate_ascii_path,
 };
 use crate::job_object::JobObject;
 use crate::masks::register_generated_mask_dir;
@@ -313,7 +313,7 @@ impl ProcessManager {
         let tc = detect_toolchain();
         let ffmpeg_exe = PathBuf::from(
             tc.ffmpeg_path
-                .ok_or_else(|| "未检测到 ffmpeg.exe，请在「工具链设置」中自动下载".to_string())?,
+                .ok_or_else(|| "未检测到 FFmpeg，请在「工具链设置」中自动下载或安装".to_string())?,
         );
 
         {
@@ -475,7 +475,7 @@ impl ProcessManager {
         let colmap_exe_opt = if engine_norm == "colmap" {
             let tc = detect_toolchain();
             Some(PathBuf::from(tc.colmap_path.ok_or_else(|| {
-                "未检测到 colmap.exe，请在「工具链设置」中自动下载".to_string()
+                "未检测到 COLMAP，请在「工具链设置」中自动下载或安装".to_string()
             })?))
         } else {
             None
@@ -857,8 +857,7 @@ impl ProcessManager {
             }
         }
 
-        let paths = ensure_app_paths();
-        let tools_dir = PathBuf::from(&paths.tools_dir);
+        let tools_dir = resolve_writable_tools_root();
         let _ = std::fs::create_dir_all(&tools_dir);
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -924,14 +923,7 @@ impl ProcessManager {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    let _ = app_clone.emit(
-                        "process-log",
-                        ProcessLogPayload {
-                            stage: "env-setup".to_string(),
-                            stream: "system".to_string(),
-                            line: format!("[ToolsSetup] 失败: {err}"),
-                        },
-                    );
+                    emit_stage_log(&app_clone, "env-setup", format!("[ToolsSetup] 失败: {err}"));
                     let _ = app_clone.emit(
                         "process-status",
                         ProcessStatusPayload {
@@ -1065,14 +1057,7 @@ impl ProcessManager {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    let _ = app_clone.emit(
-                        "process-log",
-                        ProcessLogPayload {
-                            stage: "env-setup".to_string(),
-                            stream: "system".to_string(),
-                            line: format!("[AI-Pack] 失败: {err}"),
-                        },
-                    );
+                    emit_stage_log(&app_clone, "env-setup", format!("[AI-Pack] 失败: {err}"));
                     let _ = app_clone.emit(
                         "process-status",
                         ProcessStatusPayload {
@@ -1095,12 +1080,14 @@ impl ProcessManager {
 }
 
 pub(crate) fn emit_stage_log(app: &AppHandle, stage: &str, msg: impl Into<String>) {
+    let text = msg.into();
+    crate::app_logger::log_line(stage, "system", &text);
     let _ = app.emit(
         "process-log",
         ProcessLogPayload {
             stage: stage.to_string(),
             stream: "system".to_string(),
-            line: msg.into(),
+            line: text,
         },
     );
 }
@@ -1114,6 +1101,7 @@ pub(crate) struct ColmapPhaseCtx {
     pub total_images: usize,
     pub start_time: Instant,
     pub registered_count: Arc<Mutex<usize>>,
+    pub log_file: Option<Arc<std::sync::Mutex<std::fs::File>>>,
 }
 
 pub(crate) async fn run_step_command(
@@ -1144,7 +1132,15 @@ pub(crate) async fn run_step_command_with_colmap(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if let Some(dir) = program.parent() {
+    if let Some(resolved) = ["colmap", "ffmpeg"]
+        .into_iter()
+        .filter_map(resolve_managed_tool)
+        .find(|r| r.executable == program)
+    {
+        for (k, v) in resolved.build_env_overrides(stage) {
+            cmd.env(k, v);
+        }
+    } else if let Some(dir) = program.parent() {
         let mut path_entries = vec![dir.display().to_string()];
         if let Ok(existing_path) = std::env::var("PATH") {
             path_entries.push(existing_path);
@@ -1325,77 +1321,86 @@ async fn execute_extract_frames(
     Ok(Some((extracted_dir, count)))
 }
 
-fn ps_download_helper(tool_label: &str, url: &str, mirror: bool, out_zip: &Path, out_dir: &Path) -> String {
-    let mirror_url = if mirror {
-        format!("https://ghfast.top/{url}")
-    } else {
-        String::new()
-    };
-    format!(
-        "$ErrorActionPreference = 'Stop'; \
-         Add-Type -AssemblyName System.Net.Http; \
-         Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-         function Download-File($u, $dest, $label) {{ \
-           if (Test-Path $dest) {{ Remove-Item -Force $dest }}; \
-           $client = New-Object System.Net.Http.HttpClient; \
-           $client.Timeout = [TimeSpan]::FromMinutes(20); \
-           $client.DefaultRequestHeaders.UserAgent.ParseAdd('3DGS-Studio/1.0'); \
-           $resp = $client.GetAsync($u, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result; \
-           $resp.EnsureSuccessStatusCode() | Out-Null; \
-           $total = $resp.Content.Headers.ContentLength; \
-           $inStream = $resp.Content.ReadAsStreamAsync().Result; \
-           $outStream = [System.IO.File]::Create($dest); \
-           $buf = New-Object byte[] 131072; \
-           $readTotal = [long]0; \
-           $sw = [System.Diagnostics.Stopwatch]::StartNew(); \
-           while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{ \
-             $outStream.Write($buf, 0, $n); \
-             $readTotal += $n; \
-             if ($sw.ElapsedMilliseconds -ge 300) {{ \
-               $dlMb = [math]::Round($readTotal / 1MB, 2); \
-               if ($total -and $total -gt 0) {{ \
-                 $totMb = [math]::Round($total / 1MB, 2); \
-                 $pct = [math]::Min(100, [math]::Round(($readTotal * 100.0) / $total, 1)); \
-                 Write-Output \"PROGRESS:${{label}}:downloading:${{pct}}:${{dlMb}}:${{totMb}}\"; \
-               }} else {{ \
-                 Write-Output \"PROGRESS:${{label}}:downloading:0:${{dlMb}}:\"; \
-               }} \
-               $sw.Restart(); \
-             }} \
-           }} \
-           $outStream.Close(); $inStream.Close(); $client.Dispose(); \
-           $fs = [System.IO.File]::OpenRead($dest); \
-           $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte(); $fs.Close(); \
-           if ($b1 -ne 0x50 -or $b2 -ne 0x4B) {{ \
-             throw \"下载内容不是有效的 ZIP 压缩包 (可能是镜像返回了网页)\"; \
-           }}; \
-           $dlMb = [math]::Round($readTotal / 1MB, 2); \
-           Write-Output \"PROGRESS:${{label}}:extracting:100:${{dlMb}}:${{dlMb}}\"; \
-         }}; \
-         $mUrl = '{}'; $rUrl = '{}'; $z = '{}'; $d = '{}'; $lbl = '{}'; \
-         if ($mUrl) {{ try {{ Download-File $mUrl $z $lbl }} catch {{ Write-Host \"[Mirror Fallback] $_\"; Download-File $rUrl $z $lbl }} }} else {{ Download-File $rUrl $z $lbl }}; \
-         if (Test-Path $d) {{ Remove-Item -Recurse -Force $d }}; \
-         New-Item -ItemType Directory -Force -Path $d | Out-Null; \
-         try {{ tar -xf $z -C $d }} catch {{ Expand-Archive -Path $z -DestinationPath $d -Force }}; \
-         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ Expand-Archive -Path $z -DestinationPath $d -Force }}; \
-         Remove-Item -Force -ErrorAction SilentlyContinue $z; \
-         Write-Output \"PROGRESS:${{lbl}}:done:100:0:0\"",
-        mirror_url,
-        url,
-        out_zip.display(),
-        out_dir.display(),
-        tool_label
-    )
+async fn install_managed_tool_cancellable(
+    app: &AppHandle,
+    tool_name: &str,
+    tool_label: &str,
+    variant: Option<&str>,
+    tools_dir: &Path,
+    use_mirror: bool,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<bool, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let app_for_log = app.clone();
+    let app_for_prog = app.clone();
+    let label = tool_label.to_string();
+    let tool = tool_name.to_string();
+    let var_owned = variant.map(str::to_string);
+    let tools_owned = tools_dir.to_path_buf();
+    let flag_clone = cancel_flag.clone();
+
+    let mut handle = tokio::spawn(async move {
+        crate::tool_manager::install_tool_from_manifest(
+            &tool,
+            var_owned.as_deref(),
+            &tools_owned,
+            use_mirror,
+            flag_clone,
+            move |msg| emit_stage_log(&app_for_log, "env-setup", msg),
+            move |prog| {
+                let _ = app_for_prog.emit(
+                    "tools-progress",
+                    ToolsProgressPayload {
+                        tool: label.clone(),
+                        phase: prog.phase,
+                        percent: prog.percent,
+                        downloaded_mb: prog.downloaded_mb,
+                        total_mb: prog.total_mb,
+                    },
+                );
+            },
+        )
+        .await
+    });
+
+    tokio::select! {
+        res = &mut handle => {
+            let outcome = res.map_err(|e| format!("工具安装任务异常: {e}"))??;
+            emit_stage_log(
+                app,
+                "env-setup",
+                format!(
+                    "[ToolsSetup] ✅ {} ({} · {}) 已安装到 {}",
+                    tool_label, outcome.version, outcome.variant, outcome.executable.display()
+                ),
+            );
+            Ok(true)
+        }
+        _ = &mut *cancel_rx => {
+            cancel_flag.store(true, Ordering::Relaxed);
+            let _ = handle.await;
+            Ok(false)
+        }
+    }
 }
 
 async fn execute_tools_setup_steps(
-    manager: &ProcessManager,
+    _manager: &ProcessManager,
     app: &AppHandle,
     tools_dir: &Path,
     req: &ToolsSetupRequest,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<bool, String> {
-    let ps_exe = PathBuf::from("powershell");
+    let platform = crate::tool_manager::get_platform();
+    emit_stage_log(
+        app,
+        "env-setup",
+        format!(
+            "[ToolsSetup] 当前目标平台: {platform}，可写工具目录: {}",
+            tools_dir.display()
+        ),
+    );
 
     if req.download_brush {
         emit_stage_log(
@@ -1406,77 +1411,36 @@ async fn execute_tools_setup_steps(
     }
 
     if req.download_ffmpeg {
-        emit_stage_log(
+        if !install_managed_tool_cancellable(
             app,
-            "env-setup",
-            "[ToolsSetup] 正在下载 FFmpeg (Windows x64)...",
-        );
-        let ffmpeg_dir = tools_dir.join("ffmpeg");
-        let zip_path = tools_dir.join("ffmpeg.zip");
-        let raw_url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-        let ps_script = ps_download_helper("FFmpeg", raw_url, req.use_mirror, &zip_path, &ffmpeg_dir);
-        let args = vec![
-            "-NoProfile".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-Command".to_string(),
-            ps_script,
-        ];
-        if !run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await? {
+            "ffmpeg",
+            "FFmpeg",
+            None,
+            tools_dir,
+            req.use_mirror,
+            cancel_rx,
+        )
+        .await?
+        {
             return Ok(false);
         }
-        if detect_toolchain().ffmpeg_path.is_none() {
-            return Err("FFmpeg 解压后未检测到 ffmpeg.exe，请检查网络或关闭镜像重试".to_string());
-        }
-        emit_stage_log(app, "env-setup", "[ToolsSetup] ✅ FFmpeg 下载并解压完成");
     }
 
     if req.download_colmap {
-        emit_stage_log(
+        let variant = if req.colmap_cuda { "cuda" } else { "cpu" };
+        if !install_managed_tool_cancellable(
             app,
-            "env-setup",
-            "[ToolsSetup] 正在查询并下载 COLMAP (Windows x64)...",
-        );
-        let colmap_dir = tools_dir.join("colmap");
-        let zip_path = tools_dir.join("colmap.zip");
-        let pattern = if req.colmap_cuda {
-            "*windows*cuda*.zip"
-        } else {
-            "*windows*nocuda*.zip"
-        };
-        let mirror_prefix = if req.use_mirror {
-            "https://ghfast.top/"
-        } else {
-            ""
-        };
-        let query_and_dl = format!(
-            "$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/colmap/colmap/releases/latest' -Headers @{{'User-Agent'='3DGS-Studio'}}; \
-             $asset = $rel.assets | Where-Object {{ $_.name -like '{}' }} | Select-Object -First 1; \
-             if (-not $asset) {{ throw '未找到匹配的 COLMAP Windows 安装包' }}; \
-             $rawUrl = $asset.browser_download_url; ",
-            pattern
-        );
-        let helper = ps_download_helper("COLMAP", "$rawUrl_placeholder", req.use_mirror, &zip_path, &colmap_dir)
-            .replace("'$rawUrl_placeholder'", "$rawUrl")
-            .replace(
-                &format!("'https://ghfast.top/$rawUrl_placeholder'"),
-                &format!("('{mirror_prefix}' + $rawUrl)"),
-            );
-        let ps_script = format!("{query_and_dl}{helper}");
-        let args = vec![
-            "-NoProfile".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-Command".to_string(),
-            ps_script,
-        ];
-        if !run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await? {
+            "colmap",
+            "COLMAP",
+            Some(variant),
+            tools_dir,
+            req.use_mirror,
+            cancel_rx,
+        )
+        .await?
+        {
             return Ok(false);
         }
-        if detect_toolchain().colmap_path.is_none() {
-            return Err("COLMAP 解压后未检测到 colmap.exe / COLMAP.bat，请检查网络或关闭镜像重试".to_string());
-        }
-        emit_stage_log(app, "env-setup", "[ToolsSetup] ✅ COLMAP 下载并解压完成");
     }
 
     Ok(true)
@@ -1662,57 +1626,6 @@ fn install_ai_pack_layout_into_tools(
     Ok(())
 }
 
-fn ps_ai_pack_download_script(url: &str, use_mirror: bool, out_pkg: &Path) -> String {
-    let mirror_url = if use_mirror && url.starts_with("https://github.com/") {
-        format!("https://ghfast.top/{url}")
-    } else {
-        String::new()
-    };
-    format!(
-        "$ErrorActionPreference = 'Stop'; \
-         Add-Type -AssemblyName System.Net.Http; \
-         function Download-AiPack($u, $dest) {{ \
-           if (Test-Path $dest) {{ Remove-Item -Force $dest }}; \
-           $client = New-Object System.Net.Http.HttpClient; \
-           $client.Timeout = [TimeSpan]::FromMinutes(180); \
-           $client.DefaultRequestHeaders.UserAgent.ParseAdd('3DGS-Studio/1.0'); \
-           $resp = $client.GetAsync($u, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result; \
-           $resp.EnsureSuccessStatusCode() | Out-Null; \
-           $ctype = ''; if ($resp.Content.Headers.ContentType) {{ $ctype = $resp.Content.Headers.ContentType.MediaType }}; \
-           if ($ctype -like 'text/html*') {{ throw \"下载链接返回了 HTML 页面而非压缩包 ($u)\" }}; \
-           $total = $resp.Content.Headers.ContentLength; \
-           $inStream = $resp.Content.ReadAsStreamAsync().Result; \
-           $outStream = [System.IO.File]::Create($dest); \
-           $buf = New-Object byte[] 262144; \
-           $readTotal = [long]0; \
-           $sw = [System.Diagnostics.Stopwatch]::StartNew(); \
-           while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{ \
-             $outStream.Write($buf, 0, $n); \
-             $readTotal += $n; \
-             if ($sw.ElapsedMilliseconds -ge 350) {{ \
-               $dlMb = [math]::Round($readTotal / 1MB, 1); \
-               if ($total -and $total -gt 0) {{ \
-                 $totMb = [math]::Round($total / 1MB, 1); \
-                 $pct = [math]::Min(100, [math]::Round(($readTotal * 100.0) / $total, 1)); \
-                 Write-Output \"PROGRESS:AI-Pack:downloading:${{pct}}:${{dlMb}}:${{totMb}}\"; \
-               }} else {{ \
-                 Write-Output \"PROGRESS:AI-Pack:downloading:0:${{dlMb}}:\"; \
-               }} \
-               $sw.Restart(); \
-             }} \
-           }} \
-           $outStream.Close(); $inStream.Close(); $client.Dispose(); \
-           $dlMb = [math]::Round($readTotal / 1MB, 1); \
-           Write-Output \"PROGRESS:AI-Pack:done:100:${{dlMb}}:${{dlMb}}\"; \
-         }}; \
-         $mUrl = {}; $rUrl = {}; $dest = {}; \
-         if ($mUrl) {{ try {{ Download-AiPack $mUrl $dest }} catch {{ Write-Host \"[Mirror Fallback] $_\"; Download-AiPack $rUrl $dest }} }} else {{ Download-AiPack $rUrl $dest }}",
-        ps_quote(&mirror_url),
-        ps_quote(url),
-        ps_quote(&out_pkg.to_string_lossy()),
-    )
-}
-
 fn ps_ai_pack_extract_script(archive: &Path, staging_dir: &Path) -> String {
     format!(
         "$ErrorActionPreference = 'Stop'; \
@@ -1759,24 +1672,69 @@ async fn execute_install_ai_pack_steps(
         } else {
             ".zip"
         };
-        let tmp_pkg = tools_dir.join(format!("_ai_pack_download{ext}"));
+        let staging_cache = tools_dir.join(".staging");
+        let _ = std::fs::create_dir_all(&staging_cache);
+        let tmp_pkg = staging_cache.join(format!("ai-pack-download{ext}"));
         emit_stage_log(
             app,
             "env-setup",
-            format!("[AI-Pack] 正在从 {} 下载 AI 引擎包...", req.source),
+            format!("[AI-Pack] 正在从 {} 下载或续传 AI 引擎包...", req.source),
         );
-        let dl_script = ps_ai_pack_download_script(&req.source, req.use_mirror, &tmp_pkg);
-        let args = vec![
-            "-NoProfile".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-Command".to_string(),
-            dl_script,
-        ];
-        if !run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await? {
-            let _ = std::fs::remove_file(&tmp_pkg);
-            return Ok(false);
-        }
+
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<u64>)>();
+        let dl_url = req.source.clone();
+        let dl_dest = tmp_pkg.clone();
+        let dl_sha = req.expected_sha256.clone();
+        let dl_mirror = req.use_mirror;
+        let dl_cancel = cancel_flag.clone();
+        let mut dl_handle = tokio::task::spawn_blocking(move || {
+            crate::tool_manager::downloader::download_file_with_progress(
+                &dl_url,
+                &dl_dest,
+                dl_mirror,
+                dl_sha.as_deref(),
+                &dl_cancel,
+                move |downloaded, total| {
+                    let _ = prog_tx.send((downloaded, total));
+                },
+            )
+        });
+
+        let dl_res = loop {
+            tokio::select! {
+                _ = &mut *cancel_rx => {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = dl_handle.await;
+                    return Ok(false);
+                }
+                maybe_prog = prog_rx.recv() => {
+                    if let Some((downloaded, total)) = maybe_prog {
+                        let dl_mb = (downloaded as f64) / (1024.0 * 1024.0);
+                        let tot_mb = total.map(|t| (t as f64) / (1024.0 * 1024.0));
+                        let pct = match total {
+                            Some(t) if t > 0 => ((downloaded as f64 * 100.0) / t as f64).min(100.0),
+                            _ => 0.0,
+                        };
+                        let _ = app.emit(
+                            "tools-progress",
+                            ToolsProgressPayload {
+                                tool: "AI-Pack".to_string(),
+                                phase: "downloading".to_string(),
+                                percent: (pct * 10.0).round() / 10.0,
+                                downloaded_mb: (dl_mb * 100.0).round() / 100.0,
+                                total_mb: tot_mb.map(|v| (v * 100.0).round() / 100.0),
+                            },
+                        );
+                    }
+                }
+                res = &mut dl_handle => {
+                    break res.map_err(|e| format!("AI-Pack 下载线程异常: {e}"))?;
+                }
+            }
+        };
+        let actual_sha = dl_res?;
+        emit_stage_log(app, "env-setup", format!("[AI-Pack] 下载与校验完成: {actual_sha}"));
         Some(tmp_pkg)
     } else {
         None
@@ -1787,26 +1745,25 @@ async fn execute_install_ai_pack_steps(
             .as_deref()
             .unwrap_or_else(|| Path::new(&req.source));
 
-        if let Some(expected) = req
-            .expected_sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            emit_stage_log(app, "env-setup", "[AI-Pack] 正在校验压缩包 SHA-256...");
-            let arch_owned = archive_path.to_path_buf();
-            let actual = tokio::task::spawn_blocking(move || sha256_file(&arch_owned))
-                .await
-                .map_err(|e| format!("校验任务异常: {e}"))??;
-            if !actual.eq_ignore_ascii_case(expected) {
-                if let Some(ref tmp) = downloaded_temp {
-                    let _ = std::fs::remove_file(tmp);
+        if req.mode == "offline_archive" {
+            if let Some(expected) = req
+                .expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                emit_stage_log(app, "env-setup", "[AI-Pack] 正在校验压缩包 SHA-256...");
+                let arch_owned = archive_path.to_path_buf();
+                let actual = tokio::task::spawn_blocking(move || sha256_file(&arch_owned))
+                    .await
+                    .map_err(|e| format!("校验任务异常: {e}"))??;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(format!(
+                        "AI 引擎包 SHA-256 校验失败: 期望 {expected}，实际 {actual}"
+                    ));
                 }
-                return Err(format!(
-                    "AI 引擎包 SHA-256 校验失败: 期望 {expected}，实际 {actual}"
-                ));
+                emit_stage_log(app, "env-setup", format!("[AI-Pack] SHA-256 校验通过: {actual}"));
             }
-            emit_stage_log(app, "env-setup", format!("[AI-Pack] SHA-256 校验通过: {actual}"));
         }
 
         emit_stage_log(
@@ -1823,9 +1780,6 @@ async fn execute_install_ai_pack_steps(
             extract_script,
         ];
         let extract_ok = run_step_command(manager, app, "env-setup", &ps_exe, &args, cancel_rx).await;
-        if let Some(ref tmp) = downloaded_temp {
-            let _ = std::fs::remove_file(tmp);
-        }
         if !extract_ok? {
             let _ = std::fs::remove_dir_all(&staging_dir);
             return Ok(false);
@@ -1841,6 +1795,10 @@ async fn execute_install_ai_pack_steps(
         })
         .await
         .map_err(|e| format!("部署任务异常: {e}"))??;
+
+        if let Some(ref tmp) = downloaded_temp {
+            crate::tool_manager::downloader::remove_cached_archive(tmp);
+        }
     } else {
         emit_stage_log(
             app,
@@ -1949,6 +1907,15 @@ async fn stream_reader<R: AsyncRead + Unpin>(
                     }
                 }
 
+                crate::app_logger::log_line(&stage, stream, trimmed);
+                if let Some(ctx) = &colmap_ctx {
+                    if let Some(ref lf) = ctx.log_file {
+                        if let Ok(mut f) = lf.lock() {
+                            use std::io::Write;
+                            let _ = writeln!(f, "[{stream}] {trimmed}");
+                        }
+                    }
+                }
                 let _ = app.emit(
                     "process-log",
                     ProcessLogPayload {

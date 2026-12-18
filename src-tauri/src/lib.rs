@@ -1,3 +1,6 @@
+mod app_logger;
+mod app_updates;
+mod asset_catalog;
 mod colmap_parser;
 mod env_detector;
 mod job_object;
@@ -6,8 +9,14 @@ mod ply_processor;
 mod process_manager;
 mod project_store;
 mod reconstruction;
+mod scene_align;
+mod scene_commands;
+mod scene_export;
+mod scene_store;
+mod single_instance;
 mod splat_exporter;
 mod static_server;
+mod tool_manager;
 mod training;
 
 use colmap_parser::ColmapSparseSnapshot;
@@ -44,7 +53,11 @@ use reconstruction::{load_geometry_sparse_snapshot, GeometryRunRequest};
 use splat_exporter::{export_model_file, ExportModelRequest, ExportModelResult};
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, RunEvent, State,
+};
 use tokio::sync::OnceCell;
 use training::types::{
     ControlAckDto, NativeEngineInfoDto, NativeTrainSessionDto, NativeTrainStartRequest,
@@ -56,6 +69,7 @@ struct AppState {
     process_manager: ProcessManager,
     training: NativeTrainingCoordinator,
     static_port: Arc<OnceCell<u16>>,
+    scene_export: scene_commands::ExportJob,
 }
 
 #[tauri::command]
@@ -64,8 +78,62 @@ fn get_app_paths() -> AppPaths {
 }
 
 #[tauri::command]
+fn append_app_log(stage: String, stream: String, line: String) {
+    app_logger::log_line(&stage, &stream, &line);
+}
+
+#[tauri::command]
+fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.hide().map_err(|e| format!("最小化到托盘失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn exit_app(app: AppHandle) {
+    let state = app.state::<AppState>();
+    scene_commands::signal_cancel(&state.scene_export, None);
+    state.training.cancel_on_app_exit();
+    state.process_manager.terminate_sync_on_exit();
+    app.exit(0);
+}
+
+#[tauri::command]
 fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
     detect_toolchain_with_app(Some(&app))
+}
+
+#[tauri::command]
+async fn get_core_tool_version(tool_name: String) -> Option<String> {
+    env_detector::probe_core_tool_version(&tool_name).await
+}
+
+#[tauri::command]
+async fn check_app_update(app: AppHandle) -> Result<app_updates::AppUpdateStatus, String> {
+    tokio::task::spawn_blocking(move || app_updates::check(&app)).await
+        .map_err(|err| format!("更新检查失败：{err}"))?
+}
+
+#[tauri::command]
+async fn install_app_update(app: AppHandle, state: State<'_, AppState>, version: String) -> Result<(), String> {
+    app_updates::install(&app, &state.process_manager, &version).await
+}
+
+#[tauri::command]
+fn get_cross_platform_tools_status(
+    app: AppHandle,
+) -> Result<Vec<tool_manager::CrossPlatformToolStatus>, String> {
+    tool_manager::init_runtime_roots(
+        app.path().app_local_data_dir().ok(),
+        app.path().resource_dir().ok(),
+    );
+    let writable = env_detector::resolve_writable_tools_root();
+    let search_dirs: Vec<std::path::PathBuf> = env_detector::resolve_tools_search_dirs()
+        .into_iter()
+        .filter(|d| d != &writable)
+        .collect();
+    tool_manager::list_tool_statuses(&writable, &search_dirs)
 }
 
 #[tauri::command]
@@ -474,12 +542,7 @@ fn get_latest_ply(dir: String) -> Option<String> {
 
 #[tauri::command]
 async fn get_static_server_port(state: State<'_, AppState>) -> Result<u16, String> {
-    if let Some(port) = state.static_port.get() {
-        return Ok(*port);
-    }
-    let port = static_server::start_static_server().await?;
-    let _ = state.static_port.set(port);
-    Ok(port)
+    state.static_port.get_or_try_init(static_server::start_static_server).await.copied()
 }
 
 #[tauri::command]
@@ -626,6 +689,9 @@ async fn start_install_ai_pack(
 
 #[tauri::command]
 async fn stop_active_process(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    if scene_commands::signal_cancel(&state.scene_export, None) {
+        return Ok(true);
+    }
     state.process_manager.stop(Some(&app)).await
 }
 
@@ -757,6 +823,8 @@ async fn process_ply(req: ProcessPlyRequest, state: State<'_, AppState>) -> Resu
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "未提供输出文件路径".to_string())?
                 .to_string();
+            crate::scene_store::SceneStore::default()
+                .preserve_path_if_referenced(Path::new(&out_str))?;
             let result = process_ply_file(&req, &out_str)?;
             Ok(ProcessPlyResponse {
                 result,
@@ -804,17 +872,69 @@ async fn crop_ply(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let instance_guard = Arc::new(std::sync::Mutex::new(
+        single_instance::SingleInstanceGuard::acquire(
+            env_detector::resolve_data_root().join("workbench"),
+        ),
+    ));
+    if instance_guard.lock().unwrap().is_none() {
+        return;
+    }
+    app_logger::init(env!("CARGO_PKG_VERSION"));
+
     let app_state = AppState {
         process_manager: ProcessManager::default(),
         training: NativeTrainingCoordinator::new(),
         static_port: Arc::new(OnceCell::new()),
+        scene_export: Default::default(),
     };
 
+    let setup_guard = instance_guard.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
-        .setup(|app| {
+        .setup(move |app| {
+            tool_manager::init_runtime_roots(
+                app.path().app_local_data_dir().ok(),
+                app.path().resource_dir().ok(),
+            );
+            if let Ok(mut guard) = setup_guard.lock() {
+                if let Some(ref mut g) = *guard {
+                    g.start_listener(app.handle().clone());
+                }
+            }
+            let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "退出 3DGS Studio", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("3DGS Studio")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "tray_show" => single_instance::show_main_window(app),
+                    "tray_quit" => {
+                        single_instance::show_main_window(app);
+                        let _ = app.emit("tray-quit-requested", ());
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        single_instance::show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
             let app_handle = app.handle().clone();
             let pm = app.state::<AppState>().process_manager.clone();
             let training = app.state::<AppState>().training.clone();
@@ -827,9 +947,7 @@ pub fn run() {
 
             let static_port = app.state::<AppState>().static_port.clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(port) = static_server::start_static_server().await {
-                    let _ = static_port.set(port);
-                }
+                let _ = static_port.get_or_try_init(static_server::start_static_server).await;
             });
             tauri::async_runtime::spawn_blocking(|| {
                 mark_all_projects_interrupted_runs_on_startup();
@@ -838,7 +956,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_paths,
+            append_app_log,
+            hide_to_tray,
+            exit_app,
             get_toolchain_info,
+            get_core_tool_version,
+            check_app_update,
+            install_app_update,
+            get_cross_platform_tools_status,
             get_tools_config_cmd,
             save_tools_config_cmd,
             probe_ai_environment_cmd,
@@ -895,15 +1020,41 @@ pub fn run() {
             get_colmap_sparse_data,
             get_geometry_sparse_data,
             get_geometry_registration_report,
+            scene_commands::list_model_assets,
+            scene_commands::import_model_asset,
+            scene_commands::hide_model_asset,
+            scene_commands::relink_external_model_asset,
+            scene_commands::pin_model_assets,
+            scene_commands::list_scenes,
+            scene_commands::open_scene,
+            scene_commands::save_scene,
+            scene_commands::preview_scene_model,
+            scene_commands::preview_library_model,
+            scene_commands::relink_scene_model,
+            scene_commands::relink_scene,
+            scene_commands::list_asset_references,
+            scene_commands::preserve_asset_revision,
+            scene_commands::check_scene_updates,
+            scene_commands::get_model_thumbnail,
+            scene_commands::solve_point_pair_alignment,
+            scene_commands::plan_scene_export,
+            scene_commands::start_scene_export,
+            scene_commands::cancel_scene_export,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|app_handle, event| {
+    app.run(move |app_handle, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            scene_commands::signal_cancel(&state.scene_export, None);
             state.training.cancel_on_app_exit();
             state.process_manager.terminate_sync_on_exit();
+            if matches!(event, RunEvent::Exit) {
+                if let Ok(mut guard) = instance_guard.lock() {
+                    let _ = guard.take();
+                }
+            }
         }
     });
 }

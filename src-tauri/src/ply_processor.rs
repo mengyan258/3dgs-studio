@@ -182,7 +182,7 @@ pub(crate) fn parse_ply_header(path: &str) -> Result<PlyHeaderInfo, String> {
 
     loop {
         let mut buf = Vec::new();
-        let n = reader
+        let n = reader.by_ref().take((64 * 1024 - header_byte_len) as u64)
             .read_until(b'\n', &mut buf)
             .map_err(|e| format!("读取 PLY 头失败: {e}"))?;
         if n == 0 {
@@ -698,7 +698,7 @@ fn euler_xyz_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
 }
 
 #[inline]
-fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+pub(crate) fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [
         a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
         a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
@@ -708,7 +708,7 @@ fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 #[inline]
-fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let [w, qx, qy, qz] = q;
     let [vx, vy, vz] = v;
     let ix = w * vx + qy * vz - qz * vy;

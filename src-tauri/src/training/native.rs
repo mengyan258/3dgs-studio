@@ -965,6 +965,7 @@ impl NativeTrainingCoordinator {
     }
 
     fn push_log_line(&self, session_id: &str, line: &str) {
+        crate::app_logger::log_line("train", "brush", line);
         let mut guard = self.inner.meta.lock().unwrap();
         if let Some(meta) = guard.as_mut() {
             if meta.session_id == session_id {

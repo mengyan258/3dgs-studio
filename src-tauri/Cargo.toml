@@ -1,6 +1,6 @@
 [package]
 name = "nerfstudio-3dgs-studio"
-version = "0.2.0"
+version = "0.2.1"
 description = "Tauri 2 Desktop Studio for Brush 3D Gaussian Splatting"
 authors = ["3DGS Studio"]
 license = "MIT"
@@ -19,13 +19,14 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 brush-engine = { path = "crates/brush-engine", optional = true }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 # Brush's vendored rrfd enables rfd's default xdg-portal backend. Match it here:
 # enabling the plugin's default gtk3 backend as well makes rfd fail to build on Linux.
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 tokio = { version = "1", features = ["full"] }
 regex = "1"
 axum = "0.8"
@@ -36,11 +37,18 @@ chrono = { version = "0.4", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
 sha2 = "0.10"
 flate2 = "1"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+tar = "0.4"
+liblzma = "0.4"
+async_zip = { version = "0.0.18", default-features = false, features = ["tokio", "deflate"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tauri-plugin-updater = "2.14.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

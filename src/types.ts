@@ -18,17 +18,22 @@ export interface ToolsConfig {
   aiCacheDir: string | null;
   aiPackUrl?: string | null;
   aiPackSha256?: string | null;
+  customToolsDir?: string | null;
 }
 
 export interface ToolchainInfo {
   valid: boolean;
   canProcessData: boolean;
+  platform?: string;
   toolsDir: string;
+  writableToolsDir?: string;
   nativeEngineCompiled?: boolean;
   nativeBrushCommit?: string;
   nativeCubeclCommit?: string;
   ffmpegPath: string | null;
+  ffmpegSource?: string | null;
   colmapPath: string | null;
+  colmapSource?: string | null;
   pythonPath: string | null;
   aiCacheDir: string;
 }
@@ -53,6 +58,7 @@ export interface AiEnvReport {
   cudaAvailable: boolean;
   cudaVersion: string | null;
   vggtAvailable: boolean;
+  vggtVersion: string | null;
   vggtCommit: string | null;
   vggtImportError: string | null;
   pycolmapVersion: string | null;
@@ -61,6 +67,7 @@ export interface AiEnvReport {
   vggtCheckpointExists: boolean;
   vggtLicenseNote: string | null;
   sam2Available: boolean;
+  sam2Version: string | null;
   sam2Commit: string | null;
   sam2ImportError: string | null;
   sam2CheckpointPath: string | null;
@@ -75,6 +82,7 @@ export interface AppPaths {
   installDir: string;
   toolsDir: string;
   projectsDir: string;
+  logsDir: string;
 }
 
 export interface StudioProjectSummary {
@@ -334,6 +342,7 @@ export interface ProcessLogPayload {
 
 export interface TrainSnapshotPayload {
   plyPath: string;
+  projectDir?: string;
   fileName: string;
   fileSizeBytes: number;
 }

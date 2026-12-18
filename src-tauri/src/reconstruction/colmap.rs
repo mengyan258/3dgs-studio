@@ -74,6 +74,20 @@ pub async fn execute_colmap_run(
     let snapshots_dir = raw_dir.join("snapshots");
     std::fs::create_dir_all(&snapshots_dir)
         .map_err(|e| format!("创建 snapshots 目录失败: {e}"))?;
+    let colmap_log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join("logs/run.log"))
+        .ok()
+        .map(|f| Arc::new(std::sync::Mutex::new(f)));
+    let write_run_log = |msg: &str| {
+        if let Some(ref lf) = colmap_log_file {
+            if let Ok(mut f) = lf.lock() {
+                use std::io::Write;
+                let _ = writeln!(f, "{msg}");
+            }
+        }
+    };
 
     let prep_project = project_dir.to_path_buf();
     let prep_run_id = run_id.clone();
@@ -81,7 +95,9 @@ pub async fn execute_colmap_run(
     let prep_images = images_dir.clone();
     let selected_ids = req.selected_media_ids.clone();
     let base_id = req.base_geometry_run_id.clone();
-    emit_stage_log(app, "colmap", format!("[Studio] [{run_id}] 正在准备输入与几何版本快照…"));
+    let start_msg = format!("[Studio] [{run_id}] 正在准备输入与几何版本快照…");
+    write_run_log(&start_msg);
+    emit_stage_log(app, "colmap", start_msg);
     let preparation = tokio::task::spawn_blocking(move || -> Result<(InputManifest, Option<IncrementalPlan>), String> {
         if let Some(base_id) = base_id.as_deref() {
             let plan = prepare_incremental_run(&prep_project, &prep_run_id, &prep_run_dir, base_id, selected_ids.as_deref())?;
@@ -187,6 +203,7 @@ pub async fn execute_colmap_run(
         total_images: feature_count,
         start_time,
         registered_count: registered_count.clone(),
+        log_file: colmap_log_file.clone(),
     };
 
     let feature_result = if feature_count == 0 { Ok(true) } else { run_step_command_with_colmap(
@@ -254,6 +271,7 @@ pub async fn execute_colmap_run(
         total_images: img_count,
         start_time,
         registered_count: registered_count.clone(),
+        log_file: colmap_log_file.clone(),
     };
 
     let match_result = if incremental.as_ref().is_some_and(|plan| plan.pair_count == 0) { Ok(true) } else { run_step_command_with_colmap(
@@ -369,6 +387,7 @@ pub async fn execute_colmap_run(
         total_images: img_count,
         start_time,
         registered_count: registered_count.clone(),
+        log_file: colmap_log_file.clone(),
     };
     let mapper_res = run_step_command_with_colmap(
         manager,
