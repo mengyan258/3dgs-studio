@@ -21,6 +21,7 @@ import shutil
 import sys
 import time
 import traceback
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -93,6 +94,7 @@ def probe_environment(
         "vramTotalMb": None,
         "deviceCapability": None,
         "vggtAvailable": False,
+        "vggtVersion": None,
         "vggtImportError": None,
         "vggtCommit": VGGT_PINNED_COMMIT,
         "pycolmapVersion": None,
@@ -131,6 +133,15 @@ def probe_environment(
         info["vggtAvailable"] = True
     except Exception as e:
         info["vggtImportError"] = str(e)
+    else:
+        try:
+            dist = distribution("vggt")
+            installed = Path(dist.locate_file("vggt/models/vggt.py")).resolve()
+            loaded = Path(sys.modules["vggt.models.vggt"].__file__).resolve()
+            if installed == loaded:
+                info["vggtVersion"] = dist.version
+        except (PackageNotFoundError, OSError):
+            pass
 
     try:
         import lightglue  # type: ignore  # noqa: F401

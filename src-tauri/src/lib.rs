@@ -70,6 +70,11 @@ fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
 }
 
 #[tauri::command]
+async fn get_core_tool_version(tool_name: String) -> Option<String> {
+    env_detector::probe_core_tool_version(&tool_name).await
+}
+
+#[tauri::command]
 fn get_cross_platform_tools_status(
     app: AppHandle,
 ) -> Result<Vec<tool_manager::CrossPlatformToolStatus>, String> {
@@ -860,6 +865,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_paths,
             get_toolchain_info,
+            get_core_tool_version,
             get_cross_platform_tools_status,
             get_tools_config_cmd,
             save_tools_config_cmd,

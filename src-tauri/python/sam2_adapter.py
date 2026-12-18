@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import traceback
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -155,6 +156,7 @@ def probe_sam2(ckpt_arg: Optional[str] = None) -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "pythonVersion": sys.version.split()[0],
         "sam2Available": False,
+        "sam2Version": None,
         "sam2ImportError": None,
         "sam2Commit": SAM2_PINNED_COMMIT,
         "cudaAvailable": False,
@@ -175,6 +177,15 @@ def probe_sam2(ckpt_arg: Optional[str] = None) -> Dict[str, Any]:
         info["sam2Available"] = True
     except Exception as e:
         info["sam2ImportError"] = str(e)
+    else:
+        try:
+            dist = distribution("SAM-2")
+            installed = Path(dist.locate_file("sam2/build_sam.py")).resolve()
+            loaded = Path(sys.modules["sam2.build_sam"].__file__).resolve()
+            if installed == loaded:
+                info["sam2Version"] = dist.version
+        except (PackageNotFoundError, OSError):
+            pass
 
     resolved = resolve_sam2_checkpoint(ckpt_arg)
     if resolved is not None and resolved.is_file():

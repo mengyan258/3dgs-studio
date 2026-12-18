@@ -64,6 +64,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
   const [colmapCuda, setColmapCuda] = useState(false);
   const [useMirror, setUseMirror] = useState(true);
   const [showLogs, setShowLogs] = useState(false);
+  const [coreVersions, setCoreVersions] = useState<Partial<Record<"ffmpeg" | "colmap", string | null>>>({});
 
   const [cfg, setCfg] = useState<ToolsConfig>({
     pythonPath: null,
@@ -84,6 +85,23 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
       setDlFfmpeg(!toolchain.ffmpegPath);
       setDlColmap(!toolchain.colmapPath);
     }
+  }, [toolchain]);
+
+  useEffect(() => {
+    let active = true;
+    setCoreVersions({});
+    for (const [toolName, path] of [
+      ["ffmpeg", toolchain?.ffmpegPath],
+      ["colmap", toolchain?.colmapPath],
+    ] as const) {
+      if (!path) continue;
+      invoke<string | null>("get_core_tool_version", { toolName })
+        .catch(() => null)
+        .then((version) => {
+          if (active) setCoreVersions((prev) => ({ ...prev, [toolName]: version }));
+        });
+    }
+    return () => { active = false; };
   }, [toolchain]);
 
   useEffect(() => {
@@ -381,9 +399,14 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                       当你导入 MP4 / MOV 等视频文件时，自动按帧率提取为清晰训练照片。若只导入现成图片可暂不安装。
                     </p>
                     {toolchain?.ffmpegPath && (
-                      <div className="tool-item-meta" title={toolchain.ffmpegPath}>
-                        路径：{toolchain.ffmpegPath}
-                      </div>
+                      <>
+                        <div className="tool-item-meta" title={coreVersions.ffmpeg ?? undefined}>
+                          版本：{coreVersions.ffmpeg === undefined ? "检测中…" : coreVersions.ffmpeg ?? "无法读取"}
+                        </div>
+                        <div className="tool-item-meta" title={toolchain.ffmpegPath}>
+                          路径：{toolchain.ffmpegPath}
+                        </div>
+                      </>
                     )}
                   </div>
                   <label className="tool-item-toggle">
@@ -415,9 +438,14 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                       通过多视角几何匹配计算每张照片的相机位置与 3D 稀疏点云，是传统 3DGS 训练的标准前置工具。
                     </p>
                     {toolchain?.colmapPath && (
-                      <div className="tool-item-meta" title={toolchain.colmapPath}>
-                        路径：{toolchain.colmapPath}
-                      </div>
+                      <>
+                        <div className="tool-item-meta" title={coreVersions.colmap ?? undefined}>
+                          版本：{coreVersions.colmap === undefined ? "检测中…" : coreVersions.colmap ?? "无法读取"}
+                        </div>
+                        <div className="tool-item-meta" title={toolchain.colmapPath}>
+                          路径：{toolchain.colmapPath}
+                        </div>
+                      </>
                     )}
                     {dlColmap && (
                       <label className="tool-sub-option">
@@ -516,6 +544,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                     工具区内置隔离的 Python 与 PyTorch，不依赖也不污染系统全局环境。
                   </p>
                   <div className="ai-env-card-meta" title={aiEnv?.pythonPath || undefined}>
+                    {aiEnv?.pythonVersion ? `Python ${aiEnv.pythonVersion} · ` : ""}
                     PyTorch: {aiEnv?.pytorchVersion || "未安装"} · 来源:{" "}
                     {aiEnv?.pythonSource || "未配置"}
                   </div>
@@ -531,6 +560,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                   <p className="ai-env-card-desc">
                     利用前馈大模型快速估计相机位姿与点云，适合弱纹理或快速预览场景。
                   </p>
+                  {aiEnv?.vggtAvailable && (
+                    <div className="ai-env-card-meta">包版本：{aiEnv.vggtVersion ?? "无法读取"}</div>
+                  )}
                   <div className="ai-env-card-meta">
                     权重：{aiEnv?.vggtCheckpointExists ? "已缓存" : "未缓存"} · pycolmap:{" "}
                     {aiEnv?.pycolmapVersion || "未装"} · LightGlue:{" "}
@@ -548,6 +580,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                   <p className="ai-env-card-desc">
                     在「掩码工作台」点选目标主体后自动识别并追踪全部帧掩码，剔除背景干扰。
                   </p>
+                  {aiEnv?.sam2Available && (
+                    <div className="ai-env-card-meta">包版本：{aiEnv.sam2Version ?? "无法读取"}</div>
+                  )}
                   <div className="ai-env-card-meta">
                     权重：{aiEnv?.sam2CheckpointExists ? "已缓存" : "未缓存"} · 模块:{" "}
                     {aiEnv?.sam2Available ? "已安装" : "未安装"}

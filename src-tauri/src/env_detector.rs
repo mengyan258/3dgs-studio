@@ -63,6 +63,7 @@ pub struct AiEnvReport {
     pub cuda_available: bool,
     pub cuda_version: Option<String>,
     pub vggt_available: bool,
+    pub vggt_version: Option<String>,
     pub vggt_commit: Option<String>,
     pub vggt_import_error: Option<String>,
     pub pycolmap_version: Option<String>,
@@ -71,6 +72,7 @@ pub struct AiEnvReport {
     pub vggt_checkpoint_exists: bool,
     pub vggt_license_note: Option<String>,
     pub sam2_available: bool,
+    pub sam2_version: Option<String>,
     pub sam2_commit: Option<String>,
     pub sam2_import_error: Option<String>,
     pub sam2_checkpoint_path: Option<String>,
@@ -428,6 +430,37 @@ pub fn resolve_managed_tool(tool_name: &str) -> Option<crate::tool_manager::Reso
     crate::tool_manager::resolve_tool(tool_name, &writable, &search_dirs)
 }
 
+pub async fn probe_core_tool_version(tool_name: &str) -> Option<String> {
+    let (arg, prefix) = match tool_name {
+        "ffmpeg" => ("-version", "ffmpeg version "),
+        "colmap" => ("-h", "COLMAP "),
+        _ => return None,
+    };
+    let tool = resolve_managed_tool(tool_name)?;
+    let mut cmd = tokio::process::Command::new(&tool.executable);
+    cmd.arg(arg)
+        .envs(tool.build_env_overrides(tool_name))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.lines().chain(stderr.lines()).find_map(|line| {
+        let version = line.trim().strip_prefix(prefix)?.split_whitespace().next()?;
+        Some(version.to_string())
+    })
+}
+
 pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInfo {
     if let Some(handle) = app {
         use tauri::Manager;
@@ -619,6 +652,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
             cuda_available: false,
             cuda_version: None,
             vggt_available: false,
+            vggt_version: None,
             vggt_commit: None,
             vggt_import_error: None,
             pycolmap_version: None,
@@ -627,6 +661,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
             vggt_checkpoint_exists: false,
             vggt_license_note: None,
             sam2_available: false,
+            sam2_version: None,
             sam2_commit: None,
             sam2_import_error: None,
             sam2_checkpoint_path: bundled_sam2_ckpt,
@@ -678,6 +713,9 @@ pub fn probe_ai_environment() -> AiEnvReport {
     let vggt_available = v
         .and_then(|x| x.get("vggtAvailable").and_then(|j| j.as_bool()))
         .unwrap_or(false);
+    let vggt_version = v
+        .and_then(|x| x.get("vggtVersion").and_then(|j| j.as_str()))
+        .map(str::to_string);
     let vggt_commit = v
         .and_then(|x| x.get("vggtCommit").and_then(|j| j.as_str()))
         .map(str::to_string);
@@ -704,6 +742,9 @@ pub fn probe_ai_environment() -> AiEnvReport {
     let sam2_available = s
         .and_then(|x| x.get("sam2Available").and_then(|j| j.as_bool()))
         .unwrap_or(false);
+    let sam2_version = s
+        .and_then(|x| x.get("sam2Version").and_then(|j| j.as_str()))
+        .map(str::to_string);
     let sam2_commit = s
         .and_then(|x| x.get("sam2Commit").and_then(|j| j.as_str()))
         .map(str::to_string);
@@ -752,6 +793,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
         cuda_available,
         cuda_version,
         vggt_available,
+        vggt_version,
         vggt_commit,
         vggt_import_error,
         pycolmap_version,
@@ -760,6 +802,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
         vggt_checkpoint_exists,
         vggt_license_note,
         sam2_available,
+        sam2_version,
         sam2_commit,
         sam2_import_error,
         sam2_checkpoint_path,

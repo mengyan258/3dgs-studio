@@ -58,6 +58,7 @@ export interface AiEnvReport {
   cudaAvailable: boolean;
   cudaVersion: string | null;
   vggtAvailable: boolean;
+  vggtVersion: string | null;
   vggtCommit: string | null;
   vggtImportError: string | null;
   pycolmapVersion: string | null;
@@ -66,6 +67,7 @@ export interface AiEnvReport {
   vggtCheckpointExists: boolean;
   vggtLicenseNote: string | null;
   sam2Available: boolean;
+  sam2Version: string | null;
   sam2Commit: string | null;
   sam2ImportError: string | null;
   sam2CheckpointPath: string | null;
