@@ -1,4 +1,5 @@
 pub mod controller;
+pub mod dataset_probe;
 pub mod engine;
 pub mod events;
 pub mod export;
@@ -6,6 +7,7 @@ pub mod session;
 pub mod snapshot;
 
 pub use controller::{ControlAck, PreviewFetchResult, PreviewUpdateRequest};
+pub use dataset_probe::{DatasetProbeReport, ProbedView, probe_dataset_views};
 pub use engine::{BrushEngine, EventSink, probe_native_device};
 pub use events::{
     EngineError, EngineEvent, EngineMetricSnapshot, EngineStateSnapshot, EngineStatus,
