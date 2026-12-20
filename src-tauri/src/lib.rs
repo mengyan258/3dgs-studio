@@ -4,6 +4,8 @@ mod asset_catalog;
 mod colmap_parser;
 mod env_detector;
 mod job_object;
+#[allow(dead_code)]
+mod large_scene;
 mod masks;
 mod ply_processor;
 mod process_manager;
