@@ -371,6 +371,7 @@ class NativeTrainerController {
   }
 
   async setPreviewEnabled(enabled: boolean): Promise<void> {
+    if (enabled && !this.previewEnabled) this.pausedSnapshotFetched = false;
     this.previewEnabled = enabled;
     if (!this.sessionId || !this.state.isTraining) return;
     try {

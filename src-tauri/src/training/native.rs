@@ -185,11 +185,12 @@ impl NativeTrainingCoordinator {
         };
 
         // Continue with the source run's actual settings and frozen views/masks.
-        // Only the target iteration and explicit splat cap change; sidebar defaults must not replace them.
+        // Only explicit resume overrides may replace the frozen configuration.
         if let Some(config) = &resume_config {
             let number = |key: &str, fallback: u32| config.get(key).and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok()).unwrap_or(fallback);
-            req.max_resolution = number("max-resolution", req.max_resolution);
+            req.max_resolution = req.resume_max_resolution.filter(|&n| n > 0)
+                .unwrap_or_else(|| number("max-resolution", req.max_resolution));
             req.max_splats = number("max-splats", req.max_splats);
             req.sh_degree = number("sh-degree", req.sh_degree);
             req.eval_every = number("eval-every", req.eval_every);
@@ -823,16 +824,8 @@ impl NativeTrainingCoordinator {
                     );
                 }
             }
-            EngineEvent::Eval {
-                session_id,
-                iter,
-                avg_psnr,
-                avg_ssim,
-                ..
-            } => {
-                let line = format!("[brush-native Eval @ {iter}] PSNR={avg_psnr:.2} dB, SSIM={avg_ssim:.3}");
-                self.push_log_line(&session_id, &line);
-            }
+            // The engine also emits a formatted Log event for each evaluation.
+            EngineEvent::Eval { .. } => {}
             EngineEvent::Refine {
                 session_id,
                 iter,

@@ -593,14 +593,22 @@ export interface NativeTrainStartRequest {
   previewMaxBytes?: number;
   resumeCheckpoint?: { runId: string; fileName: string } | null;
   resumeMaxSplats?: number | null;
+  resumeMaxResolution?: number | null;
 }
 
 export interface TrainingCheckpoint {
   runId: string;
+  versionId: string;
   fileName: string;
   versionName: string;
   iteration: number;
   totalIterations: number;
+  maxSplats: number;
+  maxResolution: number;
+  shDegree: number;
+  evalEvery: number;
+  evalSplitEvery: number;
+  gpuMemoryError: boolean;
   splatCount: number;
   fileSizeBytes: number;
 }

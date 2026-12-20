@@ -22,6 +22,7 @@ pub struct NativeTrainStartRequest {
     pub preview_max_bytes: Option<usize>,
     pub resume_checkpoint: Option<TrainingCheckpointRef>,
     pub resume_max_splats: Option<u32>,
+    pub resume_max_resolution: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,10 +36,17 @@ pub struct TrainingCheckpointRef {
 #[serde(rename_all = "camelCase")]
 pub struct TrainingCheckpointDto {
     pub run_id: String,
+    pub version_id: String,
     pub file_name: String,
     pub version_name: String,
     pub iteration: u32,
     pub total_iterations: u32,
+    pub max_splats: u32,
+    pub max_resolution: u32,
+    pub sh_degree: u32,
+    pub eval_every: u32,
+    pub eval_split_every: u32,
+    pub gpu_memory_error: bool,
     pub splat_count: u64,
     pub file_size_bytes: u64,
 }

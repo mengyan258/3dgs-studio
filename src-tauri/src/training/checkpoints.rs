@@ -106,15 +106,15 @@ pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpoin
         if config.get("engine").and_then(Value::as_str) != Some("brush-native") {
             continue;
         }
-        let Some(total) = config
-            .get("resolvedBrushConfig")
-            .and_then(|c| c.get("total-train-iters"))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-        else {
+        let Some(resolved) = config.get("resolvedBrushConfig") else {
             continue;
         };
-        if config.get("resolvedBrushConfig").and_then(|value| value["lod-levels"].as_u64()).unwrap_or(0) != 0 {
+        let number = |key: &str| resolved.get(key).and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let Some(total) = number("total-train-iters") else {
+            continue;
+        };
+        if number("lod-levels").unwrap_or(0) != 0 {
             continue;
         }
         let mut files: Vec<_> = std::fs::read_dir(entry.path().join("checkpoints"))
@@ -145,6 +145,7 @@ pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpoin
             };
             checkpoints.push(TrainingCheckpointDto {
                 run_id: run_id.clone(),
+                version_id: config.get("versionId").and_then(Value::as_str).unwrap_or(&run_id).to_owned(),
                 file_name,
                 version_name: config
                     .get("versionName")
@@ -153,6 +154,12 @@ pub fn list_training_checkpoints(project: &Path) -> Result<Vec<TrainingCheckpoin
                     .to_owned(),
                 iteration,
                 total_iterations: total,
+                max_splats: number("max-splats").filter(|&n| n != u32::MAX).unwrap_or(0),
+                max_resolution: number("max-resolution").unwrap_or(1920),
+                sh_degree: number("sh-degree").unwrap_or(3),
+                eval_every: number("eval-every").unwrap_or(1000),
+                eval_split_every: number("eval-split-every").unwrap_or(0),
+                gpu_memory_error: config.get("errorStage").and_then(Value::as_str) == Some("gpu_memory"),
                 splat_count,
                 file_size_bytes,
             });
@@ -357,6 +364,24 @@ mod tests {
         assert_eq!(checkpoints[0].iteration, 10000);
         assert_eq!(checkpoints[0].splat_count, 2);
         assert_eq!(checkpoints[1].iteration, 5000);
+    }
+
+    #[test]
+    fn failed_run_offers_latest_valid_autosave_and_effective_limits() {
+        let f = fixture();
+        let run = f.0.join("training/run_003");
+        let mut cfg = read_train_config_map(&run).unwrap();
+        cfg.insert("status".into(), json!("failed"));
+        cfg.insert("errorStage".into(), json!("gpu_memory"));
+        cfg.get_mut("resolvedBrushConfig").unwrap()["max-resolution"] = json!(1280);
+        std::fs::write(run.join("train_config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let latest = &list_training_checkpoints(&f.0).unwrap()[0];
+        assert_eq!(latest.version_id, "version_003");
+        assert_eq!(latest.iteration, 10000);
+        assert!(latest.gpu_memory_error);
+        assert_eq!((latest.max_splats, latest.max_resolution), (100, 1280));
+        let (_, _, start) = prepare_checkpoint_resume(&f.0, &selection(), 30000, Some(100)).unwrap();
+        assert_eq!(start, latest.iteration);
     }
 
     #[test]

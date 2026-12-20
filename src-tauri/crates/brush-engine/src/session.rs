@@ -114,6 +114,7 @@ pub fn build_train_stream_config(
     // Set path and invariant flags directly after CLI parsing so whitespace in paths is preserved
     // and host-baked mask polarity / rerun isolation cannot be overridden inadvertently.
     cfg.process_config.export_path = req.checkpoint_dir.to_string_lossy().to_string();
+    // The host owns rolling atomic checkpoints and the final export.
     cfg.process_config.export_every = u32::MAX;
     cfg.load_config.invert_masks = false;
     cfg.rerun_config.rerun_enabled = false;
@@ -151,6 +152,9 @@ pub struct ActiveSession {
     pub cancel_requested: bool,
     pub pre_pause_status: EngineStatus,
     pub units_per_meter: f32,
+    pub(crate) pending_checkpoint: Option<(u32, PathBuf, crate::export::ExportJob)>,
+    pub(crate) last_checkpoint: Option<(u32, PathBuf)>,
+    pub(crate) resume_step: u32,
     pub started_at: Instant,
     pub last_progress_emit: Option<Instant>,
     pub last_perf_sample_at: Option<Instant>,
@@ -190,6 +194,9 @@ impl ActiveSession {
             cancel_requested: false,
             pre_pause_status: EngineStatus::Running,
             units_per_meter: 1.0,
+            pending_checkpoint: None,
+            last_checkpoint: None,
+            resume_step: req.start_iter,
             started_at: Instant::now(),
             last_progress_emit: None,
             last_perf_sample_at: None,

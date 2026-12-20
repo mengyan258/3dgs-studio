@@ -9,7 +9,7 @@ use tokio_stream::StreamExt;
 
 use crate::controller::{ControlAck, PreviewFetchResult, PreviewUpdateRequest, apply_preview_patch, ensure_matching_session};
 use crate::events::{EngineError, EngineEvent, EngineStateSnapshot, EngineStatus, NativeDeviceInfo};
-use crate::export::export_splats_to_ply_atomic;
+use crate::export::{begin_export, export_splats_to_ply_atomic};
 use crate::session::{ActiveSession, TrainRequest, build_train_stream_config};
 use crate::snapshot::{PreviewConfig, PreviewSampleCache, sample_splats_for_preview};
 
@@ -70,7 +70,7 @@ struct EngineInner {
 
 /// Embeddable single-session native Brush training engine.
 ///
-/// All GPU training, stream polling, preview readbacks, and export serialization run on a
+/// All GPU training, stream polling, preview and export readbacks run on a
 /// dedicated OS thread (`brush_async::Actor`) so CubeCL's per-thread compute stream identity
 /// remains invariant across the whole run.
 #[derive(Clone)]
@@ -283,7 +283,8 @@ impl BrushEngine {
         };
 
         if let Some(n) = notify {
-            n.notify_waiters();
+            // Store a permit if resume arrives between the pause check and the await.
+            n.notify_one();
         }
         if let Some(state) = event_snap {
             (self.inner.sink)(EngineEvent::StateChanged { state });
@@ -351,11 +352,12 @@ impl BrushEngine {
         }
 
         // Wait until the actor thread confirms teardown (or timeout fallback).
+        let finished = done_notify.notified();
         let already_terminal = self
             .get_state(Some(session_id))
             .is_some_and(|s| s.status.is_terminal());
         if !already_terminal {
-            let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done_notify.notified()).await;
+            let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, finished).await;
         }
 
         if let Some(final_snap) = self.get_state(Some(session_id)) {
@@ -386,9 +388,14 @@ impl BrushEngine {
             ensure_matching_session(active_sid, &req.session_id)?;
             let active = guard.as_mut().unwrap();
 
+            if active.snapshot.status.is_terminal() || active.cancel_requested {
+                return Ok(active.preview.config.clone());
+            }
             apply_preview_patch(&mut active.preview.config, req);
             if !active.preview.config.enabled {
                 active.preview.latest_frame = None;
+            } else if active.snapshot.status == EngineStatus::Paused {
+                active.control_notify.notify_one();
             }
             active.sync_preview_fields_to_snapshot();
             active.next_seq_string();
@@ -440,14 +447,9 @@ async fn supervise_session(
         } else {
             error.to_string()
         };
-        let is_oom = message.to_ascii_lowercase().contains("out of device memory")
-            || message.contains("OutOfMemory");
-        let (stage, message) = if is_oom {
-            ("gpu_memory", format!("GPU 显存不足，训练已停止。原检查点保留，可降低续训高斯上限或关闭预览后继续。\n{message}"))
-        } else {
-            ("training_panic", format!("原生训练任务异常退出: {message}"))
-        };
-        finish_with_error(inner, sid, stage, message);
+        // A worker may still be encoding the last good model. Do not touch failed GPU tensors.
+        finish_checkpoint(inner, sid, true).await;
+        finish_with_error(inner, sid, "training_panic", format!("原生训练任务异常退出: {message}"));
         // All session tensors have unwound. Return unused cached pages so a
         // subsequent checkpoint restart does not inherit this run's memory peak.
         let device = inner.device.lock().unwrap().as_ref().map(|(device, _)| device.clone());
@@ -465,11 +467,52 @@ async fn ensure_actor_device(
     }
 
     let info = probe_native_device().await?;
-    let device = burn_init_setup().await;
+    // CubeCL registers its default GPU service once per process, across engine instances.
+    static DEVICE: tokio::sync::OnceCell<ProcessDevice> = tokio::sync::OnceCell::const_new();
+    let device = DEVICE.get_or_init(burn_init_setup).await.clone();
     let mut guard = inner.device.lock().unwrap();
     let pair = (device, info);
     *guard = Some(pair.clone());
     Ok(pair)
+}
+
+// Offset from the default 200-step refinement and 1000-step evaluation.
+fn checkpoint_due(step: u32, total: u32) -> bool {
+    step < total && step % 1000 == 100
+}
+
+async fn finish_checkpoint(inner: &Arc<EngineInner>, sid: &str, wait: bool) {
+    let (step, path, job) = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) else {
+            return;
+        };
+        let Some((_, _, job)) = &active.pending_checkpoint else { return };
+        if !wait && !job.is_finished() {
+            return;
+        }
+        active.pending_checkpoint.take().unwrap()
+    };
+    let result = job.await.unwrap_or_else(|err| Err(EngineError::ExportFailed(err.to_string())));
+    match result {
+        Ok(_) => {
+            let previous = {
+                let mut guard = inner.active.lock().unwrap();
+                let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) else {
+                    return;
+                };
+                active.last_checkpoint.replace((step, path))
+            };
+            // Only retire this session's previous autosave after atomic publication.
+            if let Some((_, previous)) = previous
+                && let Err(err) = tokio::fs::remove_file(previous).await
+            {
+                emit_log(inner, sid, "stderr", &format!("清理旧自动保存失败: {err}"));
+            }
+            emit_log(inner, sid, "system", &format!("[Studio] 已自动保存第 {step} 步，可从此处继续训练"));
+        }
+        Err(err) => emit_log(inner, sid, "stderr", &format!("第 {step} 步自动保存失败: {err}")),
+    }
 }
 
 async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
@@ -567,6 +610,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
     let mut done_training = false;
     let mut stream_err: Option<String> = None;
     let mut cancelled = false;
+    let mut checkpoint_total = None;
 
     loop {
         if is_cancel_requested(&inner, &sid) {
@@ -575,7 +619,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         }
 
         if is_pause_requested(&inner, &sid) {
-            let notify = enter_paused_state(&inner, &sid);
+            let Some(notify) = enter_paused_state(&inner, &sid) else { continue };
             // Generate one fresh snapshot at pause boundary if preview is enabled.
             update_preview_if_due(&inner, &sid, &process, &mut preview_cache, true).await;
             loop {
@@ -586,10 +630,9 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                 if !is_pause_requested(&inner, &sid) {
                     break;
                 }
-                if let Some(ref n) = notify {
-                    n.notified().await;
-                } else {
-                    break;
+                notify.notified().await;
+                if is_pause_requested(&inner, &sid) {
+                    update_preview_if_due(&inner, &sid, &process, &mut preview_cache, true).await;
                 }
             }
             if cancelled {
@@ -608,12 +651,42 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
 
         match item {
             Ok(msg) => {
+                if let ProcessMessage::TrainMessage(TrainMessage::TrainConfig { config }) = &msg {
+                    checkpoint_total = (config.train_config.lod_levels == 0)
+                        .then_some(config.train_config.total_train_iters);
+                }
+                let save_step = match &msg {
+                    ProcessMessage::TrainMessage(TrainMessage::TrainStep { iter, .. })
+                        if checkpoint_total.is_some_and(|total| checkpoint_due(*iter, total)) => Some(*iter),
+                    _ => None,
+                };
                 let is_done = handle_process_message(&inner, &sid, msg);
                 if is_done {
                     done_training = true;
                     break;
                 }
-                update_preview_if_due(&inner, &sid, &process, &mut preview_cache, false).await;
+                finish_checkpoint(&inner, &sid, false).await;
+                if let Some(step) = save_step
+                    && step == process.splat_view.completed_step()
+                    && let Some(splats) = process.splat_view.latest()
+                {
+                    let (units, up_axis) = {
+                        let guard = inner.active.lock().unwrap();
+                        let active = guard.as_ref().unwrap();
+                        if active.pending_checkpoint.is_some() { continue; }
+                        (active.units_per_meter, active.snapshot.metrics.up_axis)
+                    };
+                    let path = req.checkpoint_dir.join(format!("export_{step}.ply"));
+                    match begin_export(splats, up_axis, units, &path).await {
+                        Ok(job) => {
+                            inner.active.lock().unwrap().as_mut().unwrap().pending_checkpoint =
+                                Some((step, path, job));
+                        }
+                        Err(err) => emit_log(&inner, &sid, "stderr", &format!("第 {step} 步自动保存失败: {err}")),
+                    }
+                } else {
+                    update_preview_if_due(&inner, &sid, &process, &mut preview_cache, false).await;
+                }
             }
             Err(err) => {
                 stream_err = Some(format!("{err:#}"));
@@ -622,6 +695,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         }
     }
 
+    finish_checkpoint(&inner, &sid, true).await;
     if let Some(cfg_err) = config_error.lock().unwrap().take() {
         drop(process);
         preview_cache.clear();
@@ -632,8 +706,11 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
 
     if cancelled || is_cancel_requested(&inner, &sid) {
         let step = process.splat_view.completed_step();
+        let model = process.splat_view.latest();
+        drop(process);
+        preview_cache.clear();
+        device.memory_cleanup();
         let saved = if step > req.start_iter {
-            let model = process.splat_view.latest();
             let (units, up_axis) = {
                 let guard = inner.active.lock().unwrap();
                 let active = guard.as_ref().unwrap();
@@ -651,8 +728,6 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         } else {
             Ok(None)
         };
-        drop(process);
-        preview_cache.clear();
         device.memory_cleanup();
         match saved {
             Ok(Some(saved)) => {
@@ -1161,7 +1236,7 @@ fn enter_paused_state(inner: &Arc<EngineInner>, sid: &str) -> Option<Arc<Notify>
     let (snap, notify) = {
         let mut guard = inner.active.lock().unwrap();
         let active = guard.as_mut()?;
-        if active.snapshot.session_id != sid {
+        if active.snapshot.session_id != sid || !active.pause_requested || active.cancel_requested {
             return None;
         }
         active.snapshot.status = EngineStatus::Paused;
@@ -1207,8 +1282,21 @@ fn finish_with_error(inner: &Arc<EngineInner>, sid: &str, stage: &str, err: Stri
         }
         active.snapshot.status = EngineStatus::Failed;
         active.snapshot.phase_label = "训练失败".to_string();
-        active.snapshot.error_stage = Some(stage.to_string());
-        active.snapshot.message = err;
+        let lower = err.to_ascii_lowercase();
+        let oom = lower.contains("out of device memory") || lower.contains("outofmemory");
+        active.snapshot.error_stage = Some(if oom { "gpu_memory" } else { stage }.to_string());
+        let saved = active.last_checkpoint.as_ref().map_or(active.resume_step, |(step, _)| *step);
+        let recovery = if saved > 0 {
+            format!("可在“选择版本继续训练”中从第 {saved} 步恢复。")
+        } else {
+            "本次训练尚无可恢复的检查点。".to_string()
+        };
+        let reason = if oom {
+            "GPU 显存不足，训练已停止。请限制高斯点数、降低分辨率或关闭预览。"
+        } else {
+            ""
+        };
+        active.snapshot.message = format!("{reason}{recovery}\n{err}");
         active.preview.latest_frame = None;
         active.preview.config.enabled = false;
         active.sync_preview_fields_to_snapshot();
@@ -1249,6 +1337,12 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
 
+    #[test]
+    fn rolling_checkpoint_schedule_avoids_eval_refine_and_final_steps() {
+        let steps: Vec<_> = (1..=3100).filter(|&step| checkpoint_due(step, 3100)).collect();
+        assert_eq!(steps, [100, 1100, 2100]);
+    }
+
     #[tokio::test]
     async fn test_training_panic_releases_session_and_reports_original_error() {
         let (engine, mut events) = BrushEngine::with_channel();
@@ -1284,7 +1378,24 @@ mod tests {
         let state = engine.get_state(None).unwrap();
         assert_eq!(state.error_stage.as_deref(), Some("gpu_memory"));
         assert!(state.message.contains("显存不足"));
-        assert!(state.message.contains("原检查点保留"));
+        assert!(state.message.contains("尚无可恢复的检查点"));
+
+        // A failed background write must not displace the previous good checkpoint.
+        let mut session = ActiveSession::new(&req, None);
+        session.last_checkpoint = Some((100, PathBuf::from("export_100.ply")));
+        session.pending_checkpoint = Some((1100, PathBuf::from("export_1100.ply"), tokio::spawn(async {
+            Err(EngineError::ExportFailed("disk full".into()))
+        })));
+        *engine.inner.active.lock().unwrap() = Some(session);
+        let inner = engine.inner.clone();
+        engine.inner.actor.run(move || async move {
+            supervise_session(&inner, "panic_regression", async {
+                panic!("out of device memory allocating 480399552 bytes");
+            }).await;
+        }).await;
+        let state = engine.get_state(None).unwrap();
+        assert!(state.message.contains("第 100 步恢复"));
+        assert!(state.message.contains("480399552"));
     }
 
     /// Opt-in reproduction against an existing frozen input snapshot. All outputs go to temp;
@@ -1498,7 +1609,7 @@ mod tests {
     }
 
     /// Stage B real GPU integration test:
-    /// Runs native BrushEngine on a synthetic minimal dataset for 100 iterations,
+    /// Runs native BrushEngine on a synthetic minimal dataset past the first autosave,
     /// verifies progress, pause/resume, cancellation rejection of concurrent start,
     /// and atomic PLY export readable by `brush_serde::load_splat_from_ply`.
     #[tokio::test]
@@ -1569,12 +1680,12 @@ mod tests {
         let req = TrainRequest {
             session_id: "stage_b_001".to_string(),
             dataset_dir: ds_dir,
-            checkpoint_dir: ckpt_dir,
+            checkpoint_dir: ckpt_dir.clone(),
             output_ply_path: out_ply.clone(),
-            max_iterations: 100,
+            max_iterations: 105,
             max_resolution: 64,
             max_splats: 5000,
-            sh_degree: 0,
+            sh_degree: 3,
             eval_every: 50,
             eval_split_every: Some(4),
             seed: Some(42),
@@ -1587,12 +1698,14 @@ mod tests {
         assert_eq!(start_snap.status, EngineStatus::Preparing);
 
         // Concurrent start must be rejected with SessionBusy
-        assert!(matches!(engine.start(req), Err(EngineError::SessionBusy)));
+        assert!(matches!(engine.start(req.clone()), Err(EngineError::SessionBusy)));
 
         let mut saw_progress = false;
+        let mut resolved = None;
         let mut final_state: Option<EngineStateSnapshot> = None;
         while let Some(ev) = rx.recv().await {
             match ev {
+                EngineEvent::ConfigResolved { resolved_config, .. } => resolved = Some(resolved_config),
                 EngineEvent::Progress { state } => {
                     if state.metrics.iter > 0 {
                         saw_progress = true;
@@ -1615,6 +1728,49 @@ mod tests {
         );
         assert!(saw_progress, "expected progress updates during 100 iters");
         assert!(out_ply.is_file(), "exported PLY missing");
+        let autosave = std::fs::read(ckpt_dir.join("export_100.ply")).unwrap();
+        let saved = load_splat_from_ply(Cursor::new(autosave), None).await.unwrap();
+        assert!(saved.data.num_splats() > 0);
+        assert_eq!(saved.data.sh_coeffs.as_ref().unwrap().len(), saved.data.num_splats() * 48);
+        assert_eq!(std::fs::read_dir(&ckpt_dir).unwrap().count(), 1);
+
+        // Resume the rolling checkpoint, pause in memory, then cross a refinement.
+        std::fs::copy(ckpt_dir.join("export_100.ply"), req.dataset_dir.join("init.ply")).unwrap();
+        let resumed = TrainRequest {
+            session_id: "stage_b_resume".into(),
+            output_ply_path: base.join("resumed.ply"),
+            max_iterations: 220,
+            max_resolution: 48,
+            max_splats: saved.data.num_splats() as u32,
+            start_iter: 100,
+            resume_config: Some(resolved.unwrap()),
+            ..req
+        };
+        engine.start(resumed).unwrap();
+        let mut paused = false;
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    EngineEvent::StateChanged { state } if state.status.is_terminal() => {
+                        assert_eq!(state.status, EngineStatus::Completed, "{}", state.message);
+                        assert_eq!(state.metrics.iter, 220);
+                        assert!(state.metrics.splat_count as usize <= saved.data.num_splats());
+                        break;
+                    }
+                    EngineEvent::StateChanged { state } if state.status == EngineStatus::Running && !paused => {
+                        assert_eq!(state.metrics.iter, 100);
+                        assert_eq!(state.metrics.splat_count as usize, saved.data.num_splats());
+                        engine.pause("stage_b_resume").unwrap();
+                    }
+                    EngineEvent::StateChanged { state } if state.status == EngineStatus::Paused => {
+                        paused = true;
+                        engine.resume("stage_b_resume").unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }).await.expect("resumed training stalled");
+        assert!(paused);
 
         // Verify PLY can be loaded back by brush-serde
         let ply_bytes = std::fs::read(&out_ply).unwrap();
@@ -1625,7 +1781,11 @@ mod tests {
 
         // Verify GPU-side preview sampling + min_scale folding works on real Splats
         let (dev, _) = ensure_actor_device(&engine.inner).await.unwrap();
+        let coeffs = parsed.data.sh_coeffs.clone().unwrap();
         let splats: Splats = parsed.data.into_splats(&dev, SplatRenderMode::Default);
+        let encoded = brush_serde::splat_to_ply(splats.clone(), None).await.unwrap();
+        let roundtrip = load_splat_from_ply(Cursor::new(encoded), None).await.unwrap();
+        assert!(roundtrip.data.sh_coeffs.unwrap() == coeffs, "SH coefficients changed in PLY roundtrip");
         let mut cache = PreviewSampleCache::default();
         let preview = sample_splats_for_preview(
             &splats,
