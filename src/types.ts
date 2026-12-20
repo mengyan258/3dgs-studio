@@ -703,3 +703,444 @@ export interface ExportModelResult {
   outputSizeBytes: number;
   shDegree: number;
 }
+
+export interface ForcedSplitInput {
+  axis: number;
+  coord: number;
+  overlapDistance: number | null;
+}
+
+export interface LargeSceneAnalysisRequest {
+  requestId: string;
+  projectDir: string;
+  geometryRunId: string | null;
+  maskSetId: string | null;
+  useMasks: boolean;
+  targetBlocks: number;
+  overlapRatio: number;
+  maxSplatsPerBlock: number;
+  maxResolution: number;
+  shDegree: number;
+  evalSplitEvery: number;
+  seed: number;
+  forcedSplit: ForcedSplitInput | null;
+  coarsePlyPath: string | null;
+  generatePreviewMasks: boolean;
+}
+
+export interface Bounds3DDto {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export interface CoreBoundsDto {
+  min: [number, number, number];
+  max: [number, number, number];
+  closedMax: [boolean, boolean, boolean];
+}
+
+export interface CameraProjectionStatsDto {
+  cameraId: number;
+  model: string;
+  supported: boolean;
+  totalObservations: number;
+  validProjected: number;
+  nonPositiveDepthCount: number;
+  outOfBoundsCount: number;
+  unsupportedModelCount: number;
+  validObservationRate: number;
+  medianErrorPx: number | null;
+  p95ErrorPx: number | null;
+}
+
+export interface ProjectionSummaryDto {
+  passed: boolean;
+  systematicBiasSuspected: boolean;
+  connectedComponentCount: number;
+  globalMedianErrorPx: number | null;
+  globalP95ErrorPx: number | null;
+  perCamera: CameraProjectionStatsDto[];
+  warnings: string[];
+}
+
+export interface ObservationSummaryDto {
+  cameraCount: number;
+  registeredImageCount: number;
+  point3dCount: number;
+  total2dFeatures: number;
+  validObservationCount: number;
+  unmatched2dCount: number;
+  missingRefsCount: number;
+  reliableCovisibilityAvailable: boolean;
+  warnings: string[];
+}
+
+export interface SparsePreviewDto {
+  totalPointCount: number;
+  previewPointCount: number;
+  positions: number[];
+  colors: number[];
+}
+
+export interface LsPreviewCameraDto {
+  imageId: number;
+  name: string;
+  imagePath: string;
+  userMaskPath: string | null;
+  role: "train" | "eval" | string;
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  aspect: number;
+  fovY: number;
+  selectedBlockIds: string[];
+  isCrossBoundary: boolean;
+}
+
+export interface BlockBudgetDto {
+  maxSplats: number;
+  maxResolution: number;
+  shDegree: number;
+  estimatedPlyBytes: string;
+  estimatedDiskBytes: string;
+  estimatedPeakVramBytes: string | null;
+  measuredPeakVramBytes: string | null;
+  confidence: string;
+  relativeLoadScore: string;
+}
+
+export interface LsImageDecisionDto {
+  blockId: string;
+  imageId: number;
+  name: string;
+  imagePath: string;
+  userMaskPath: string | null;
+  selected: boolean;
+  coreObsCount: number;
+  expandedObsCount: number;
+  frustumIntersects: boolean;
+  reason: string;
+  supervisionRetained: boolean | null;
+  effectiveWeightRatio: number | null;
+  corePixelRatio: number | null;
+  gridCoverageRatio: number | null;
+  occludedPixelRatio: number | null;
+  lowConfidencePixelRatio: number | null;
+  userMaskZeroRatio: number | null;
+  lowConfidenceFlagged: boolean;
+  maskOverlayPath: string | null;
+  supervisionReason: string | null;
+}
+
+export interface LsPreviewBlockDto {
+  blockId: string;
+  parentId: string | null;
+  neighborIds: string[];
+  coreBounds: CoreBoundsDto;
+  expandedBounds: Bounds3DDto;
+  localOrigin: [number, number, number];
+  corePointCount: number;
+  expandedPointCount: number;
+  trainImageCount: number;
+  retainedImageCount: number;
+  splitReason: string;
+  budget: BlockBudgetDto;
+  candidateDecisions: LsImageDecisionDto[];
+}
+
+export interface LsAdjacencyDto {
+  blockA: string;
+  blockB: string;
+  sharedPointCount: number;
+  sharedTrainImageIds: number[];
+  covisibleWarning: string | null;
+}
+
+export interface LsCrossBoundarySideDto {
+  blockId: string;
+  selected: boolean;
+  supervisionRetained: boolean | null;
+  coreObsCount: number;
+  expandedObsCount: number;
+  effectiveWeightRatio: number | null;
+  corePixelRatio: number | null;
+  occludedPixelRatio: number | null;
+  lowConfidenceFlagged: boolean;
+  maskOverlayPath: string | null;
+  reason: string;
+  supervisionReason: string | null;
+}
+
+export interface LsCrossBoundaryImageDto {
+  imageId: number;
+  name: string;
+  imagePath: string;
+  userMaskPath: string | null;
+  blockIds: string[];
+  isSharedAdjacent: boolean;
+  sides: LsCrossBoundarySideDto[];
+}
+
+export interface LargeSceneAnalysisResult {
+  requestId: string;
+  schemaVersion: number;
+  algorithmVersion: string;
+  inputHash: string;
+  planHash: string;
+  calibrationFingerprint: string | null;
+  autoConfirmAllowed: boolean;
+  maskSource: "coarse-model" | "sparse-proxy" | "none" | string;
+  isCalibrated: boolean;
+  geometryRunId: string;
+  maskSetId: string | null;
+  evalSplitEvery: number;
+  seed: number;
+  sceneBounds: Bounds3DDto;
+  projectionSummary: ProjectionSummaryDto;
+  observationSummary: ObservationSummaryDto;
+  trainImageIds: number[];
+  evalImageIds: number[];
+  frameGroupsCount: number;
+  sparsePreview: SparsePreviewDto;
+  cameras: LsPreviewCameraDto[];
+  blocks: LsPreviewBlockDto[];
+  adjacencies: LsAdjacencyDto[];
+  crossBoundaryImages: LsCrossBoundaryImageDto[];
+  previewCacheDir: string | null;
+  warnings: string[];
+}
+
+export interface LargeSceneTrialRequest {
+  analysisRequest: LargeSceneAnalysisRequest;
+  runBaseline: boolean;
+  baselineIterations: number;
+  coarseIterations: number;
+  coarseMaxResolution: number;
+  coarseMaxSplats: number;
+  coarseShDegree: number;
+  coarseMaxSeedPoints: number;
+  blockTrialIterations: number;
+  blockRefineEvery: number;
+  blockTrialMaxResolution: number | null;
+  blockTrialMaxSplats: number | null;
+  blockTrialShDegree: number | null;
+  userVramBudgetMb: number | null;
+  sampleMemoryEvery: number;
+}
+
+export interface StageSampleDto {
+  stage: string;
+  elapsedMs: number;
+  splatCount: number;
+  cubeclInUseBytes: string | null;
+  cubeclReservedBytes: string | null;
+}
+
+export interface TrialRunTelemetryDto {
+  runLabel: string;
+  role: "baseline" | "coarse" | "block" | string;
+  blockId: string | null;
+  sessionId: string;
+  trainViews: number;
+  loaderEvalViews: number;
+  standaloneEvalViews: number;
+  maxResolution: number;
+  maxSplatsLimit: number;
+  shDegree: number;
+  targetIterations: number;
+  refineEvery: number;
+  finalIter: number;
+  initialSplatCount: number;
+  peakSplatCount: number;
+  finalSplatCount: number;
+  refineRounds: number;
+  refineTotalMs: number;
+  coldStartMs: number;
+  normalStepCount: number;
+  normalStepP50Ms: number | null;
+  normalStepP95Ms: number | null;
+  evalMs: number;
+  evalPsnr: number | null;
+  evalSsim: number | null;
+  gpuReadbackMs: number;
+  cpuEncodeWriteMs: number;
+  cleanupMs: number;
+  totalElapsedMs: number;
+  longestStallMs: number | null;
+  longestStallStage: string | null;
+  cubeclBaselineInUseBytes: string | null;
+  cubeclBaselineReservedBytes: string | null;
+  cubeclPeakInUseBytes: string | null;
+  cubeclPeakReservedBytes: string | null;
+  cubeclPeakStage: string | null;
+  cubeclPostCleanupInUseBytes: string | null;
+  cubeclPostCleanupReservedBytes: string | null;
+  hostRssBaselineBytes: string | null;
+  hostRssPeakBytes: string | null;
+  hostRssPostCleanupBytes: string | null;
+  deviceVramFreeBeforeBytes: string | null;
+  deviceVramPeakDeltaBytes: string | null;
+  deviceVramFreeAfterCleanupBytes: string | null;
+  outputPlyPath: string;
+  plySizeBytes: string;
+  stageSamples: StageSampleDto[];
+  warnings: string[];
+}
+
+export interface HardwareBudgetSummaryDto {
+  adapterName: string | null;
+  adapterBackend: string | null;
+  driverInfo: string | null;
+  nvidiaSmiOk: boolean;
+  budgetSource: "nvidia-smi" | "user-budget" | "cubecl-only" | string;
+  totalVramBytes: string | null;
+  freeVramAtStartBytes: string | null;
+  reservedMarginBytes: string | null;
+  usableVramBudgetBytes: string | null;
+}
+
+export interface BlockCalibrationBudgetRowDto {
+  blockId: string;
+  targetMaxSplats: number;
+  targetMaxResolution: number;
+  targetShDegree: number;
+  testedUpperSplats: number;
+  coverageRatioOfTarget: number;
+  measuredCubeclPeakBytes: string | null;
+  measuredVramDeltaBytes: string | null;
+  estimatedPeakVramBytes: string | null;
+  estimatedDiskBytes: string;
+  fitsBudget: boolean | null;
+  confidence: string;
+  notes: string;
+}
+
+export interface PlanBlockDiffDto {
+  blockId: string;
+  candidateTrainViews: number;
+  calibratedRetainedViews: number;
+  candidateEstimatedVramBytes: string | null;
+  calibratedEstimatedVramBytes: string | null;
+  calibratedConfidence: string;
+}
+
+export interface PlanDiffSummaryDto {
+  candidatePlanHash: string;
+  calibratedPlanHash: string;
+  calibrationFingerprint: string;
+  maskSourceBefore: string;
+  maskSourceAfter: string;
+  blockDiffs: PlanBlockDiffDto[];
+  notes: string[];
+}
+
+export interface LargeSceneTrialReport {
+  trialId: string;
+  trialDir: string;
+  reportPath: string;
+  inputHash: string;
+  calibrationFingerprint: string;
+  hardware: HardwareBudgetSummaryDto;
+  runs: TrialRunTelemetryDto[];
+  budgetTable: BlockCalibrationBudgetRowDto[];
+  samplingGaps: string[];
+  planDiff: PlanDiffSummaryDto;
+  calibratedAnalysis: LargeSceneAnalysisResult;
+  warnings: string[];
+}
+
+export interface LsStartQueueRequest {
+  clientRequestId: string;
+  analysisRequest: LargeSceneAnalysisRequest;
+  expectedInputHash: string;
+  expectedPlanHash: string;
+  targetIterationsPerBlock: number;
+  calibrationTrialId: string;
+  checkpointInterval?: number | null;
+}
+
+export interface LsResumeBlockOverride {
+  blockId: string;
+  actionKind: string;
+  maxSplats?: number | null;
+  maxResolution?: number | null;
+  previewEnabled?: boolean | null;
+}
+
+export interface LsResumeQueueRequest {
+  projectDir: string;
+  runId: string;
+  overrides: LsResumeBlockOverride[];
+  expectedPlanHash?: string | null;
+  expectedInputHash?: string | null;
+  checkpointInterval?: number | null;
+}
+
+export interface LsDegradationOption {
+  actionKind: string;
+  label: string;
+  description: string;
+  suggestedMaxSplats: number | null;
+  suggestedMaxResolution: number | null;
+  previewEnabled: boolean;
+  requiresValidCheckpoint: boolean;
+}
+
+export interface LsBlockQueueItem {
+  blockId: string;
+  orderIndex: number;
+  status: string;
+  latestAttempt: number;
+  completedIter: number;
+  recoverableIter: number;
+  targetIterations: number;
+  effectiveMaxSplats: number;
+  effectiveMaxResolution: number;
+  effectiveShDegree: number;
+  recoverableSplatCount: string | null;
+  recoverableCheckpointId: string | null;
+  finalPlyPath: string | null;
+  finalPlySha256: string | null;
+  finalSplatCount: string | null;
+  errorStage: string | null;
+  errorMessage: string | null;
+  discardedStepsIfResume: number;
+  degradationOptions: LsDegradationOption[];
+  quarantinedFiles: string[];
+}
+
+export interface LsQueueSnapshot {
+  projectDir: string;
+  versionId: string;
+  versionName: string;
+  runId: string;
+  planHash: string;
+  inputHash: string;
+  status: string;
+  currentBlockId: string | null;
+  currentAttempt: number;
+  currentSessionId: string | null;
+  eventSeq: string;
+  targetIterations: number;
+  completedBlocks: number;
+  totalBlocks: number;
+  overallPercent: number;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+  blocks: LsBlockQueueItem[];
+}
+
+export interface LsParentRunSummary {
+  versionId: string;
+  versionName: string;
+  runId: string;
+  planHash: string;
+  inputHash: string;
+  status: string;
+  currentBlockId: string | null;
+  targetIterations: number;
+  completedBlocks: number;
+  totalBlocks: number;
+  createdAt: string;
+  updatedAt: string;
+}

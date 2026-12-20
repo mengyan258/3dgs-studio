@@ -11,7 +11,7 @@ pub use dataset_probe::{DatasetProbeReport, ProbedView, probe_dataset_views};
 pub use engine::{BrushEngine, EventSink, probe_native_device};
 pub use events::{
     EngineError, EngineEvent, EngineMetricSnapshot, EngineStateSnapshot, EngineStatus,
-    NativeDeviceInfo,
+    NativeDeviceInfo, SessionTelemetry, StageMemorySample,
 };
 pub use export::{ExportMetadata, export_splats_to_ply_atomic};
 pub use session::{TrainRequest, build_train_stream_config};

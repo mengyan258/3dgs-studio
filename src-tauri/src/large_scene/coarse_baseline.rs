@@ -1,7 +1,9 @@
 //! LS-P0-05: Isolated ordinary training baseline and low-cost global coarse model
 //! preparation, Brush loader consistency verification, and separate F3 trial execution.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "brush-native", test))]
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +12,7 @@ use super::dataset_materializer::{
     materialize_colmap_subset, DatasetRole, MaterializeSubsetRequest, MaterializedDatasetManifest,
 };
 use super::dataset_split::GlobalDatasetSplit;
+#[cfg(feature = "brush-native")]
 use super::geometry_frame::camera_center_world;
 
 /// Configuration for the ordinary full-scene baseline run and global coarse model run.
@@ -158,6 +161,7 @@ pub async fn verify_brush_loader_matches_manifest(
         ));
     }
 
+    let origin = manifest.local_origin;
     let expected_centers: Vec<(u32, [f64; 3])> = manifest
         .selected_image_ids
         .iter()
@@ -166,7 +170,11 @@ pub async fn verify_brush_loader_matches_manifest(
                 .images
                 .iter()
                 .find(|i| i.image_id == *id)
-                .and_then(|img| camera_center_world(img.qvec, img.tvec).ok().map(|c| (*id, c)))
+                .and_then(|img| {
+                    camera_center_world(img.qvec, img.tvec)
+                        .ok()
+                        .map(|c| (*id, [c[0] - origin[0], c[1] - origin[1], c[2] - origin[2]]))
+                })
         })
         .collect();
     let excluded_centers: Vec<(u32, [f64; 3])> = excluded_eval_ids
@@ -176,7 +184,11 @@ pub async fn verify_brush_loader_matches_manifest(
                 .images
                 .iter()
                 .find(|i| i.image_id == *id)
-                .and_then(|img| camera_center_world(img.qvec, img.tvec).ok().map(|c| (*id, c)))
+                .and_then(|img| {
+                    camera_center_world(img.qvec, img.tvec)
+                        .ok()
+                        .map(|c| (*id, [c[0] - origin[0], c[1] - origin[1], c[2] - origin[2]]))
+                })
         })
         .collect();
 
@@ -289,6 +301,10 @@ async fn run_isolated_brush_session(
         extra_args: String::new(),
         resume_config: None,
         start_iter: 0,
+        eval_dataset_dir: None,
+        sample_memory_every: None,
+        preserve_checkpoints: false,
+        checkpoint_interval: None,
     };
 
     engine.start(req).map_err(|e| format!("启动会话失败: {e}"))?;

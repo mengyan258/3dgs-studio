@@ -558,10 +558,11 @@ pub fn build_candidate_partition_plan(
         let mut right_core = parent.core_bounds;
         right_core.bounds.min[axis] = coord;
 
-        let mut left_exp = left_core.bounds;
+        // A descendant still needs the overlap across its ancestor's split faces.
+        let mut left_exp = parent.expanded_bounds;
         left_exp.max[axis] = (coord + overlap_left).min(root_bounds.max[axis]);
 
-        let mut right_exp = right_core.bounds;
+        let mut right_exp = parent.expanded_bounds;
         right_exp.min[axis] = (coord - overlap_right).max(root_bounds.min[axis]);
 
         let (left_id, right_id) = if parent.block_id == "root" {
@@ -795,7 +796,7 @@ pub fn build_candidate_partition_plan(
     })
 }
 
-fn compute_plan_hash(
+pub fn compute_plan_hash(
     input_hash: &str,
     calibration_fingerprint: Option<&str>,
     config: &PartitionConfig,

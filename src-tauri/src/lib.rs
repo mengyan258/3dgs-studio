@@ -70,6 +70,8 @@ use training::NativeTrainingCoordinator;
 struct AppState {
     process_manager: ProcessManager,
     training: NativeTrainingCoordinator,
+    #[cfg(feature = "brush-native")]
+    ls_queue: large_scene::queue_orchestrator::LsQueueManager,
     static_port: Arc<OnceCell<u16>>,
     scene_export: scene_commands::ExportJob,
 }
@@ -887,6 +889,8 @@ pub fn run() {
     let app_state = AppState {
         process_manager: ProcessManager::default(),
         training: NativeTrainingCoordinator::new(),
+        #[cfg(feature = "brush-native")]
+        ls_queue: large_scene::queue_orchestrator::LsQueueManager::default(),
         static_port: Arc::new(OnceCell::new()),
         scene_export: Default::default(),
     };
@@ -942,9 +946,25 @@ pub fn run() {
             let training = app.state::<AppState>().training.clone();
             training.attach(app_handle, pm.clone());
             let training_for_stop = training.clone();
+            #[cfg(feature = "brush-native")]
+            let ls_queue_for_stop = app.state::<AppState>().ls_queue.clone();
             pm.set_native_stop_hook(Arc::new(move || {
                 let t = training_for_stop.clone();
-                Box::pin(async move { t.cancel_active_if_any("任务已由用户手动停止").await })
+                #[cfg(feature = "brush-native")]
+                let lsq = ls_queue_for_stop.clone();
+                Box::pin(async move {
+                    let stopped_train = t.cancel_active_if_any("任务已由用户手动停止").await?;
+                    #[cfg(feature = "brush-native")]
+                    let stopped_ls = if lsq.has_active_queue() {
+                        lsq.trigger_stop_from_host(&t);
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "brush-native"))]
+                    let stopped_ls = false;
+                    Ok(stopped_train || stopped_ls)
+                })
             }));
 
             let static_port = app.state::<AppState>().static_port.clone();
@@ -1011,6 +1031,35 @@ pub fn run() {
             get_training_state,
             set_training_preview,
             get_training_preview,
+            large_scene::commands::ls_analyze_scene_cmd,
+            large_scene::commands::ls_restore_trial_cmd,
+            large_scene::commands::ls_clear_preview_cache_cmd,
+            #[cfg(feature = "brush-native")]
+            large_scene::commands::ls_run_trials_and_calibration_cmd,
+            large_scene::commands::ls_list_parent_runs_cmd,
+            large_scene::commands::ls_get_queue_snapshot_cmd,
+            #[cfg(feature = "brush-native")]
+            large_scene::commands::ls_start_queue_cmd,
+            #[cfg(feature = "brush-native")]
+            large_scene::commands::ls_resume_queue_cmd,
+            #[cfg(feature = "brush-native")]
+            large_scene::commands::ls_pause_queue_cmd,
+            #[cfg(feature = "brush-native")]
+            large_scene::commands::ls_resume_paused_queue_cmd,
+            #[cfg(feature = "brush-native")]
+            large_scene::commands::ls_stop_and_save_queue_cmd,
+            large_scene::delivery_commands::ls_build_delivery,
+            large_scene::delivery_commands::ls_read_delivery,
+            large_scene::delivery_commands::ls_export_delivery,
+            large_scene::delivery_commands::ls_inspect_seam,
+            large_scene::delivery_commands::ls_prepare_block_retrain,
+            large_scene::pack_commands::ls_build_scene_pack,
+            large_scene::pack_commands::ls_open_scene_pack,
+            large_scene::pack_commands::ls_read_scene_page,
+            large_scene::pack_commands::ls_import_scene_pack,
+            large_scene::pack_commands::ls_copy_scene_pack,
+            large_scene::pack_commands::ls_list_scene_packs,
+            large_scene::pack_commands::ls_open_scene_pack_revision,
             start_tools_setup,
             start_install_ai_pack,
             stop_active_process,
@@ -1050,6 +1099,8 @@ pub fn run() {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             scene_commands::signal_cancel(&state.scene_export, None);
+            #[cfg(feature = "brush-native")]
+            state.ls_queue.trigger_stop_from_host(&state.training);
             state.training.cancel_on_app_exit();
             state.process_manager.terminate_sync_on_exit();
             if matches!(event, RunEvent::Exit) {

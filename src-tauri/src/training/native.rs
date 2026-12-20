@@ -50,10 +50,23 @@ pub struct NativeTrainingCoordinator {
     inner: Arc<CoordinatorInner>,
 }
 
+#[derive(Clone)]
+struct HostEventSink(Arc<dyn Fn(&str, Value) + Send + Sync>);
+
+impl HostEventSink {
+    fn emit<T: serde::Serialize>(&self, event: &str, payload: T) -> Result<(), ()> {
+        if let Ok(val) = serde_json::to_value(payload) {
+            (self.0)(event, val);
+        }
+        Ok(())
+    }
+}
+
 struct CoordinatorInner {
     meta: StdMutex<Option<ActiveNativeMeta>>,
+    trial_observer: StdMutex<Option<(String, mpsc::UnboundedSender<EngineEvent>)>>,
     commit_lock: AsyncMutex<()>,
-    app_handle: StdMutex<Option<AppHandle>>,
+    app_handle: StdMutex<Option<HostEventSink>>,
     process_manager: StdMutex<Option<ProcessManager>>,
     event_rx: StdMutex<Option<mpsc::UnboundedReceiver<EngineEvent>>>,
 }
@@ -71,6 +84,7 @@ impl NativeTrainingCoordinator {
             engine,
             inner: Arc::new(CoordinatorInner {
                 meta: StdMutex::new(None),
+                trial_observer: StdMutex::new(None),
                 commit_lock: AsyncMutex::new(()),
                 app_handle: StdMutex::new(None),
                 process_manager: StdMutex::new(None),
@@ -81,12 +95,25 @@ impl NativeTrainingCoordinator {
 
     /// Bind Tauri AppHandle and ProcessManager once during app setup and launch the event pump.
     pub fn attach(&self, app: AppHandle, pm: ProcessManager) {
-        *self.inner.app_handle.lock().unwrap() = Some(app);
+        let sink = HostEventSink(Arc::new(move |ev, payload| {
+            let _ = app.emit(ev, payload);
+        }));
+        *self.inner.app_handle.lock().unwrap() = Some(sink);
         *self.inner.process_manager.lock().unwrap() = Some(pm);
 
         if let Some(rx) = self.inner.event_rx.lock().unwrap().take() {
             let coord = self.clone();
             tauri::async_runtime::spawn(async move {
+                coord.run_event_loop(rx).await;
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub fn start_headless_event_loop_for_test(&self) {
+        if let Some(rx) = self.inner.event_rx.lock().unwrap().take() {
+            let coord = self.clone();
+            tokio::spawn(async move {
                 coord.run_event_loop(rx).await;
             });
         }
@@ -295,6 +322,10 @@ impl NativeTrainingCoordinator {
             extra_args: req.extra_args.unwrap_or_default(),
             resume_config,
             start_iter,
+            eval_dataset_dir: None,
+            sample_memory_every: None,
+            preserve_checkpoints: false,
+            checkpoint_interval: None,
         };
 
         let start_snap = match self.engine.start(train_req) {
@@ -414,8 +445,133 @@ impl NativeTrainingCoordinator {
         Ok(self.map_ack(ack))
     }
 
+    /// Start a single LS queue block session on the shared actor thread, forwarding all
+    /// `EngineEvent`s for `req.session_id` to `event_tx` without modifying `ActiveNativeMeta`.
+    pub fn start_ls_block_session(
+        &self,
+        req: TrainRequest,
+        event_tx: mpsc::UnboundedSender<EngineEvent>,
+    ) -> Result<EngineStateSnapshot, String> {
+        let sid = req.session_id.clone();
+        {
+            let mut guard = self.inner.trial_observer.lock().unwrap();
+            if guard.is_some() {
+                return Err("已有正在运行的大场景块会话或试训会话".to_string());
+            }
+            *guard = Some((sid.clone(), event_tx));
+        }
+        let res = self.engine.start(req).map_err(map_engine_err);
+        if res.is_err() {
+            let mut guard = self.inner.trial_observer.lock().unwrap();
+            if guard.as_ref().is_some_and(|(s, _)| s == &sid) {
+                *guard = None;
+            }
+        }
+        res
+    }
+
+    pub fn clear_ls_session_observer(&self, session_id: &str) {
+        if let Ok(mut guard) = self.inner.trial_observer.lock() {
+            if guard.as_ref().is_some_and(|(s, _)| s == session_id) {
+                *guard = None;
+            }
+        }
+    }
+
+    pub fn pause_ls_session(&self, session_id: &str) -> Result<ControlAckDto, String> {
+        let ack = self.engine.pause(session_id).map_err(map_engine_err)?;
+        Ok(self.map_ack(ack))
+    }
+
+    pub fn resume_ls_session(&self, session_id: &str) -> Result<ControlAckDto, String> {
+        let ack = self.engine.resume(session_id).map_err(map_engine_err)?;
+        Ok(self.map_ack(ack))
+    }
+
+    pub async fn cancel_ls_session(&self, session_id: &str, reason: &str) -> Result<ControlAckDto, String> {
+        let ack = self.engine.cancel(session_id, reason).await.map_err(map_engine_err)?;
+        Ok(self.map_ack(ack))
+    }
+
+    pub fn set_ls_session_preview(&self, session_id: &str, enabled: bool) -> Result<(), String> {
+        self.engine
+            .set_preview_config(&PreviewUpdateRequest {
+                session_id: session_id.to_string(),
+                enabled: Some(enabled),
+                max_points: None,
+                max_hz: None,
+                max_bytes: None,
+                sh_degree: None,
+            })
+            .map(|_| ())
+            .map_err(map_engine_err)
+    }
+
+    /// Run an isolated BrushEngine session (used by LS-P0-08 trials) on the shared
+    /// actor thread without creating `model_versions` or touching `ActiveNativeMeta`.
+    pub async fn run_isolated_trial_session(
+        &self,
+        req: TrainRequest,
+    ) -> Result<EngineStateSnapshot, String> {
+        struct ObserverGuard {
+            inner: Arc<CoordinatorInner>,
+            sid: String,
+        }
+        impl Drop for ObserverGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.inner.trial_observer.lock() {
+                    if g.as_ref().is_some_and(|(s, _)| s == &self.sid) {
+                        *g = None;
+                    }
+                }
+            }
+        }
+
+        let sid = req.session_id.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = self.inner.trial_observer.lock().unwrap();
+            if guard.is_some() {
+                return Err("已有正在运行的隔离试训会话".to_string());
+            }
+            *guard = Some((sid.clone(), tx));
+        }
+        let _guard = ObserverGuard {
+            inner: self.inner.clone(),
+            sid: sid.clone(),
+        };
+
+        self.engine.start(req).map_err(map_engine_err)?;
+        let _ = self.engine.set_preview_config(&PreviewUpdateRequest {
+            session_id: sid.clone(),
+            enabled: Some(false),
+            max_points: None,
+            max_hz: None,
+            max_bytes: None,
+            sh_degree: None,
+        });
+
+        while let Some(ev) = rx.recv().await {
+            if let EngineEvent::StateChanged { state } = ev {
+                if state.session_id == sid && state.status.is_terminal() {
+                    return Ok(state);
+                }
+            }
+        }
+        Err("隔离试训事件流意外终止".to_string())
+    }
+
     /// Cancel whichever native session is currently active (used by `stop_active_process`).
     pub async fn cancel_active_if_any(&self, reason: &str) -> Result<bool, String> {
+        let trial_sid = {
+            let guard = self.inner.trial_observer.lock().unwrap();
+            guard.as_ref().map(|(s, _)| s.clone())
+        };
+        if let Some(tsid) = trial_sid {
+            let _ = self.engine.cancel(&tsid, reason).await.map_err(map_engine_err)?;
+            return Ok(true);
+        }
+
         let sid = {
             let guard = self.inner.meta.lock().unwrap();
             let Some(meta) = guard.as_ref() else {
@@ -436,21 +592,28 @@ impl NativeTrainingCoordinator {
 
     /// Best-effort bounded cancellation on application exit (never force-kills the GPU thread).
     pub fn cancel_on_app_exit(&self) {
-        let sid = {
+        let trial_sid = self
+            .inner
+            .trial_observer
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(s, _)| s.clone()));
+        let sid = trial_sid.or_else(|| {
             let Ok(guard) = self.inner.meta.try_lock() else {
-                return;
+                return None;
             };
-            let Some(meta) = guard.as_ref() else {
-                return;
-            };
+            let meta = guard.as_ref()?;
             if meta
                 .last_state
                 .as_ref()
                 .is_some_and(|s| matches!(s.status.as_str(), "completed" | "cancelled" | "failed" | "interrupted"))
             {
-                return;
+                return None;
             }
-            meta.session_id.clone()
+            Some(meta.session_id.clone())
+        });
+        let Some(sid) = sid else {
+            return;
         };
 
         let engine = self.engine.clone();
@@ -553,6 +716,63 @@ impl NativeTrainingCoordinator {
     async fn handle_engine_event(&self, ev: EngineEvent) {
         let app_opt = self.inner.app_handle.lock().unwrap().clone();
         let pm_opt = self.inner.process_manager.lock().unwrap().clone();
+
+        // Forward events belonging to an active isolated LS trial session without touching formal model state.
+        let ev_sid = match &ev {
+            EngineEvent::StateChanged { state } | EngineEvent::Progress { state } => &state.session_id,
+            EngineEvent::Eval { session_id, .. }
+            | EngineEvent::Refine { session_id, .. }
+            | EngineEvent::ConfigResolved { session_id, .. }
+            | EngineEvent::Log { session_id, .. }
+            | EngineEvent::Warning { session_id, .. }
+            | EngineEvent::CheckpointSaved { session_id, .. } => session_id,
+        };
+        let trial_tx = {
+            let guard = self.inner.trial_observer.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|(sid, _)| sid == ev_sid)
+                .map(|(_, tx)| tx.clone())
+        };
+        if let Some(tx) = trial_tx {
+            if let Some(ref app) = app_opt {
+                match &ev {
+                    EngineEvent::StateChanged { state } => {
+                        let _ = app.emit(
+                            "process-log",
+                            ProcessLogPayload {
+                                stage: "ls_trial".to_string(),
+                                stream: "system".to_string(),
+                                line: format!("[LS Trial {}] {} - {}", state.session_id, state.phase_label, state.message),
+                            },
+                        );
+                    }
+                    EngineEvent::Log { stream, line, .. } => {
+                        let _ = app.emit(
+                            "process-log",
+                            ProcessLogPayload {
+                                stage: "ls_trial".to_string(),
+                                stream: stream.clone(),
+                                line: line.clone(),
+                            },
+                        );
+                    }
+                    EngineEvent::Warning { message, .. } => {
+                        let _ = app.emit(
+                            "process-log",
+                            ProcessLogPayload {
+                                stage: "ls_trial".to_string(),
+                                stream: "stderr".to_string(),
+                                line: format!("[LS Trial Warning] {message}"),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let _ = tx.send(ev);
+            return;
+        }
 
         match ev {
             EngineEvent::ConfigResolved {
@@ -870,6 +1090,20 @@ impl NativeTrainingCoordinator {
                         },
                     );
                 }
+            }
+            EngineEvent::CheckpointSaved {
+                session_id,
+                step,
+                num_splats,
+                file_size_bytes,
+                ..
+            } => {
+                self.push_log_line(
+                    &session_id,
+                    &format!(
+                        "[brush-native Checkpoint @ {step}] splats={num_splats}, bytes={file_size_bytes}"
+                    ),
+                );
             }
         }
     }

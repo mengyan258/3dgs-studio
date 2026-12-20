@@ -57,15 +57,17 @@ export function createSplatViewer(
   return viewer;
 }
 
-export function disposeSplatViewer(viewer: GaussianSplats3D.Viewer) {
+export async function disposeSplatViewer(viewer: GaussianSplats3D.Viewer) {
   const resources = viewerResources.get(viewer);
   viewerResources.delete(viewer);
   resources?.resizeObserver.disconnect();
   resources?.host.remove();
   try {
     viewer.stop();
-    void Promise.resolve(viewer.dispose()).catch(() => {}).finally(() => resources?.renderer.dispose());
+    await viewer.dispose();
   } catch {
+    // The renderer still owns resources if viewer disposal fails.
+  } finally {
     resources?.renderer.dispose();
   }
 }

@@ -67,6 +67,48 @@ pub struct EngineMetricSnapshot {
     pub lod_progress: Option<(u32, u32)>,
 }
 
+/// Per-stage CubeCL allocator and splat count sample captured at low-frequency boundaries.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageMemorySample {
+    pub stage: String,
+    pub elapsed_ms: u64,
+    pub splat_count: u32,
+    pub cubecl_in_use_bytes: Option<u64>,
+    pub cubecl_reserved_bytes: Option<u64>,
+}
+
+/// Detailed F3-compatible stage timing, densification, eval, export, and allocator telemetry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTelemetry {
+    pub cold_start_ms: u64,
+    pub normal_step_count: u64,
+    pub normal_step_p50_ms: Option<f64>,
+    pub normal_step_p95_ms: Option<f64>,
+    pub longest_stall_ms: Option<f64>,
+    pub longest_stall_stage: Option<String>,
+    pub refine_rounds: u32,
+    pub refine_total_ms: u64,
+    pub initial_splat_count: u32,
+    pub peak_splat_count: u32,
+    pub eval_ms: u64,
+    pub eval_views_evaluated: u32,
+    pub eval_psnr: Option<f32>,
+    pub eval_ssim: Option<f32>,
+    pub gpu_readback_ms: u64,
+    pub cpu_encode_write_ms: u64,
+    pub cleanup_ms: u64,
+    pub cubecl_baseline_in_use_bytes: Option<u64>,
+    pub cubecl_baseline_reserved_bytes: Option<u64>,
+    pub cubecl_peak_in_use_bytes: Option<u64>,
+    pub cubecl_peak_reserved_bytes: Option<u64>,
+    pub cubecl_peak_stage: Option<String>,
+    pub cubecl_post_cleanup_in_use_bytes: Option<u64>,
+    pub cubecl_post_cleanup_reserved_bytes: Option<u64>,
+    pub stage_samples: Vec<StageMemorySample>,
+}
+
 /// Authoritative snapshot of a native training session's state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +128,8 @@ pub struct EngineStateSnapshot {
     pub preview_max_hz: f32,
     pub preview_max_bytes: usize,
     pub last_preview_seq: u64,
+    #[serde(default)]
+    pub telemetry: Option<SessionTelemetry>,
 }
 
 /// Host-facing stable events emitted by [`crate::BrushEngine`].
@@ -128,6 +172,15 @@ pub enum EngineEvent {
         session_id: String,
         event_seq: String,
         message: String,
+    },
+    CheckpointSaved {
+        session_id: String,
+        event_seq: String,
+        step: u32,
+        path: String,
+        file_size_bytes: u64,
+        num_splats: u32,
+        sh_degree: u32,
     },
 }
 

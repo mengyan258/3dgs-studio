@@ -222,7 +222,8 @@ impl ProcessManager {
         let is_native_train = {
             let guard = self.active.lock().await;
             guard.as_ref().is_some_and(|p| {
-                p.stage == "train" && p.engine.as_deref() == Some("brush-native")
+                (p.stage == "train" || p.stage == "ls_trial" || p.stage == "ls_queue")
+                    && p.engine.as_deref() == Some("brush-native")
             })
         };
         if is_native_train {

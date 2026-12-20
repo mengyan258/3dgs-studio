@@ -162,12 +162,12 @@ fn find_source_mask_for_image(masks_dir: &Path, image_rel_name: &str) -> Option<
     None
 }
 
-fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+fn materialize_file(src: &Path, dst: &Path, independent_copy: bool) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
     }
-    if std::fs::hard_link(src, dst).is_err() {
+    if independent_copy || std::fs::hard_link(src, dst).is_err() {
         std::fs::copy(src, dst).map_err(|e| {
             format!(
                 "复制文件失败 ({} -> {}): {e}",
@@ -277,6 +277,19 @@ fn write_points3d_bin(
 pub fn materialize_colmap_subset(
     req: &MaterializeSubsetRequest<'_>,
 ) -> Result<MaterializedDatasetManifest, String> {
+    materialize_subset(req, false)
+}
+
+pub fn freeze_colmap_subset(
+    req: &MaterializeSubsetRequest<'_>,
+) -> Result<MaterializedDatasetManifest, String> {
+    materialize_subset(req, true)
+}
+
+fn materialize_subset(
+    req: &MaterializeSubsetRequest<'_>,
+    independent_copy: bool,
+) -> Result<MaterializedDatasetManifest, String> {
     if req.selected_image_ids.is_empty() {
         return Err("物化子集时 selected_image_ids 不能为空".to_string());
     }
@@ -343,7 +356,7 @@ pub fn materialize_colmap_subset(
             return Err(format!("源图像文件缺失: {}", src_img.display()));
         }
         let dst_img = dst_images.join(&img.name);
-        link_or_copy(&src_img, &dst_img)?;
+        materialize_file(&src_img, &dst_img, independent_copy)?;
 
         if let Some(masks_dir) = req.src_masks_dir {
             if let Some(src_mask) = find_source_mask_for_image(masks_dir, &img.name) {
@@ -359,7 +372,7 @@ pub fn materialize_colmap_subset(
                     }
                 }
                 dst_mask = dst_mask.join(format!("{stem}.png"));
-                link_or_copy(&src_mask, &dst_mask)?;
+                materialize_file(&src_mask, &dst_mask, independent_copy)?;
                 has_masks = true;
             }
         }

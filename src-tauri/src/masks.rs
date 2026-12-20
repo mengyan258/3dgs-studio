@@ -170,7 +170,7 @@ fn allocate_mask_set_dir(project_dir: &Path, prefix: &str) -> Result<(String, Pa
 
 /// Normalize an arbitrary input mask image to an 8-bit grayscale PNG (`0` = ignore, `255` = keep),
 /// using nearest-neighbor resizing if dimensions differ from the target image.
-fn normalize_and_write_mask_png(
+pub fn normalize_and_write_mask_png(
     src_mask: &Path,
     dest_mask: &Path,
     target_w: u32,

@@ -129,6 +129,12 @@ impl GaussianPly {
         }
         Ok(())
     }
+
+    pub(crate) fn ordered_fields(&self) -> Vec<(String, usize)> {
+        CORE.iter().zip(self.core).map(|(name, index)| ((*name).into(), index))
+            .chain(self.rest.iter().enumerate().map(|(i, &index)| (format!("f_rest_{i}"), index)))
+            .collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -185,7 +191,18 @@ pub fn write(
     dest: &Path,
     allow_empty: bool,
     min_degree: usize,
+    progress: impl FnMut(usize, usize) -> Result<(), String>,
+) -> Result<ExportResult, String> {
+    write_selection(inputs, dest, allow_empty, min_degree, progress, |_, _, _| true)
+}
+
+pub(crate) fn write_selection(
+    inputs: &[ExportInput],
+    dest: &Path,
+    allow_empty: bool,
+    min_degree: usize,
     mut progress: impl FnMut(usize, usize) -> Result<(), String>,
+    mut keep: impl FnMut(&SceneNode, usize, [f32; 3]) -> bool,
 ) -> Result<ExportResult, String> {
     let plan = plan(inputs)?;
     if !dest.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ply")) {
@@ -223,14 +240,19 @@ pub fn write(
             let rotates = [x, y, z] != [0.0; 3];
             let sh = (rotates && ply.info.sh_degree > 0).then(|| sh_rotation(rotation, ply.info.sh_degree));
             let mut output = vec![0; write_stride];
+            let mut row_index = 0;
             ply.rows(|row| {
+                let index = row_index;
+                row_index += 1;
                 scanned += 1;
                 if scanned % 4096 == 0 {
                     progress(scanned, plan.point_count_upper_bound)?;
                 }
                 let mut core = ply.core.map(|index| row[index]);
                 let position = [core[0], core[1], core[2]];
-                if node.crop_local.is_some_and(|crop| !crop.contains(position)) {
+                if node.crop_local.is_some_and(|crop| !crop.contains(position))
+                    || !keep(node, index, position)
+                {
                     return Ok(());
                 }
                 let center = quat_rotate_vec(rotation, position);

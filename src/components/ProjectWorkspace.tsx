@@ -1,3 +1,5 @@
+import { TrainingSettings } from "../largeScene/TrainingSettings";
+import { useLargeSceneTraining } from "../largeScene/useLargeSceneTraining";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
@@ -74,6 +76,9 @@ const ColmapViewport = lazy(() =>
 );
 const TrainLiveViewport = lazy(() =>
   import("./TrainLiveViewport").then((m) => ({ default: m.TrainLiveViewport }))
+);
+const LargeScenePreviewViewport = lazy(() =>
+  import("./LargeScenePreviewViewport").then((m) => ({ default: m.LargeScenePreviewViewport }))
 );
 
 interface ProjectWorkspaceProps {
@@ -258,6 +263,15 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const vramMb = aiEnv?.gpu.vramTotalMb;
   const suggestedLimit = vramMb && vramMb <= 8192 ? 1_500_000 : 0;
   const [extraArgs, setExtraArgs] = useState("");
+  const [trainMode, setTrainMode] = useState<"normal" | "large-scene">("normal");
+
+  const lsTraining = useLargeSceneTraining({ project, trainGeoRunId, trainUseMasks, trainMaskSetId, vramMb, onSystemLog });
+  const {
+    lsAnalysis, lsTrialReport, lsQueueSnapshot, lsParentRuns,
+    lsQueueBusy, lsAnalyzing, lsRunningTrial, isLsAnalysisStale,
+    handleLsAnalyze, handleLsCancelPreview, handleLsSelectParentRun, handleLsPauseQueue,
+    handleLsResumePausedQueue, handleLsStopAndSaveQueue, handleLsResumeUnfinishedQueue, refreshLsParentRuns,
+  } = lsTraining;
   const [trainingCheckpoints, setTrainingCheckpoints] = useState<TrainingCheckpoint[]>([]);
   const [continueTraining, setContinueTraining] = useState(false);
   const [selectedOutcomePaths, setSelectedOutcomePaths] = useState<string[]>([]);
@@ -2206,14 +2220,47 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               ) : (
                 <section className="config-card">
                   <div className="field-row">
-                    <h3>3DGS 训练 (原版 Brush)</h3>
-                    {resumeCheckpoint && <span className="tag-ok">{resumeCheckpoint.versionName}</span>}
+                    <h3>3DGS 训练</h3>
+                    {resumeCheckpoint && trainMode === "normal" && (
+                      <span className="tag-ok">{resumeCheckpoint.versionName}</span>
+                    )}
                   </div>
-                  <p className="hub-desc">
-                    {resumeCheckpoint
-                      ? "继续使用原训练的图片和 Mask，训练结果写回同一模型版本。"
-                      : <>启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。</>}
-                  </p>
+
+                  {/* Mode Switcher: Ordinary vs Large-Scene */}
+                  <div className="ls-mode-switch">
+                    <button
+                      type="button"
+                      className={`ls-mode-btn ${trainMode === "normal" ? "active" : ""}`}
+                      disabled={lsRunningTrial}
+                      onClick={() => setTrainMode("normal")}
+                    >
+                      普通训练
+                    </button>
+                    <button
+                      type="button"
+                      className={`ls-mode-btn ${trainMode === "large-scene" ? "active" : ""}`}
+                      disabled={!!runningStage || liveBrushState.isTraining}
+                      onClick={() => setTrainMode("large-scene")}
+                    >
+                      大场景分块 (LS)
+                    </button>
+                  </div>
+
+                  {trainMode === "large-scene" ? (
+                    <TrainingSettings
+                      project={project}
+                      settings={lsTraining}
+                      {...{ trainGeoRunId, trainUseMasks, trainMaskSetId, setTrainGeoRunId, setTrainUseMasks, setTrainMaskSetId }}
+                      trainingBusy={!!runningStage || liveBrushState.isTraining}
+                      engineUnavailable={nativeEngineInfo !== null && !nativeEngineInfo.available}
+                    />
+                  ) : (
+                    <>
+                      <p className="hub-desc">
+                        {resumeCheckpoint
+                          ? "继续使用原训练的图片和 Mask，训练结果写回同一模型版本。"
+                          : <>启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。</>}
+                      </p>
 
                   <div className="field">
                     <label>训练方式</label>
@@ -2493,6 +2540,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       ← 先前往 03 几何重建
                     </button>
                   )}
+                    </>
+                  )}
                 </section>
               )}
             </aside>
@@ -2520,6 +2569,37 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         lastProcessStatus?.stage === "colmap" || lastProcessStatus?.stage === "vggt"
                           ? lastProcessStatus.status
                           : null
+                      }
+                    />
+                  </Suspense>
+                ) : trainMode === "large-scene" ? (
+                  <Suspense
+                    fallback={
+                      <div className="empty-overlay">
+                        <span>正在加载大场景只读分析与试训视口...</span>
+                      </div>
+                    }
+                  >
+                    <LargeScenePreviewViewport
+                      projectDir={project.summary.projectDir}
+                      staticPort={staticPort}
+                      analysis={lsAnalysis}
+                      trialReport={lsTrialReport}
+                      queueSnapshot={lsQueueSnapshot}
+                      parentRuns={lsParentRuns}
+                      queueBusy={lsQueueBusy}
+                      isAnalyzing={lsAnalyzing}
+                      isRunningTrial={lsRunningTrial}
+                      isAnalysisStale={isLsAnalysisStale}
+                      onReanalyze={handleLsAnalyze}
+                      onCancelPreview={handleLsCancelPreview}
+                      onSelectParentRun={handleLsSelectParentRun}
+                      onPauseQueue={handleLsPauseQueue}
+                      onResumePausedQueue={handleLsResumePausedQueue}
+                      onStopAndSaveQueue={handleLsStopAndSaveQueue}
+                      onResumeUnfinishedQueue={handleLsResumeUnfinishedQueue}
+                      onRetrainPrepared={(runId) =>
+                        void refreshLsParentRuns().then(() => handleLsSelectParentRun(runId))
                       }
                     />
                   </Suspense>

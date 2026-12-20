@@ -434,6 +434,27 @@ pub fn generate_block_supervision(
     out_masks_dir: &Path,
     cfg: &SupervisionConfig,
 ) -> Result<BlockSupervisionSummary, String> {
+    generate_block_supervision_with_progress(
+        block, model, split, coarse_gaussians, user_masks_by_image_id, out_masks_dir, cfg,
+        |_, _, _| {},
+    )
+}
+
+pub(super) enum SupervisionStage {
+    CheckingViews,
+    WritingMasks,
+}
+
+pub(super) fn generate_block_supervision_with_progress(
+    block: &PlanBlock,
+    model: &ColmapObservationModel,
+    split: &GlobalDatasetSplit,
+    coarse_gaussians: &[CoarseGaussian],
+    user_masks_by_image_id: &HashMap<u32, PathBuf>,
+    out_masks_dir: &Path,
+    cfg: &SupervisionConfig,
+    mut report_progress: impl FnMut(SupervisionStage, usize, usize),
+) -> Result<BlockSupervisionSummary, String> {
     let cam_by_id: HashMap<u32, &ColmapCamera> =
         model.cameras.iter().map(|c| (c.camera_id, c)).collect();
     let img_by_id: HashMap<u32, &ColmapImage> =
@@ -454,7 +475,9 @@ pub fn generate_block_supervision(
     let mut pending: Vec<PendingView> = Vec::new();
     let block_center = block.core_bounds.bounds.center();
 
-    for &image_id in &block.train_image_ids {
+    let total_views = block.train_image_ids.len();
+    report_progress(SupervisionStage::CheckingViews, 0, total_views);
+    for (index, &image_id) in block.train_image_ids.iter().enumerate() {
         let img = img_by_id
             .get(&image_id)
             .copied()
@@ -651,6 +674,7 @@ pub fn generate_block_supervision(
             w,
             h,
         });
+        report_progress(SupervisionStage::CheckingViews, index + 1, total_views);
     }
 
     // Deduplicate redundant near-duplicate frames within the same FrameGroup if they add no uncovered grid cells.
@@ -695,6 +719,8 @@ pub fn generate_block_supervision(
     let mut retained_image_ids = Vec::new();
     let mut skipped_image_ids = Vec::new();
     let mut views = Vec::with_capacity(pending.len());
+    let total_masks = pending.iter().filter(|view| view.report.retained).count();
+    report_progress(SupervisionStage::WritingMasks, 0, total_masks);
 
     for pv in pending {
         if pv.report.retained {
@@ -707,6 +733,7 @@ pub fn generate_block_supervision(
             gray.save(&pv.out_path)
                 .map_err(|e| format!("写入块监督 Mask 失败 ({}): {e}", pv.out_path.display()))?;
             retained_image_ids.push(pv.report.image_id);
+            report_progress(SupervisionStage::WritingMasks, retained_image_ids.len(), total_masks);
         } else {
             skipped_image_ids.push(pv.report.image_id);
         }

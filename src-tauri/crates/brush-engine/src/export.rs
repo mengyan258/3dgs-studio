@@ -17,6 +17,8 @@ pub struct ExportMetadata {
     pub file_size_bytes: u64,
     pub units_per_meter: f32,
     pub up_axis: Option<[f32; 3]>,
+    pub gpu_readback_ms: u64,
+    pub cpu_encode_write_ms: u64,
 }
 
 /// Export `splats` to `target_ply_path` via an atomic temp-file write + validation + rename.
@@ -70,15 +72,19 @@ pub(crate) async fn begin_export(
         splats
     };
 
+    let readback_start = std::time::Instant::now();
     let snapshot = brush_serde::export::read_ply_snapshot(scaled_splats)
         .await
         .map_err(|e| EngineError::ExportFailed(format!("Failed to read PLY data: {e}")))?;
+    let gpu_readback_ms = readback_start.elapsed().as_millis() as u64;
     let path = target_ply_path.to_owned();
     Ok(tokio::task::spawn_blocking(move || {
+        let encode_start = std::time::Instant::now();
         let ply_bytes = brush_serde::export::encode_ply_snapshot(snapshot, up_axis.map(Vec3::from_array))
             .map_err(|e| EngineError::ExportFailed(format!("Failed to serialize PLY: {e}")))?;
         validate_ply_bytes(&ply_bytes, num_splats)?;
         write_ply_atomic(&path, &ply_bytes)?;
+        let cpu_encode_write_ms = encode_start.elapsed().as_millis() as u64;
         Ok(ExportMetadata {
             num_splats,
             sh_degree,
@@ -86,6 +92,8 @@ pub(crate) async fn begin_export(
             file_size_bytes: ply_bytes.len() as u64,
             units_per_meter: scale_factor,
             up_axis,
+            gpu_readback_ms,
+            cpu_encode_write_ms,
         })
     }))
 }
