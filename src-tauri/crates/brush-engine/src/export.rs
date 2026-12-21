@@ -17,11 +17,13 @@ pub struct ExportMetadata {
     pub file_size_bytes: u64,
     pub units_per_meter: f32,
     pub up_axis: Option<[f32; 3]>,
+    pub gpu_readback_ms: u64,
+    pub cpu_encode_write_ms: u64,
 }
 
 /// Export `splats` to `target_ply_path` via an atomic temp-file write + validation + rename.
 ///
-/// Rescales coordinates by `units_per_meter` and lets `brush_serde::splat_to_ply` bake any
+/// Rescales coordinates by `units_per_meter` and lets `brush_serde` bake any
 /// active `min_scale` floor into the exported scales/opacities.
 pub async fn export_splats_to_ply_atomic(
     splats: Splats,
@@ -29,6 +31,21 @@ pub async fn export_splats_to_ply_atomic(
     units_per_meter: f32,
     target_ply_path: &Path,
 ) -> Result<ExportMetadata, EngineError> {
+    begin_export(splats, up_axis, units_per_meter, target_ply_path)
+        .await?
+        .await
+        .map_err(|err| EngineError::ExportFailed(err.to_string()))?
+}
+
+pub(crate) type ExportJob = tokio::task::JoinHandle<Result<ExportMetadata, EngineError>>;
+
+/// Finish GPU readback on the training actor. Only host data goes to the writer.
+pub(crate) async fn begin_export(
+    splats: Splats,
+    up_axis: Option<[f32; 3]>,
+    units_per_meter: f32,
+    target_ply_path: &Path,
+) -> Result<ExportJob, EngineError> {
     let num_splats = splats.num_splats();
     if num_splats == 0 {
         return Err(EngineError::ExportFailed(
@@ -55,19 +72,40 @@ pub async fn export_splats_to_ply_atomic(
         splats
     };
 
-    let ply_bytes = brush_serde::splat_to_ply(scaled_splats, up_axis.map(Vec3::from_array))
+    let readback_start = std::time::Instant::now();
+    let snapshot = brush_serde::export::read_ply_snapshot(scaled_splats)
         .await
-        .map_err(|e| EngineError::ExportFailed(format!("Failed to serialize PLY: {e}")))?;
+        .map_err(|e| EngineError::ExportFailed(format!("Failed to read PLY data: {e}")))?;
+    let gpu_readback_ms = readback_start.elapsed().as_millis() as u64;
+    let path = target_ply_path.to_owned();
+    Ok(tokio::task::spawn_blocking(move || {
+        let encode_start = std::time::Instant::now();
+        let ply_bytes = brush_serde::export::encode_ply_snapshot(snapshot, up_axis.map(Vec3::from_array))
+            .map_err(|e| EngineError::ExportFailed(format!("Failed to serialize PLY: {e}")))?;
+        validate_ply_bytes(&ply_bytes, num_splats)?;
+        write_ply_atomic(&path, &ply_bytes)?;
+        let cpu_encode_write_ms = encode_start.elapsed().as_millis() as u64;
+        Ok(ExportMetadata {
+            num_splats,
+            sh_degree,
+            render_mode,
+            file_size_bytes: ply_bytes.len() as u64,
+            units_per_meter: scale_factor,
+            up_axis,
+            gpu_readback_ms,
+            cpu_encode_write_ms,
+        })
+    }))
+}
 
-    validate_ply_bytes(&ply_bytes, num_splats)?;
-
+fn write_ply_atomic(target_ply_path: &Path, ply_bytes: &[u8]) -> Result<(), EngineError> {
     let parent = target_ply_path.parent().ok_or_else(|| {
         EngineError::ExportFailed(format!(
             "Invalid target PLY path without parent: {}",
             target_ply_path.display()
         ))
     })?;
-    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+    std::fs::create_dir_all(parent).map_err(|e| {
         EngineError::ExportFailed(format!(
             "Failed to create PLY directory {}: {e}",
             parent.display()
@@ -77,30 +115,23 @@ pub async fn export_splats_to_ply_atomic(
     let seq = TMP_PLY_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".tmp_native_{}_{}.ply", std::process::id(), seq));
 
-    if let Err(e) = tokio::fs::write(&tmp_path, &ply_bytes).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+    if let Err(e) = std::fs::write(&tmp_path, ply_bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(EngineError::ExportFailed(format!(
             "Failed to write temp PLY {}: {e}",
             tmp_path.display()
         )));
     }
 
-    if let Err(e) = tokio::fs::rename(&tmp_path, target_ply_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+    if let Err(e) = std::fs::rename(&tmp_path, target_ply_path) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(EngineError::ExportFailed(format!(
             "Failed to finalize PLY {}: {e}",
             target_ply_path.display()
         )));
     }
 
-    Ok(ExportMetadata {
-        num_splats,
-        sh_degree,
-        render_mode,
-        file_size_bytes: ply_bytes.len() as u64,
-        units_per_meter: scale_factor,
-        up_axis,
-    })
+    Ok(())
 }
 
 fn validate_ply_bytes(bytes: &[u8], expected_splats: u32) -> Result<(), EngineError> {

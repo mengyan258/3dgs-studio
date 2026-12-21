@@ -31,6 +31,20 @@ pub struct TrainRequest {
     pub resume_config: Option<serde_json::Value>,
     #[serde(default)]
     pub start_iter: u32,
+    /// Optional standalone evaluation dataset directory (loaded with `eval_split_every = None`
+    /// and never mixed into `dataset.train`).
+    #[serde(default)]
+    pub eval_dataset_dir: Option<PathBuf>,
+    /// Optional low-frequency CubeCL memory sampling cadence in steps (e.g. `Some(50)` for trials).
+    #[serde(default)]
+    pub sample_memory_every: Option<u32>,
+    /// When `true`, `BrushEngine` emits `EngineEvent::CheckpointSaved` and leaves old
+    /// checkpoint pruning to the host orchestrator after DB intent/transaction commit.
+    #[serde(default)]
+    pub preserve_checkpoints: bool,
+    /// Optional rolling checkpoint cadence override (defaults to Brush's `100, 1100, 2100...`).
+    #[serde(default)]
+    pub checkpoint_interval: Option<u32>,
 }
 
 /// Merge `initial` (from `args.txt` or defaults), Studio parameters, and user `extra_args`.
@@ -114,6 +128,7 @@ pub fn build_train_stream_config(
     // Set path and invariant flags directly after CLI parsing so whitespace in paths is preserved
     // and host-baked mask polarity / rerun isolation cannot be overridden inadvertently.
     cfg.process_config.export_path = req.checkpoint_dir.to_string_lossy().to_string();
+    // The host owns rolling atomic checkpoints and the final export.
     cfg.process_config.export_every = u32::MAX;
     cfg.load_config.invert_masks = false;
     cfg.rerun_config.rerun_enabled = false;
@@ -151,6 +166,10 @@ pub struct ActiveSession {
     pub cancel_requested: bool,
     pub pre_pause_status: EngineStatus,
     pub units_per_meter: f32,
+    pub(crate) pending_checkpoint: Option<(u32, PathBuf, crate::export::ExportJob)>,
+    pub(crate) last_checkpoint: Option<(u32, PathBuf)>,
+    pub preserve_checkpoints: bool,
+    pub(crate) resume_step: u32,
     pub started_at: Instant,
     pub last_progress_emit: Option<Instant>,
     pub last_perf_sample_at: Option<Instant>,
@@ -182,6 +201,7 @@ impl ActiveSession {
             preview_max_hz: preview.config.max_hz,
             preview_max_bytes: preview.config.max_bytes,
             last_preview_seq: 0,
+            telemetry: None,
         };
         Self {
             snapshot,
@@ -190,6 +210,10 @@ impl ActiveSession {
             cancel_requested: false,
             pre_pause_status: EngineStatus::Running,
             units_per_meter: 1.0,
+            pending_checkpoint: None,
+            last_checkpoint: None,
+            preserve_checkpoints: req.preserve_checkpoints,
+            resume_step: req.start_iter,
             started_at: Instant::now(),
             last_progress_emit: None,
             last_perf_sample_at: None,

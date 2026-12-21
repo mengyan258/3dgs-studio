@@ -67,6 +67,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 }) => {
   const webgpuCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebGpuSplatRenderer | null>(null);
+  const redrawLive = useRef(true);
   const hasFramedLiveRef = useRef(false);
 
   const plyContainerRef = useRef<HTMLDivElement | null>(null);
@@ -113,6 +114,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     savedCameraRef.current = null;
     if (rendererRef.current) {
       rendererRef.current.setOrientation(coordMode, flipX180);
+      redrawLive.current = true;
     }
   }, [coordMode, flipX180]);
 
@@ -120,14 +122,20 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     if (rendererRef.current) {
       rendererRef.current.adaptiveSplatSize = adaptiveSplat;
       rendererRef.current.pointRadiusPx = pointSizePx;
+      redrawLive.current = true;
     }
   }, [adaptiveSplat, pointSizePx]);
 
   // Live WebGPU Preview Renderer (active during brush-native training)
   useEffect(() => {
-    if (!showLiveWebGpu || !webgpuCanvasRef.current) return;
+    if (!showLiveWebGpu || !nativePreviewEnabled || !webgpuCanvasRef.current) return;
 
     const canvas = webgpuCanvasRef.current;
+    const resize = new ResizeObserver(() => { redrawLive.current = true; });
+    resize.observe(canvas);
+    redrawLive.current = true;
+    hasFramedLiveRef.current = false;
+    let device: GPUDevice | null = null;
     let disposed = false;
     let rafId = 0;
     let renderer: WebGpuSplatRenderer | null = null;
@@ -154,6 +162,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     };
     const onPointerMove = (e: PointerEvent) => {
       if (!renderer || dragMode === "none") return;
+      redrawLive.current = true;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
       lastX = e.clientX;
@@ -172,6 +181,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       e.preventDefault();
       if (!renderer) return;
       const factor = 1 + e.deltaY * 0.0012;
+      redrawLive.current = true;
       renderer.camera.radius = Math.max(
         0.15,
         Math.min(200, renderer.camera.radius * factor)
@@ -201,7 +211,11 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 
     initDevice
       .then((gpuDevice) => {
-        if (disposed) return;
+        if (disposed) {
+          gpuDevice.destroy();
+          return;
+        }
+        device = gpuDevice;
         renderer = new WebGpuSplatRenderer(gpuDevice, canvas);
         renderer.setOrientation(coordMode, flipX180);
         renderer.adaptiveSplatSize = adaptiveSplat;
@@ -220,6 +234,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           const frame = await nativeTrainer.fetchNextPreviewFrame();
           if (!disposed && renderer && frame) {
             renderer.bindCpuPreviewFrame(frame);
+            redrawLive.current = true;
           }
           if (!disposed) {
             previewTimerId = window.setTimeout(() => {
@@ -248,10 +263,14 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             if (pressedKeys.has("KeyQ") || pressedKeys.has("KeyC")) up -= speed;
             if (fwd !== 0 || right !== 0 || up !== 0) {
               renderer.moveWalkthrough(fwd, right, up);
+              redrawLive.current = true;
             }
           }
 
-          renderer.render();
+          if (redrawLive.current) {
+            renderer.render();
+            redrawLive.current = false;
+          }
           rafId = requestAnimationFrame(loop);
         };
 
@@ -265,6 +284,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 
     return () => {
       disposed = true;
+      resize.disconnect();
       cancelAnimationFrame(rafId);
       if (previewTimerId !== null) {
         window.clearTimeout(previewTimerId);
@@ -281,14 +301,16 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         rendererRef.current.dispose();
         rendererRef.current = null;
       }
+      device?.destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showLiveWebGpu]);
+  }, [showLiveWebGpu, nativePreviewEnabled]);
 
   // Update sparse reference in live WebGPU renderer if it arrives late
   useEffect(() => {
     if (showLiveWebGpu && rendererRef.current && colmapSnapshot) {
       rendererRef.current.setSparseSnapshot(colmapSnapshot);
+      redrawLive.current = true;
       if (!hasFramedLiveRef.current) {
         rendererRef.current.frameSparse(colmapSnapshot);
         hasFramedLiveRef.current = true;
@@ -475,6 +497,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   const handleResetView = () => {
     if (showLiveWebGpu && rendererRef.current) {
       rendererRef.current.frameSparse(colmapSnapshot);
+      redrawLive.current = true;
       return;
     }
     savedCameraRef.current = null;
@@ -487,7 +510,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         <canvas
           ref={webgpuCanvasRef}
           className="colmap-canvas-host"
-          style={{ width: "100%", height: "100%", display: "block", outline: "none" }}
+          style={{ width: "100%", height: "100%", display: nativePreviewEnabled ? "block" : "none", outline: "none" }}
           tabIndex={0}
         />
       ) : (
@@ -579,7 +602,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             <button
               className={`mini-btn ${nativePreviewEnabled ? "active-pill" : ""}`}
               onClick={() => setNativePreviewEnabled((v) => !v)}
-              title="开启或关闭原生训练限频二进制预览读回（关闭可获得零读回基准吞吐）"
+              title="关闭预览可停止读取模型并释放预览渲染资源，训练继续运行"
             >
               {nativePreviewEnabled ? "预览开启" : "预览已关"}
             </button>
@@ -638,6 +661,11 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       </div>
 
       {/* WebGPU unsupported warning */}
+      {showLiveWebGpu && !nativePreviewEnabled && (
+        <div className="colmap-empty-overlay" style={{ pointerEvents: "none" }}>
+          <p>实时预览已关闭，训练进度仍会更新。</p>
+        </div>
+      )}
       {webGpuSupport && !webGpuSupport.supported && (
         <div className="colmap-empty-overlay" style={{ pointerEvents: "none" }}>
           <div className="warning-box" style={{ maxWidth: 520, pointerEvents: "auto" }}>

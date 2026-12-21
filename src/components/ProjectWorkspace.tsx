@@ -1,3 +1,5 @@
+import { TrainingSettings } from "../largeScene/TrainingSettings";
+import { useLargeSceneTraining } from "../largeScene/useLargeSceneTraining";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
@@ -74,6 +76,9 @@ const ColmapViewport = lazy(() =>
 );
 const TrainLiveViewport = lazy(() =>
   import("./TrainLiveViewport").then((m) => ({ default: m.TrainLiveViewport }))
+);
+const LargeScenePreviewViewport = lazy(() =>
+  import("./LargeScenePreviewViewport").then((m) => ({ default: m.LargeScenePreviewViewport }))
 );
 
 interface ProjectWorkspaceProps {
@@ -251,9 +256,22 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [shDegree, setShDegree] = useState(3);
   const [evalEvery, setEvalEvery] = useState(1000);
   const [evalSplitEvery, setEvalSplitEvery] = useState(10);
-  const [maxResolution, setMaxResolution] = useState(1920);
-  const [maxSplats, setMaxSplats] = useState(0);
+  const [newResolution, setNewResolution] = useState(1920);
+  const [newSplatLimit, setNewSplatLimit] = useState<number | null>(null);
+  const [resumeResolution, setResumeResolution] = useState(1920);
+  const [resumeSplatLimit, setResumeSplatLimit] = useState(0);
+  const vramMb = aiEnv?.gpu.vramTotalMb;
+  const suggestedLimit = vramMb && vramMb <= 8192 ? 1_500_000 : 0;
   const [extraArgs, setExtraArgs] = useState("");
+  const [trainMode, setTrainMode] = useState<"normal" | "large-scene">("normal");
+
+  const lsTraining = useLargeSceneTraining({ project, trainGeoRunId, trainUseMasks, trainMaskSetId, vramMb, onSystemLog });
+  const {
+    lsAnalysis, lsTrialReport, lsQueueSnapshot, lsParentRuns,
+    lsQueueBusy, lsAnalyzing, lsRunningTrial, isLsAnalysisStale,
+    handleLsAnalyze, handleLsCancelPreview, handleLsSelectParentRun, handleLsPauseQueue,
+    handleLsResumePausedQueue, handleLsStopAndSaveQueue, handleLsResumeUnfinishedQueue, refreshLsParentRuns,
+  } = lsTraining;
   const [trainingCheckpoints, setTrainingCheckpoints] = useState<TrainingCheckpoint[]>([]);
   const [continueTraining, setContinueTraining] = useState(false);
   const [selectedOutcomePaths, setSelectedOutcomePaths] = useState<string[]>([]);
@@ -267,11 +285,22 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const resumeCheckpoint = continueTraining
     ? trainingVersions.find((checkpoint) => checkpoint.runId === resumeRunId)
     : undefined;
+  const maxResolution = resumeCheckpoint ? resumeResolution : newResolution;
+  const maxSplats = resumeCheckpoint ? resumeSplatLimit : newSplatLimit ?? suggestedLimit;
+  const failedCheckpoint = lastProcessStatus?.stage === "train" &&
+    lastProcessStatus.status === "failed" && lastProcessStatus.projectDir === project.summary.projectDir
+    ? trainingVersions.find((checkpoint) => checkpoint.versionId === lastProcessStatus.runId)
+    : undefined;
 
   const selectResumeVersion = (checkpoint: TrainingCheckpoint) => {
+    setContinueTraining(true);
     setResumeRunId(checkpoint.runId);
-    setMaxIterations(Math.max(checkpoint.totalIterations, checkpoint.iteration + 5000));
-    setMaxSplats(0);
+    setMaxIterations(checkpoint.totalIterations > checkpoint.iteration
+      ? checkpoint.totalIterations : checkpoint.iteration + 5000);
+    setResumeResolution(checkpoint.gpuMemoryError
+      ? Math.min(1280, checkpoint.maxResolution) : checkpoint.maxResolution);
+    setResumeSplatLimit(checkpoint.gpuMemoryError ? checkpoint.splatCount
+      : checkpoint.maxSplats || (suggestedLimit ? Math.max(suggestedLimit, checkpoint.splatCount) : 0));
   };
 
   useEffect(() => {
@@ -978,6 +1007,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           ? { runId: resumeCheckpoint.runId, fileName: resumeCheckpoint.fileName }
           : null,
         resumeMaxSplats: resumeCheckpoint ? maxSplats : null,
+        resumeMaxResolution: resumeCheckpoint ? maxResolution : null,
       });
     } catch (err) {
       const msg = String(err);
@@ -2190,17 +2220,55 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
               ) : (
                 <section className="config-card">
                   <div className="field-row">
-                    <h3>3DGS 训练 (原版 Brush)</h3>
-                    {resumeCheckpoint && <span className="tag-ok">{resumeCheckpoint.versionName}</span>}
+                    <h3>3DGS 训练</h3>
+                    {resumeCheckpoint && trainMode === "normal" && (
+                      <span className="tag-ok">{resumeCheckpoint.versionName}</span>
+                    )}
                   </div>
-                  <p className="hub-desc">
-                    {resumeCheckpoint
-                      ? "继续使用原训练的图片、Mask 和参数，训练结果写回同一模型版本。"
-                      : <>启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。</>}
-                  </p>
+
+                  {/* Mode Switcher: Ordinary vs Large-Scene */}
+                  <div className="ls-mode-switch">
+                    <button
+                      type="button"
+                      className={`ls-mode-btn ${trainMode === "normal" ? "active" : ""}`}
+                      disabled={lsRunningTrial}
+                      onClick={() => setTrainMode("normal")}
+                    >
+                      普通训练
+                    </button>
+                    <button
+                      type="button"
+                      className={`ls-mode-btn ${trainMode === "large-scene" ? "active" : ""}`}
+                      disabled={!!runningStage || liveBrushState.isTraining}
+                      onClick={() => setTrainMode("large-scene")}
+                    >
+                      大场景分块 (LS)
+                    </button>
+                  </div>
+
+                  {trainMode === "large-scene" ? (
+                    <TrainingSettings
+                      project={project}
+                      settings={lsTraining}
+                      {...{ trainGeoRunId, trainUseMasks, trainMaskSetId, setTrainGeoRunId, setTrainUseMasks, setTrainMaskSetId }}
+                      trainingBusy={!!runningStage || liveBrushState.isTraining}
+                      engineUnavailable={nativeEngineInfo !== null && !nativeEngineInfo.available}
+                    />
+                  ) : (
+                    <>
+                      <p className="hub-desc">
+                        {resumeCheckpoint
+                          ? "继续使用原训练的图片和 Mask，训练结果写回同一模型版本。"
+                          : <>启动训练前将把选定几何与 Mask 冻结复制到 <code>models/version/input-dataset/</code>，训练中途切换版本不影响当前任务。</>}
+                      </p>
 
                   <div className="field">
                     <label>训练方式</label>
+                    {failedCheckpoint && !continueTraining && !runningStage && (
+                      <button className="mini-btn" onClick={() => selectResumeVersion(failedCheckpoint)}>
+                        载入上次失败前的保存点 · 第 {failedCheckpoint.iteration.toLocaleString()} 步
+                      </button>
+                    )}
                     <select
                       value={continueTraining ? "continue" : "restart"}
                       disabled={!!runningStage || liveBrushState.isTraining}
@@ -2211,7 +2279,6 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           selectResumeVersion(trainingVersions[0]);
                         } else {
                           setMaxIterations(30000);
-                          setMaxSplats(0);
                         }
                       }}
                     >
@@ -2242,9 +2309,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     {resumeCheckpoint && (
                       <p className="hub-desc">
                         保留已有高斯模型，从第 {resumeCheckpoint.iteration.toLocaleString()} 步继续至下方“总步数”。
-                        原训练参数自动沿用，可调整下方高斯数量上限；Adam 动量和随机状态重新初始化。
+                        可调整分辨率和高斯数量上限。Adam 动量和随机状态会重新初始化。
+                        {resumeCheckpoint.gpuMemoryError && <> 上次显存不足，已将上限设为当前点数，分辨率限制在 1280 以内。</>}
                       </p>
                     )}
+                    <p className="hub-desc">非 LOD 训练在第 100 步首次自动保存，此后每 1,000 步保存一次。报错后可从最近保存点继续。</p>
                     {checkpointLoadError && <p className="hub-desc">检查点读取失败：{checkpointLoadError}</p>}
                   </div>
 
@@ -2365,7 +2434,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         type="number"
                         min={0}
                         max={3}
-                        value={shDegree}
+                        value={resumeCheckpoint?.shDegree ?? shDegree}
                         disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setShDegree(Math.max(0, Math.min(3, Number(e.target.value))))}
                       />
@@ -2382,7 +2451,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <input
                         type="number"
                         min={0}
-                        value={evalSplitEvery}
+                        value={resumeCheckpoint?.evalSplitEvery ?? evalSplitEvery}
                         disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setEvalSplitEvery(Math.max(0, Number(e.target.value)))}
                       />
@@ -2392,7 +2461,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <input
                         type="number"
                         min={100}
-                        value={evalEvery}
+                        value={resumeCheckpoint?.evalEvery ?? evalEvery}
                         disabled={Boolean(resumeCheckpoint)}
                         onChange={(e) => setEvalEvery(Math.max(100, Number(e.target.value)))}
                       />
@@ -2409,8 +2478,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       <input
                         type="number"
                         value={maxResolution}
-                        disabled={Boolean(resumeCheckpoint)}
-                        onChange={(e) => setMaxResolution(Number(e.target.value))}
+                        min={1}
+                        onChange={(e) => (resumeCheckpoint ? setResumeResolution : setNewResolution)(Number(e.target.value))}
                       />
                     </div>
                     <div className="field">
@@ -2425,9 +2494,12 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         value={maxSplats}
                         min={0}
                         step={1}
-                        onChange={(e) => setMaxSplats(Number(e.target.value))}
+                        onChange={(e) => (resumeCheckpoint ? setResumeSplatLimit : setNewSplatLimit)(Number(e.target.value))}
                       />
                       <p className="hub-desc">0 = 不限制点数，显存占用可能随增密增加。
+                        {suggestedLimit > 0 && (resumeCheckpoint?.splatCount ?? 0) <= suggestedLimit && (
+                          <> 检测到 8 GB 或更小显存，建议先试 150 万点以内。</>
+                        )}
                         {resumeCheckpoint && <> 手动上限须至少为 {resumeCheckpoint.splatCount.toLocaleString()}。续训会重新开放增密阶段。</>}
                       </p>
                     </div>
@@ -2446,6 +2518,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     disabled={
                       !!runningStage ||
                       liveBrushState.isTraining ||
+                      !Number.isInteger(maxResolution) || maxResolution < 1 ||
+                      !Number.isInteger(maxSplats) || maxSplats < 0 ||
                       (continueTraining && !resumeCheckpoint) ||
                       (!resumeCheckpoint && !project.summary.hasGeometry) ||
                       (resumeCheckpoint !== undefined && maxIterations <= resumeCheckpoint.iteration) ||
@@ -2465,6 +2539,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     >
                       ← 先前往 03 几何重建
                     </button>
+                  )}
+                    </>
                   )}
                 </section>
               )}
@@ -2493,6 +2569,37 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         lastProcessStatus?.stage === "colmap" || lastProcessStatus?.stage === "vggt"
                           ? lastProcessStatus.status
                           : null
+                      }
+                    />
+                  </Suspense>
+                ) : trainMode === "large-scene" ? (
+                  <Suspense
+                    fallback={
+                      <div className="empty-overlay">
+                        <span>正在加载大场景只读分析与试训视口...</span>
+                      </div>
+                    }
+                  >
+                    <LargeScenePreviewViewport
+                      projectDir={project.summary.projectDir}
+                      staticPort={staticPort}
+                      analysis={lsAnalysis}
+                      trialReport={lsTrialReport}
+                      queueSnapshot={lsQueueSnapshot}
+                      parentRuns={lsParentRuns}
+                      queueBusy={lsQueueBusy}
+                      isAnalyzing={lsAnalyzing}
+                      isRunningTrial={lsRunningTrial}
+                      isAnalysisStale={isLsAnalysisStale}
+                      onReanalyze={handleLsAnalyze}
+                      onCancelPreview={handleLsCancelPreview}
+                      onSelectParentRun={handleLsSelectParentRun}
+                      onPauseQueue={handleLsPauseQueue}
+                      onResumePausedQueue={handleLsResumePausedQueue}
+                      onStopAndSaveQueue={handleLsStopAndSaveQueue}
+                      onResumeUnfinishedQueue={handleLsResumeUnfinishedQueue}
+                      onRetrainPrepared={(runId) =>
+                        void refreshLsParentRuns().then(() => handleLsSelectParentRun(runId))
                       }
                     />
                   </Suspense>

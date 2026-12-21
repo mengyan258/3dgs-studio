@@ -8,8 +8,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
 
 use crate::controller::{ControlAck, PreviewFetchResult, PreviewUpdateRequest, apply_preview_patch, ensure_matching_session};
-use crate::events::{EngineError, EngineEvent, EngineStateSnapshot, EngineStatus, NativeDeviceInfo};
-use crate::export::export_splats_to_ply_atomic;
+use crate::events::{
+    EngineError, EngineEvent, EngineStateSnapshot, EngineStatus, NativeDeviceInfo,
+    SessionTelemetry, StageMemorySample,
+};
+use crate::export::{begin_export, export_splats_to_ply_atomic};
 use crate::session::{ActiveSession, TrainRequest, build_train_stream_config};
 use crate::snapshot::{PreviewConfig, PreviewSampleCache, sample_splats_for_preview};
 
@@ -70,7 +73,7 @@ struct EngineInner {
 
 /// Embeddable single-session native Brush training engine.
 ///
-/// All GPU training, stream polling, preview readbacks, and export serialization run on a
+/// All GPU training, stream polling, preview and export readbacks run on a
 /// dedicated OS thread (`brush_async::Actor`) so CubeCL's per-thread compute stream identity
 /// remains invariant across the whole run.
 #[derive(Clone)]
@@ -283,7 +286,8 @@ impl BrushEngine {
         };
 
         if let Some(n) = notify {
-            n.notify_waiters();
+            // Store a permit if resume arrives between the pause check and the await.
+            n.notify_one();
         }
         if let Some(state) = event_snap {
             (self.inner.sink)(EngineEvent::StateChanged { state });
@@ -351,11 +355,12 @@ impl BrushEngine {
         }
 
         // Wait until the actor thread confirms teardown (or timeout fallback).
+        let finished = done_notify.notified();
         let already_terminal = self
             .get_state(Some(session_id))
             .is_some_and(|s| s.status.is_terminal());
         if !already_terminal {
-            let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done_notify.notified()).await;
+            let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, finished).await;
         }
 
         if let Some(final_snap) = self.get_state(Some(session_id)) {
@@ -386,9 +391,14 @@ impl BrushEngine {
             ensure_matching_session(active_sid, &req.session_id)?;
             let active = guard.as_mut().unwrap();
 
+            if active.snapshot.status.is_terminal() || active.cancel_requested {
+                return Ok(active.preview.config.clone());
+            }
             apply_preview_patch(&mut active.preview.config, req);
             if !active.preview.config.enabled {
                 active.preview.latest_frame = None;
+            } else if active.snapshot.status == EngineStatus::Paused {
+                active.control_notify.notify_one();
             }
             active.sync_preview_fields_to_snapshot();
             active.next_seq_string();
@@ -440,14 +450,9 @@ async fn supervise_session(
         } else {
             error.to_string()
         };
-        let is_oom = message.to_ascii_lowercase().contains("out of device memory")
-            || message.contains("OutOfMemory");
-        let (stage, message) = if is_oom {
-            ("gpu_memory", format!("GPU 显存不足，训练已停止。原检查点保留，可降低续训高斯上限或关闭预览后继续。\n{message}"))
-        } else {
-            ("training_panic", format!("原生训练任务异常退出: {message}"))
-        };
-        finish_with_error(inner, sid, stage, message);
+        // A worker may still be encoding the last good model. Do not touch failed GPU tensors.
+        finish_checkpoint(inner, sid, true).await;
+        finish_with_error(inner, sid, "training_panic", format!("原生训练任务异常退出: {message}"));
         // All session tensors have unwound. Return unused cached pages so a
         // subsequent checkpoint restart does not inherit this run's memory peak.
         let device = inner.device.lock().unwrap().as_ref().map(|(device, _)| device.clone());
@@ -465,11 +470,72 @@ async fn ensure_actor_device(
     }
 
     let info = probe_native_device().await?;
-    let device = burn_init_setup().await;
+    // CubeCL registers its default GPU service once per process, across engine instances.
+    static DEVICE: tokio::sync::OnceCell<ProcessDevice> = tokio::sync::OnceCell::const_new();
+    let device = DEVICE.get_or_init(burn_init_setup).await.clone();
     let mut guard = inner.device.lock().unwrap();
     let pair = (device, info);
     *guard = Some(pair.clone());
     Ok(pair)
+}
+
+// Offset from the default 200-step refinement and 1000-step evaluation.
+fn checkpoint_due(step: u32, total: u32) -> bool {
+    step < total && step % 1000 == 100
+}
+
+fn checkpoint_due_with_interval(step: u32, total: u32, interval: Option<u32>) -> bool {
+    match interval {
+        Some(every) if every > 0 => step > 0 && step < total && step % every == 0,
+        _ => checkpoint_due(step, total),
+    }
+}
+
+async fn finish_checkpoint(inner: &Arc<EngineInner>, sid: &str, wait: bool) {
+    let (step, path, job) = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) else {
+            return;
+        };
+        let Some((_, _, job)) = &active.pending_checkpoint else { return };
+        if !wait && !job.is_finished() {
+            return;
+        }
+        active.pending_checkpoint.take().unwrap()
+    };
+    let result = job.await.unwrap_or_else(|err| Err(EngineError::ExportFailed(err.to_string())));
+    match result {
+        Ok(meta) => {
+            let (previous, preserve, event_seq) = {
+                let mut guard = inner.active.lock().unwrap();
+                let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) else {
+                    return;
+                };
+                let preserve = active.preserve_checkpoints;
+                let prev = active.last_checkpoint.replace((step, path.clone()));
+                let seq = active.next_seq_string();
+                (prev, preserve, seq)
+            };
+            (inner.sink)(EngineEvent::CheckpointSaved {
+                session_id: sid.to_string(),
+                event_seq,
+                step,
+                path: path.to_string_lossy().to_string(),
+                file_size_bytes: meta.file_size_bytes,
+                num_splats: meta.num_splats,
+                sh_degree: meta.sh_degree,
+            });
+            // Only retire this session's previous autosave automatically when host did not opt into preserving checkpoints.
+            if !preserve
+                && let Some((_, previous)) = previous
+                && let Err(err) = tokio::fs::remove_file(previous).await
+            {
+                emit_log(inner, sid, "stderr", &format!("清理旧自动保存失败: {err}"));
+            }
+            emit_log(inner, sid, "system", &format!("[Studio] 已自动保存第 {step} 步，可从此处继续训练"));
+        }
+        Err(err) => emit_log(inner, sid, "stderr", &format!("第 {step} 步自动保存失败: {err}")),
+    }
 }
 
 async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
@@ -487,6 +553,11 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         finish_cancelled(&inner, &sid, "取消生效：设备初始化前终止");
         return;
     }
+
+    // Capture CubeCL baseline memory and initialize session telemetry.
+    let session_start = Instant::now();
+    let mut telemetry = TelemetryTracker::new(req.sample_memory_every);
+    telemetry.record_baseline(&device);
 
     // Enter Loading state with device metadata attached.
     {
@@ -567,6 +638,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
     let mut done_training = false;
     let mut stream_err: Option<String> = None;
     let mut cancelled = false;
+    let mut checkpoint_total = None;
 
     loop {
         if is_cancel_requested(&inner, &sid) {
@@ -575,7 +647,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         }
 
         if is_pause_requested(&inner, &sid) {
-            let notify = enter_paused_state(&inner, &sid);
+            let Some(notify) = enter_paused_state(&inner, &sid) else { continue };
             // Generate one fresh snapshot at pause boundary if preview is enabled.
             update_preview_if_due(&inner, &sid, &process, &mut preview_cache, true).await;
             loop {
@@ -586,10 +658,9 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                 if !is_pause_requested(&inner, &sid) {
                     break;
                 }
-                if let Some(ref n) = notify {
-                    n.notified().await;
-                } else {
-                    break;
+                notify.notified().await;
+                if is_pause_requested(&inner, &sid) {
+                    update_preview_if_due(&inner, &sid, &process, &mut preview_cache, true).await;
                 }
             }
             if cancelled {
@@ -608,12 +679,54 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
 
         match item {
             Ok(msg) => {
-                let is_done = handle_process_message(&inner, &sid, msg);
+                if let ProcessMessage::TrainMessage(TrainMessage::TrainConfig { config }) = &msg {
+                    checkpoint_total = (config.train_config.lod_levels == 0)
+                        .then_some(config.train_config.total_train_iters);
+                }
+                let save_step = match &msg {
+                    ProcessMessage::TrainMessage(TrainMessage::TrainStep { iter, .. })
+                        if checkpoint_total.is_some_and(|total| {
+                            checkpoint_due_with_interval(*iter, total, req.checkpoint_interval)
+                        }) =>
+                    {
+                        Some(*iter)
+                    }
+                    _ => None,
+                };
+                let is_done = handle_process_message_with_telemetry(
+                    &inner,
+                    &sid,
+                    msg,
+                    &device,
+                    &mut telemetry,
+                    session_start,
+                );
                 if is_done {
                     done_training = true;
                     break;
                 }
-                update_preview_if_due(&inner, &sid, &process, &mut preview_cache, false).await;
+                finish_checkpoint(&inner, &sid, false).await;
+                if let Some(step) = save_step
+                    && step == process.splat_view.completed_step()
+                    && let Some(splats) = process.splat_view.latest()
+                {
+                    let (units, up_axis) = {
+                        let guard = inner.active.lock().unwrap();
+                        let active = guard.as_ref().unwrap();
+                        if active.pending_checkpoint.is_some() { continue; }
+                        (active.units_per_meter, active.snapshot.metrics.up_axis)
+                    };
+                    let path = req.checkpoint_dir.join(format!("export_{step}.ply"));
+                    match begin_export(splats, up_axis, units, &path).await {
+                        Ok(job) => {
+                            inner.active.lock().unwrap().as_mut().unwrap().pending_checkpoint =
+                                Some((step, path, job));
+                        }
+                        Err(err) => emit_log(&inner, &sid, "stderr", &format!("第 {step} 步自动保存失败: {err}")),
+                    }
+                } else {
+                    update_preview_if_due(&inner, &sid, &process, &mut preview_cache, false).await;
+                }
             }
             Err(err) => {
                 stream_err = Some(format!("{err:#}"));
@@ -622,6 +735,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         }
     }
 
+    finish_checkpoint(&inner, &sid, true).await;
     if let Some(cfg_err) = config_error.lock().unwrap().take() {
         drop(process);
         preview_cache.clear();
@@ -632,8 +746,11 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
 
     if cancelled || is_cancel_requested(&inner, &sid) {
         let step = process.splat_view.completed_step();
+        let model = process.splat_view.latest();
+        drop(process);
+        preview_cache.clear();
+        device.memory_cleanup();
         let saved = if step > req.start_iter {
-            let model = process.splat_view.latest();
             let (units, up_axis) = {
                 let guard = inner.active.lock().unwrap();
                 let active = guard.as_ref().unwrap();
@@ -644,19 +761,29 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                     let file = req.checkpoint_dir.join(format!("export_{step}.ply"));
                     export_splats_to_ply_atomic(splats, up_axis, units, &file)
                         .await
-                        .map(|_| Some(file))
+                        .map(|meta| Some((file, meta)))
                 }
                 None => Err(EngineError::ExportFailed("当前训练模型不可用".into())),
             }
         } else {
             Ok(None)
         };
-        drop(process);
-        preview_cache.clear();
         device.memory_cleanup();
         match saved {
-            Ok(Some(saved)) => {
-                if let Ok(entries) = std::fs::read_dir(&req.checkpoint_dir) {
+            Ok(Some((saved, meta))) => {
+                if req.preserve_checkpoints {
+                    if let Some(event_seq) = next_seq(&inner, &sid) {
+                        (inner.sink)(EngineEvent::CheckpointSaved {
+                            session_id: sid.clone(),
+                            event_seq,
+                            step,
+                            path: saved.to_string_lossy().to_string(),
+                            file_size_bytes: meta.file_size_bytes,
+                            num_splats: meta.num_splats,
+                            sh_degree: meta.sh_degree,
+                        });
+                    }
+                } else if let Ok(entries) = std::fs::read_dir(&req.checkpoint_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
                         let is_checkpoint = entry.file_name().to_str().is_some_and(|name| {
@@ -673,6 +800,8 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                 }
                 if let Some(active) = inner.active.lock().unwrap().as_mut() {
                     active.snapshot.metrics.iter = step;
+                    active.snapshot.metrics.splat_count = meta.num_splats;
+                    active.snapshot.metrics.sh_degree = meta.sh_degree;
                     active.snapshot.metrics.percent =
                         f64::from(step) / f64::from(active.snapshot.metrics.total_iters.max(1)) * 100.0;
                 }
@@ -722,6 +851,61 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
         return;
     };
 
+    // Optional standalone evaluation pass (used by LS trials with eval_split_every = None).
+    if let Some(eval_dir) = req.eval_dataset_dir.as_ref() {
+        emit_log(
+            &inner,
+            &sid,
+            "system",
+            &format!("[brush-native] 正在使用独立验证集评估 ({})", eval_dir.display()),
+        );
+        let eval_start = Instant::now();
+        match evaluate_standalone_dataset(&device, splats.clone(), eval_dir, req.max_resolution).await {
+            Ok(Some((views_count, avg_psnr, avg_ssim))) => {
+                let eval_ms = eval_start.elapsed().as_millis() as u64;
+                telemetry.record_eval(eval_ms, views_count, avg_psnr, avg_ssim, splats.num_splats(), &device, session_start);
+                let seq = {
+                    let mut guard = inner.active.lock().unwrap();
+                    if let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) {
+                        active.snapshot.metrics.last_psnr = Some(avg_psnr);
+                        active.snapshot.metrics.last_ssim = Some(avg_ssim);
+                        Some(active.next_seq_string())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(event_seq) = seq {
+                    let iter_now = inner.get_iter(&sid);
+                    (inner.sink)(EngineEvent::Eval {
+                        session_id: sid.clone(),
+                        event_seq,
+                        iter: iter_now,
+                        avg_psnr,
+                        avg_ssim,
+                    });
+                    emit_log(
+                        &inner,
+                        &sid,
+                        "stdout",
+                        &format!("[brush-native Standalone Eval] {views_count} views, PSNR={avg_psnr:.2} dB, SSIM={avg_ssim:.3}, {eval_ms} ms"),
+                    );
+                }
+            }
+            Ok(None) => {
+                let eval_ms = eval_start.elapsed().as_millis() as u64;
+                telemetry.eval_ms = eval_ms;
+            }
+            Err(err) => {
+                emit_log(
+                    &inner,
+                    &sid,
+                    "stderr",
+                    &format!("[brush-native] 独立验证集评估失败: {err}"),
+                );
+            }
+        }
+    }
+
     let (units_per_meter, up_axis) = {
         let mut guard = inner.active.lock().unwrap();
         let Some(active) = guard.as_mut() else {
@@ -749,7 +933,18 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
 
     match export_splats_to_ply_atomic(splats, up_axis, units_per_meter, &req.output_ply_path).await {
         Ok(meta) => {
+            telemetry.record_export(
+                meta.gpu_readback_ms,
+                meta.cpu_encode_write_ms,
+                meta.num_splats,
+                &device,
+                session_start,
+            );
+            let cleanup_start = Instant::now();
             device.memory_cleanup();
+            let cleanup_ms = cleanup_start.elapsed().as_millis() as u64;
+            telemetry.record_cleanup(cleanup_ms, meta.num_splats, &device, session_start);
+            let built_telemetry = telemetry.finalize();
             let done_notify = {
                 let mut guard = inner.active.lock().unwrap();
                 let Some(active) = guard.as_mut() else {
@@ -771,6 +966,7 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                 active.snapshot.metrics.sh_degree = meta.sh_degree;
                 active.snapshot.metrics.percent = 100.0;
                 active.snapshot.metrics.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+                active.snapshot.telemetry = Some(built_telemetry);
                 active.next_seq_string();
                 let snap = active.snapshot.clone();
                 let dn = active.done_notify.clone();
@@ -785,6 +981,379 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
             finish_with_error(&inner, &sid, "export", err.to_string());
         }
     }
+}
+
+impl EngineInner {
+    fn get_iter(&self, sid: &str) -> u32 {
+        let guard = self.active.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|a| a.snapshot.session_id == sid)
+            .map_or(0, |a| a.snapshot.metrics.iter)
+    }
+}
+
+struct TelemetryTracker {
+    sample_memory_every: Option<u32>,
+    cold_start_ms: u64,
+    prev_total_train_elapsed_ms: f64,
+    normal_step_durations_ms: Vec<f64>,
+    last_refine_iter: Option<u32>,
+    refine_rounds: u32,
+    refine_total_ms: u64,
+    initial_splat_count: u32,
+    current_splat_count: u32,
+    peak_splat_count: u32,
+    eval_ms: u64,
+    eval_views_evaluated: u32,
+    eval_psnr: Option<f32>,
+    eval_ssim: Option<f32>,
+    gpu_readback_ms: u64,
+    cpu_encode_write_ms: u64,
+    cleanup_ms: u64,
+    longest_stall_ms: Option<f64>,
+    longest_stall_stage: Option<String>,
+    cubecl_baseline_in_use_bytes: Option<u64>,
+    cubecl_baseline_reserved_bytes: Option<u64>,
+    cubecl_peak_in_use_bytes: Option<u64>,
+    cubecl_peak_reserved_bytes: Option<u64>,
+    cubecl_peak_stage: Option<String>,
+    cubecl_post_cleanup_in_use_bytes: Option<u64>,
+    cubecl_post_cleanup_reserved_bytes: Option<u64>,
+    stage_samples: Vec<StageMemorySample>,
+}
+
+impl TelemetryTracker {
+    fn new(sample_memory_every: Option<u32>) -> Self {
+        Self {
+            sample_memory_every,
+            cold_start_ms: 0,
+            prev_total_train_elapsed_ms: 0.0,
+            normal_step_durations_ms: Vec::new(),
+            last_refine_iter: None,
+            refine_rounds: 0,
+            refine_total_ms: 0,
+            initial_splat_count: 0,
+            current_splat_count: 0,
+            peak_splat_count: 0,
+            eval_ms: 0,
+            eval_views_evaluated: 0,
+            eval_psnr: None,
+            eval_ssim: None,
+            gpu_readback_ms: 0,
+            cpu_encode_write_ms: 0,
+            cleanup_ms: 0,
+            longest_stall_ms: None,
+            longest_stall_stage: None,
+            cubecl_baseline_in_use_bytes: None,
+            cubecl_baseline_reserved_bytes: None,
+            cubecl_peak_in_use_bytes: None,
+            cubecl_peak_reserved_bytes: None,
+            cubecl_peak_stage: None,
+            cubecl_post_cleanup_in_use_bytes: None,
+            cubecl_post_cleanup_reserved_bytes: None,
+            stage_samples: Vec::new(),
+        }
+    }
+
+    fn query_cubecl_memory(device: &ProcessDevice) -> Option<(u64, u64)> {
+        device
+            .measure_memory()
+            .map(|r| (r.usage.bytes_in_use as u64, r.usage.bytes_reserved as u64))
+    }
+
+    fn record_stall(&mut self, stage: &str, duration_ms: f64) {
+        if self.longest_stall_ms.is_none_or(|cur| duration_ms > cur) {
+            self.longest_stall_ms = Some(duration_ms);
+            self.longest_stall_stage = Some(stage.to_string());
+        }
+    }
+
+    fn push_memory_sample(
+        &mut self,
+        stage: &str,
+        elapsed_ms: u64,
+        splat_count: u32,
+        device: &ProcessDevice,
+    ) {
+        let mem = Self::query_cubecl_memory(device);
+        if let Some((in_use, reserved)) = mem {
+            if self.cubecl_peak_reserved_bytes.is_none_or(|p| reserved > p) {
+                self.cubecl_peak_reserved_bytes = Some(reserved);
+                self.cubecl_peak_stage = Some(stage.to_string());
+            }
+            if self.cubecl_peak_in_use_bytes.is_none_or(|p| in_use > p) {
+                self.cubecl_peak_in_use_bytes = Some(in_use);
+            }
+        }
+        self.stage_samples.push(StageMemorySample {
+            stage: stage.to_string(),
+            elapsed_ms,
+            splat_count,
+            cubecl_in_use_bytes: mem.map(|m| m.0),
+            cubecl_reserved_bytes: mem.map(|m| m.1),
+        });
+    }
+
+    fn record_baseline(&mut self, device: &ProcessDevice) {
+        if let Some((in_use, reserved)) = Self::query_cubecl_memory(device) {
+            self.cubecl_baseline_in_use_bytes = Some(in_use);
+            self.cubecl_baseline_reserved_bytes = Some(reserved);
+        }
+    }
+
+    fn record_cold_start(&mut self, elapsed_ms: u64, splat_count: u32, device: &ProcessDevice) {
+        self.cold_start_ms = elapsed_ms;
+        self.initial_splat_count = splat_count;
+        self.current_splat_count = splat_count;
+        self.peak_splat_count = self.peak_splat_count.max(splat_count);
+        self.record_stall("cold_start", elapsed_ms as f64);
+        if self.sample_memory_every.is_some() {
+            self.push_memory_sample("cold_start", elapsed_ms, splat_count, device);
+        }
+    }
+
+    fn record_eval(
+        &mut self,
+        eval_ms: u64,
+        views: u32,
+        psnr: f32,
+        ssim: f32,
+        splat_count: u32,
+        device: &ProcessDevice,
+        session_start: Instant,
+    ) {
+        self.eval_ms = self.eval_ms.saturating_add(eval_ms);
+        self.eval_views_evaluated = views;
+        self.eval_psnr = Some(psnr);
+        self.eval_ssim = Some(ssim);
+        self.record_stall("eval", eval_ms as f64);
+        if self.sample_memory_every.is_some() {
+            self.push_memory_sample(
+                "eval",
+                session_start.elapsed().as_millis() as u64,
+                splat_count,
+                device,
+            );
+        }
+    }
+
+    fn record_export(
+        &mut self,
+        gpu_readback_ms: u64,
+        cpu_encode_write_ms: u64,
+        splat_count: u32,
+        device: &ProcessDevice,
+        session_start: Instant,
+    ) {
+        self.gpu_readback_ms = gpu_readback_ms;
+        self.cpu_encode_write_ms = cpu_encode_write_ms;
+        self.record_stall("gpu_readback", gpu_readback_ms as f64);
+        self.record_stall("cpu_encode_write", cpu_encode_write_ms as f64);
+        if self.sample_memory_every.is_some() {
+            self.push_memory_sample(
+                "export",
+                session_start.elapsed().as_millis() as u64,
+                splat_count,
+                device,
+            );
+        }
+    }
+
+    fn record_cleanup(
+        &mut self,
+        cleanup_ms: u64,
+        splat_count: u32,
+        device: &ProcessDevice,
+        session_start: Instant,
+    ) {
+        self.cleanup_ms = cleanup_ms;
+        if let Some((in_use, reserved)) = Self::query_cubecl_memory(device) {
+            self.cubecl_post_cleanup_in_use_bytes = Some(in_use);
+            self.cubecl_post_cleanup_reserved_bytes = Some(reserved);
+            if self.sample_memory_every.is_some() {
+                self.stage_samples.push(StageMemorySample {
+                    stage: "cleanup".to_string(),
+                    elapsed_ms: session_start.elapsed().as_millis() as u64,
+                    splat_count,
+                    cubecl_in_use_bytes: Some(in_use),
+                    cubecl_reserved_bytes: Some(reserved),
+                });
+            }
+        }
+    }
+
+    fn finalize(mut self) -> SessionTelemetry {
+        self.normal_step_durations_ms.sort_by(f64::total_cmp);
+        let normal_step_count = self.normal_step_durations_ms.len() as u64;
+        let percentile = |vals: &[f64], q: f64| -> Option<f64> {
+            if vals.is_empty() {
+                return None;
+            }
+            let idx = (((vals.len() - 1) as f64) * q).round() as usize;
+            Some(vals[idx.min(vals.len() - 1)])
+        };
+        SessionTelemetry {
+            cold_start_ms: self.cold_start_ms,
+            normal_step_count,
+            normal_step_p50_ms: percentile(&self.normal_step_durations_ms, 0.50),
+            normal_step_p95_ms: percentile(&self.normal_step_durations_ms, 0.95),
+            longest_stall_ms: self.longest_stall_ms,
+            longest_stall_stage: self.longest_stall_stage,
+            refine_rounds: self.refine_rounds,
+            refine_total_ms: self.refine_total_ms,
+            initial_splat_count: self.initial_splat_count,
+            peak_splat_count: self.peak_splat_count,
+            eval_ms: self.eval_ms,
+            eval_views_evaluated: self.eval_views_evaluated,
+            eval_psnr: self.eval_psnr,
+            eval_ssim: self.eval_ssim,
+            gpu_readback_ms: self.gpu_readback_ms,
+            cpu_encode_write_ms: self.cpu_encode_write_ms,
+            cleanup_ms: self.cleanup_ms,
+            cubecl_baseline_in_use_bytes: self.cubecl_baseline_in_use_bytes,
+            cubecl_baseline_reserved_bytes: self.cubecl_baseline_reserved_bytes,
+            cubecl_peak_in_use_bytes: self.cubecl_peak_in_use_bytes,
+            cubecl_peak_reserved_bytes: self.cubecl_peak_reserved_bytes,
+            cubecl_peak_stage: self.cubecl_peak_stage,
+            cubecl_post_cleanup_in_use_bytes: self.cubecl_post_cleanup_in_use_bytes,
+            cubecl_post_cleanup_reserved_bytes: self.cubecl_post_cleanup_reserved_bytes,
+            stage_samples: self.stage_samples,
+        }
+    }
+}
+
+async fn evaluate_standalone_dataset(
+    device: &ProcessDevice,
+    splats: brush_render::gaussian_splats::Splats,
+    eval_dir: &std::path::Path,
+    max_resolution: u32,
+) -> Result<Option<(u32, f32, f32)>, String> {
+    let vfs = DataSource::Path(eval_dir.to_string_lossy().into_owned())
+        .into_vfs()
+        .await
+        .map_err(|e| format!("打开验证集 VFS 失败: {e}"))?;
+    let load_cfg = brush_dataset::config::LoadDatasetConfig {
+        max_frames: None,
+        max_resolution,
+        eval_split_every: None,
+        subsample_frames: None,
+        subsample_points: None,
+        alpha_mode: None,
+        invert_masks: false,
+        units_per_meter: 1.0,
+        max_scene_batch_cache_size: 256 * 1024 * 1024,
+    };
+    let loaded = brush_dataset::load_dataset(vfs, &load_cfg)
+        .await
+        .map_err(|e| format!("加载验证集失败: {e}"))?;
+    let views = loaded.dataset.train.views;
+    if views.is_empty() {
+        return Ok(None);
+    }
+
+    let mut psnr_sum = 0.0f32;
+    let mut ssim_sum = 0.0f32;
+    let mut count = 0u32;
+    for view in views.iter() {
+        brush_async::yield_now().await;
+        let eval_img = view
+            .image
+            .load()
+            .await
+            .map_err(|e| format!("读取验证图像失败: {e}"))?;
+        let sample = brush_train::eval::eval_stats(
+            splats.clone(),
+            &view.camera,
+            eval_img,
+            view.image.alpha_mode(),
+            device,
+        )
+        .await
+        .map_err(|e| format!("执行验证评估失败: {e}"))?;
+        let p = sample
+            .psnr
+            .clone()
+            .into_scalar_async::<f32>()
+            .await
+            .map_err(|e| format!("读取 PSNR 标量失败: {e}"))?;
+        let s = sample
+            .ssim
+            .clone()
+            .into_scalar_async::<f32>()
+            .await
+            .map_err(|e| format!("读取 SSIM 标量失败: {e}"))?;
+        psnr_sum += p;
+        ssim_sum += s;
+        count += 1;
+    }
+
+    Ok(Some((count, psnr_sum / count as f32, ssim_sum / count as f32)))
+}
+
+fn handle_process_message_with_telemetry(
+    inner: &Arc<EngineInner>,
+    sid: &str,
+    msg: ProcessMessage,
+    device: &ProcessDevice,
+    telemetry: &mut TelemetryTracker,
+    session_start: Instant,
+) -> bool {
+    match &msg {
+        ProcessMessage::SplatsUpdated { num_splats, .. } => {
+            telemetry.current_splat_count = *num_splats;
+            telemetry.peak_splat_count = telemetry.peak_splat_count.max(*num_splats);
+        }
+        ProcessMessage::DoneLoading => {
+            let elapsed_ms = session_start.elapsed().as_millis() as u64;
+            let splats_now = telemetry.current_splat_count;
+            telemetry.record_cold_start(elapsed_ms, splats_now, device);
+        }
+        ProcessMessage::TrainMessage(TrainMessage::RefineStep { cur_splat_count, iter }) => {
+            telemetry.last_refine_iter = Some(*iter);
+            telemetry.refine_rounds = telemetry.refine_rounds.saturating_add(1);
+            telemetry.current_splat_count = *cur_splat_count;
+            telemetry.peak_splat_count = telemetry.peak_splat_count.max(*cur_splat_count);
+            if telemetry.sample_memory_every.is_some() {
+                telemetry.push_memory_sample(
+                    "refine",
+                    session_start.elapsed().as_millis() as u64,
+                    *cur_splat_count,
+                    device,
+                );
+            }
+        }
+        ProcessMessage::TrainMessage(TrainMessage::TrainStep { iter, total_elapsed, .. }) => {
+            let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+            let delta_ms = (total_ms - telemetry.prev_total_train_elapsed_ms).max(0.0);
+            telemetry.prev_total_train_elapsed_ms = total_ms;
+            if telemetry.last_refine_iter == Some(iter.saturating_sub(1)) {
+                telemetry.refine_total_ms = telemetry.refine_total_ms.saturating_add(delta_ms.round() as u64);
+                telemetry.record_stall("refine", delta_ms);
+            } else {
+                telemetry.normal_step_durations_ms.push(delta_ms);
+                telemetry.record_stall("normal_step", delta_ms);
+            }
+            if let Some(every) = telemetry.sample_memory_every
+                && every > 0
+                && iter % every == 0
+            {
+                let sc = telemetry.current_splat_count;
+                telemetry.push_memory_sample(
+                    "normal_step",
+                    session_start.elapsed().as_millis() as u64,
+                    sc,
+                    device,
+                );
+            }
+        }
+        ProcessMessage::TrainMessage(TrainMessage::EvalResult { avg_psnr, avg_ssim, .. }) => {
+            telemetry.eval_psnr = Some(*avg_psnr);
+            telemetry.eval_ssim = Some(*avg_ssim);
+        }
+        _ => {}
+    }
+    handle_process_message(inner, sid, msg)
 }
 
 fn handle_process_message(inner: &Arc<EngineInner>, sid: &str, msg: ProcessMessage) -> bool {
@@ -1161,7 +1730,7 @@ fn enter_paused_state(inner: &Arc<EngineInner>, sid: &str) -> Option<Arc<Notify>
     let (snap, notify) = {
         let mut guard = inner.active.lock().unwrap();
         let active = guard.as_mut()?;
-        if active.snapshot.session_id != sid {
+        if active.snapshot.session_id != sid || !active.pause_requested || active.cancel_requested {
             return None;
         }
         active.snapshot.status = EngineStatus::Paused;
@@ -1207,8 +1776,21 @@ fn finish_with_error(inner: &Arc<EngineInner>, sid: &str, stage: &str, err: Stri
         }
         active.snapshot.status = EngineStatus::Failed;
         active.snapshot.phase_label = "训练失败".to_string();
-        active.snapshot.error_stage = Some(stage.to_string());
-        active.snapshot.message = err;
+        let lower = err.to_ascii_lowercase();
+        let oom = lower.contains("out of device memory") || lower.contains("outofmemory");
+        active.snapshot.error_stage = Some(if oom { "gpu_memory" } else { stage }.to_string());
+        let saved = active.last_checkpoint.as_ref().map_or(active.resume_step, |(step, _)| *step);
+        let recovery = if saved > 0 {
+            format!("可在“选择版本继续训练”中从第 {saved} 步恢复。")
+        } else {
+            "本次训练尚无可恢复的检查点。".to_string()
+        };
+        let reason = if oom {
+            "GPU 显存不足，训练已停止。请限制高斯点数、降低分辨率或关闭预览。"
+        } else {
+            ""
+        };
+        active.snapshot.message = format!("{reason}{recovery}\n{err}");
         active.preview.latest_frame = None;
         active.preview.config.enabled = false;
         active.sync_preview_fields_to_snapshot();
@@ -1249,6 +1831,12 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
 
+    #[test]
+    fn rolling_checkpoint_schedule_avoids_eval_refine_and_final_steps() {
+        let steps: Vec<_> = (1..=3100).filter(|&step| checkpoint_due(step, 3100)).collect();
+        assert_eq!(steps, [100, 1100, 2100]);
+    }
+
     #[tokio::test]
     async fn test_training_panic_releases_session_and_reports_original_error() {
         let (engine, mut events) = BrushEngine::with_channel();
@@ -1258,6 +1846,8 @@ mod tests {
             max_iterations: 1, max_resolution: 32, max_splats: 100, sh_degree: 0,
             eval_every: 1, eval_split_every: None, seed: None, extra_args: String::new(),
             resume_config: None, start_iter: 0,
+            eval_dataset_dir: None, sample_memory_every: None,
+            preserve_checkpoints: false, checkpoint_interval: None,
         };
         *engine.inner.active.lock().unwrap() = Some(ActiveSession::new(&req, None));
         let inner = engine.inner.clone();
@@ -1284,7 +1874,24 @@ mod tests {
         let state = engine.get_state(None).unwrap();
         assert_eq!(state.error_stage.as_deref(), Some("gpu_memory"));
         assert!(state.message.contains("显存不足"));
-        assert!(state.message.contains("原检查点保留"));
+        assert!(state.message.contains("尚无可恢复的检查点"));
+
+        // A failed background write must not displace the previous good checkpoint.
+        let mut session = ActiveSession::new(&req, None);
+        session.last_checkpoint = Some((100, PathBuf::from("export_100.ply")));
+        session.pending_checkpoint = Some((1100, PathBuf::from("export_1100.ply"), tokio::spawn(async {
+            Err(EngineError::ExportFailed("disk full".into()))
+        })));
+        *engine.inner.active.lock().unwrap() = Some(session);
+        let inner = engine.inner.clone();
+        engine.inner.actor.run(move || async move {
+            supervise_session(&inner, "panic_regression", async {
+                panic!("out of device memory allocating 480399552 bytes");
+            }).await;
+        }).await;
+        let state = engine.get_state(None).unwrap();
+        assert!(state.message.contains("第 100 步恢复"));
+        assert!(state.message.contains("480399552"));
     }
 
     /// Opt-in reproduction against an existing frozen input snapshot. All outputs go to temp;
@@ -1313,6 +1920,8 @@ mod tests {
             eval_every: cfg["eval-every"].as_u64().unwrap() as u32,
             eval_split_every: cfg["eval-split-every"].as_u64().map(|n| n as u32),
             seed: cfg["seed"].as_u64(), extra_args: String::new(), resume_config: Some(cfg), start_iter: start,
+            eval_dataset_dir: None, sample_memory_every: None,
+            preserve_checkpoints: false, checkpoint_interval: None,
         };
         let (engine, mut events) = BrushEngine::with_channel();
         engine.start(req).unwrap();
@@ -1455,6 +2064,10 @@ mod tests {
             extra_args: "--ssim-weight 0.25".to_string(),
             resume_config: None,
             start_iter: 0,
+            eval_dataset_dir: None,
+            sample_memory_every: None,
+            preserve_checkpoints: false,
+            checkpoint_interval: None,
         };
 
         let cfg = build_train_stream_config(&TrainStreamConfig::default(), &req).unwrap();
@@ -1498,7 +2111,7 @@ mod tests {
     }
 
     /// Stage B real GPU integration test:
-    /// Runs native BrushEngine on a synthetic minimal dataset for 100 iterations,
+    /// Runs native BrushEngine on a synthetic minimal dataset past the first autosave,
     /// verifies progress, pause/resume, cancellation rejection of concurrent start,
     /// and atomic PLY export readable by `brush_serde::load_splat_from_ply`.
     #[tokio::test]
@@ -1569,30 +2182,36 @@ mod tests {
         let req = TrainRequest {
             session_id: "stage_b_001".to_string(),
             dataset_dir: ds_dir,
-            checkpoint_dir: ckpt_dir,
+            checkpoint_dir: ckpt_dir.clone(),
             output_ply_path: out_ply.clone(),
-            max_iterations: 100,
+            max_iterations: 105,
             max_resolution: 64,
             max_splats: 5000,
-            sh_degree: 0,
+            sh_degree: 3,
             eval_every: 50,
             eval_split_every: Some(4),
             seed: Some(42),
             extra_args: String::new(),
             resume_config: None,
             start_iter: 0,
+            eval_dataset_dir: None,
+            sample_memory_every: None,
+            preserve_checkpoints: false,
+            checkpoint_interval: None,
         };
 
         let start_snap = engine.start(req.clone()).unwrap();
         assert_eq!(start_snap.status, EngineStatus::Preparing);
 
         // Concurrent start must be rejected with SessionBusy
-        assert!(matches!(engine.start(req), Err(EngineError::SessionBusy)));
+        assert!(matches!(engine.start(req.clone()), Err(EngineError::SessionBusy)));
 
         let mut saw_progress = false;
+        let mut resolved = None;
         let mut final_state: Option<EngineStateSnapshot> = None;
         while let Some(ev) = rx.recv().await {
             match ev {
+                EngineEvent::ConfigResolved { resolved_config, .. } => resolved = Some(resolved_config),
                 EngineEvent::Progress { state } => {
                     if state.metrics.iter > 0 {
                         saw_progress = true;
@@ -1615,6 +2234,49 @@ mod tests {
         );
         assert!(saw_progress, "expected progress updates during 100 iters");
         assert!(out_ply.is_file(), "exported PLY missing");
+        let autosave = std::fs::read(ckpt_dir.join("export_100.ply")).unwrap();
+        let saved = load_splat_from_ply(Cursor::new(autosave), None).await.unwrap();
+        assert!(saved.data.num_splats() > 0);
+        assert_eq!(saved.data.sh_coeffs.as_ref().unwrap().len(), saved.data.num_splats() * 48);
+        assert_eq!(std::fs::read_dir(&ckpt_dir).unwrap().count(), 1);
+
+        // Resume the rolling checkpoint, pause in memory, then cross a refinement.
+        std::fs::copy(ckpt_dir.join("export_100.ply"), req.dataset_dir.join("init.ply")).unwrap();
+        let resumed = TrainRequest {
+            session_id: "stage_b_resume".into(),
+            output_ply_path: base.join("resumed.ply"),
+            max_iterations: 220,
+            max_resolution: 48,
+            max_splats: saved.data.num_splats() as u32,
+            start_iter: 100,
+            resume_config: Some(resolved.unwrap()),
+            ..req
+        };
+        engine.start(resumed).unwrap();
+        let mut paused = false;
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    EngineEvent::StateChanged { state } if state.status.is_terminal() => {
+                        assert_eq!(state.status, EngineStatus::Completed, "{}", state.message);
+                        assert_eq!(state.metrics.iter, 220);
+                        assert!(state.metrics.splat_count as usize <= saved.data.num_splats());
+                        break;
+                    }
+                    EngineEvent::StateChanged { state } if state.status == EngineStatus::Running && !paused => {
+                        assert_eq!(state.metrics.iter, 100);
+                        assert_eq!(state.metrics.splat_count as usize, saved.data.num_splats());
+                        engine.pause("stage_b_resume").unwrap();
+                    }
+                    EngineEvent::StateChanged { state } if state.status == EngineStatus::Paused => {
+                        paused = true;
+                        engine.resume("stage_b_resume").unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }).await.expect("resumed training stalled");
+        assert!(paused);
 
         // Verify PLY can be loaded back by brush-serde
         let ply_bytes = std::fs::read(&out_ply).unwrap();
@@ -1625,7 +2287,11 @@ mod tests {
 
         // Verify GPU-side preview sampling + min_scale folding works on real Splats
         let (dev, _) = ensure_actor_device(&engine.inner).await.unwrap();
+        let coeffs = parsed.data.sh_coeffs.clone().unwrap();
         let splats: Splats = parsed.data.into_splats(&dev, SplatRenderMode::Default);
+        let encoded = brush_serde::splat_to_ply(splats.clone(), None).await.unwrap();
+        let roundtrip = load_splat_from_ply(Cursor::new(encoded), None).await.unwrap();
+        assert!(roundtrip.data.sh_coeffs.unwrap() == coeffs, "SH coefficients changed in PLY roundtrip");
         let mut cache = PreviewSampleCache::default();
         let preview = sample_splats_for_preview(
             &splats,
@@ -1674,6 +2340,8 @@ mod tests {
             max_iterations: 500, max_resolution: 32, max_splats: 100,
             sh_degree: 0, eval_every: 100, eval_split_every: None, seed: Some(42),
             extra_args: String::new(), resume_config: None, start_iter: 0,
+            eval_dataset_dir: None, sample_memory_every: None,
+            preserve_checkpoints: false, checkpoint_interval: None,
         };
         let mut config = None;
         for run in 0..2 {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const CURRENT_DB_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_DB_SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -265,6 +265,12 @@ pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);
 
+    if ver > CURRENT_DB_SCHEMA_VERSION {
+        return Err(format!(
+            "项目数据库版本 (v{ver}) 高于当前应用支持的版本 (v{CURRENT_DB_SCHEMA_VERSION})，已只读拒绝写入以避免覆写较新结构"
+        ));
+    }
+
     let tx = conn
         .transaction()
         .map_err(|e| format!("开启数据库迁移事务失败: {e}"))?;
@@ -369,6 +375,128 @@ pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
                  UPDATE model_versions SET model_uid = lower(hex(randomblob(16))) WHERE id = NEW.id;
              END;",
         ).map_err(|e| format!("初始化项目和模型身份失败: {e}"))?;
+    }
+
+    if ver < 4 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ls_versions (
+                version_id TEXT PRIMARY KEY,
+                version_name TEXT NOT NULL,
+                geometry_run_id TEXT NOT NULL,
+                mask_set_id TEXT,
+                input_hash TEXT NOT NULL,
+                plan_hash TEXT NOT NULL,
+                calibration_fingerprint TEXT,
+                frozen_dir TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                published_revision_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ls_parent_runs (
+                run_id TEXT PRIMARY KEY,
+                version_id TEXT NOT NULL,
+                plan_hash TEXT NOT NULL,
+                input_hash TEXT NOT NULL,
+                client_request_id TEXT,
+                run_dir TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_block_id TEXT,
+                last_event_seq INTEGER NOT NULL DEFAULT 0,
+                target_iterations INTEGER NOT NULL,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_ls_parent_client_req
+                ON ls_parent_runs(client_request_id) WHERE client_request_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS ls_block_states (
+                run_id TEXT NOT NULL,
+                block_id TEXT NOT NULL,
+                order_index INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                latest_attempt INTEGER NOT NULL DEFAULT 0,
+                completed_iter INTEGER NOT NULL DEFAULT 0,
+                recoverable_iter INTEGER NOT NULL DEFAULT 0,
+                target_iterations INTEGER NOT NULL,
+                effective_max_splats INTEGER NOT NULL,
+                effective_max_resolution INTEGER NOT NULL,
+                effective_sh_degree INTEGER NOT NULL,
+                preview_enabled INTEGER NOT NULL DEFAULT 1,
+                final_ply_path TEXT,
+                final_ply_sha256 TEXT,
+                final_splat_count INTEGER,
+                error_stage TEXT,
+                error_message TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (run_id, block_id)
+            );
+            CREATE TABLE IF NOT EXISTS ls_block_attempts (
+                run_id TEXT NOT NULL,
+                block_id TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                max_splats INTEGER NOT NULL,
+                max_resolution INTEGER NOT NULL,
+                sh_degree INTEGER NOT NULL,
+                target_iterations INTEGER NOT NULL,
+                start_iter INTEGER NOT NULL DEFAULT 0,
+                completed_iter INTEGER NOT NULL DEFAULT 0,
+                recoverable_iter INTEGER NOT NULL DEFAULT 0,
+                source_checkpoint_id INTEGER,
+                error_stage TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (run_id, block_id, attempt)
+            );
+            CREATE TABLE IF NOT EXISTS ls_checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                block_id TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                completed_iter INTEGER NOT NULL,
+                rel_path TEXT NOT NULL,
+                file_bytes INTEGER NOT NULL,
+                splat_count INTEGER NOT NULL,
+                sh_degree INTEGER NOT NULL,
+                layout TEXT NOT NULL,
+                local_origin_json TEXT NOT NULL,
+                input_hash TEXT NOT NULL,
+                plan_hash TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                is_final INTEGER NOT NULL DEFAULT 0,
+                source_checkpoint_id INTEGER,
+                created_at TEXT NOT NULL,
+                UNIQUE(run_id, block_id, attempt, completed_iter, rel_path)
+            );
+            CREATE TABLE IF NOT EXISTS ls_commit_intents (
+                intent_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                block_id TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                completed_iter INTEGER NOT NULL,
+                target_rel_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                file_bytes INTEGER NOT NULL,
+                splat_count INTEGER NOT NULL,
+                sh_degree INTEGER NOT NULL,
+                local_origin_json TEXT NOT NULL,
+                input_hash TEXT NOT NULL,
+                plan_hash TEXT NOT NULL,
+                is_final INTEGER NOT NULL DEFAULT 0,
+                source_checkpoint_id INTEGER,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("初始化 v4 大场景队列与恢复表失败: {e}"))?;
+        let _ = tx.execute(
+            "ALTER TABLE ls_block_states ADD COLUMN preview_enabled INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
         tx.pragma_update(None, "user_version", CURRENT_DB_SCHEMA_VERSION)
             .map_err(|e| format!("更新数据库 schema 版本失败: {e}"))?;
     }
@@ -611,6 +739,7 @@ pub fn mark_all_projects_interrupted_runs_on_startup() {
             );
         }
         recover_stale_native_training_runs(&p);
+        crate::large_scene::queue_store::reconcile_project_ls_runs_on_startup(&p);
     }
 }
 
@@ -2030,23 +2159,46 @@ pub fn get_recon_run(project_dir: &Path, run_id: &str) -> Result<ReconRun, Strin
 
 pub fn allocate_next_training_version(project_dir: &Path) -> Result<(String, String, PathBuf, PathBuf), String> {
     let conn = open_project_db(project_dir)?;
-    let mut num: i64 = conn
+    let cnt_models: i64 = conn
         .query_row("SELECT COUNT(*) FROM model_versions", [], |r| r.get(0))
-        .unwrap_or(0)
-        + 1;
+        .unwrap_or(0);
+    let cnt_ls: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ls_versions", [], |r| r.get(0))
+        .unwrap_or(0);
+    let mut num: i64 = cnt_models + cnt_ls + 1;
     loop {
         let version_id = format!("version_{:03}", num);
+        let run_id = format!("run_{:03}", num);
         let version_name = format!("V{}", num);
-        let exists_db: i64 = conn
+        let exists_model: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM model_versions WHERE id = ?1",
                 params![&version_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let exists_ls_ver: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ls_versions WHERE version_id = ?1",
+                params![&version_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let exists_ls_run: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ls_parent_runs WHERE run_id = ?1",
+                params![&run_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let model_dir = project_dir.join("models").join(&version_id);
-        let run_dir = project_dir.join("training").join(format!("run_{:03}", num));
-        if exists_db == 0 && !model_dir.exists() && !run_dir.exists() {
+        let run_dir = project_dir.join("training").join(&run_id);
+        if exists_model == 0
+            && exists_ls_ver == 0
+            && exists_ls_run == 0
+            && !model_dir.exists()
+            && !run_dir.exists()
+        {
             std::fs::create_dir_all(&run_dir).map_err(|e| format!("创建训练目录失败: {e}"))?;
             std::fs::create_dir_all(&model_dir).map_err(|e| format!("创建模型版本目录失败: {e}"))?;
             return Ok((version_id, version_name, run_dir, model_dir));
@@ -2060,21 +2212,31 @@ pub fn allocate_next_processed_version(
     version_name_override: Option<&str>,
 ) -> Result<(String, String, PathBuf, PathBuf), String> {
     let conn = open_project_db(project_dir)?;
-    let mut num: i64 = conn
+    let cnt_models: i64 = conn
         .query_row("SELECT COUNT(*) FROM model_versions", [], |r| r.get(0))
-        .unwrap_or(0)
-        + 1;
+        .unwrap_or(0);
+    let cnt_ls: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ls_versions", [], |r| r.get(0))
+        .unwrap_or(0);
+    let mut num: i64 = cnt_models + cnt_ls + 1;
     loop {
         let candidate_id = format!("version_{:03}", num);
-        let exists_db: i64 = conn
+        let exists_model: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM model_versions WHERE id = ?1",
                 params![&candidate_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let exists_ls: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ls_versions WHERE version_id = ?1",
+                params![&candidate_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let model_dir = project_dir.join("models").join(&candidate_id);
-        if exists_db == 0 && !model_dir.exists() {
+        if exists_model == 0 && exists_ls == 0 && !model_dir.exists() {
             std::fs::create_dir_all(&model_dir)
                 .map_err(|e| format!("创建模型版本目录失败: {e}"))?;
             let version_name = version_name_override
