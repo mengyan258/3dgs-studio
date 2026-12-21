@@ -1,5 +1,6 @@
-import { ColmapSparseSnapshot, PlyBounds } from "../types";
-import { CoordMode, ViewPreset } from "../utils/splatViewerUtils";
+import { MathUtils, Matrix4, PerspectiveCamera, Sphere, WebGPUCoordinateSystem } from "three";
+import { ColmapSparseSnapshot } from "../types";
+import type { CoordMode } from "../utils/splatViewerUtils";
 import { DecodedPreviewFrame } from "./previewProtocol";
 
 const SPLAT_SHADER = /* wgsl */ `
@@ -181,18 +182,6 @@ export interface SplatGpuBinding {
   shStride: number;
 }
 
-export interface CameraState {
-  target: [number, number, number];
-  yaw: number;
-  pitch: number;
-  radius: number;
-  fovYRad: number;
-  near: number;
-  far: number;
-}
-
-type Vec3 = [number, number, number];
-
 const SPLAT_UNIFORM_BYTES = 160;
 const LINE_UNIFORM_BYTES = 64;
 const SPARSE_UNIFORM_BYTES = 144;
@@ -231,20 +220,16 @@ export class WebGpuSplatRenderer {
   pointRadiusPx = 3.5;
   adaptiveSplatSize = true;
 
-  camera: CameraState = {
-    target: [0, 0, 0],
-    yaw: Math.PI / 5,
-    pitch: 0.35,
-    radius: 4.5,
-    fovYRad: (50 * Math.PI) / 180,
-    near: 0.02,
-    far: 300,
-  };
+  readonly camera = new PerspectiveCamera(50, 1, 0.02, 300);
+  private readonly viewProjection = new Matrix4();
+  private readonly viewProjectionUniform = new Float32Array(16);
 
   constructor(
     private device: GPUDevice,
     private canvas: HTMLCanvasElement
   ) {
+    this.camera.coordinateSystem = WebGPUCoordinateSystem;
+    this.camera.updateProjectionMatrix();
     const ctx = canvas.getContext("webgpu");
     if (!ctx) {
       throw new Error("WebGPU canvas 上下文初始化失败 (canvas.getContext('webgpu') 返回 null)");
@@ -555,115 +540,8 @@ export class WebGpuSplatRenderer {
     };
   }
 
-  frameBounds(
-    b: Pick<PlyBounds, "minX" | "maxX" | "minY" | "maxY" | "minZ" | "maxZ"> | null,
-    preset: ViewPreset = "iso"
-  ) {
-    if (!b) {
-      this.camera.target = [0, 0, 0];
-      this.camera.yaw = Math.PI / 5;
-      this.camera.pitch = 0.35;
-      this.camera.radius = 4.5;
-      return;
-    }
-
-    const rawCx = (b.minX + b.maxX) * 0.5;
-    const rawCy = (b.minY + b.maxY) * 0.5;
-    const rawCz = (b.minZ + b.maxZ) * 0.5;
-    const worldXform = this.computeWorldTransform();
-    const center = transformPoint(worldXform, [rawCx, rawCy, rawCz]);
-
-    const dx = b.maxX - b.minX;
-    const dy = b.maxY - b.minY;
-    const dz = b.maxZ - b.minZ;
-    const radius = Math.max(Math.hypot(dx, dy, dz) * 0.65, 1.0);
-
-    this.camera.target = center;
-    this.camera.radius = radius * 1.45;
-    if (preset === "front") {
-      this.camera.yaw = 0;
-      this.camera.pitch = 0.05;
-    } else if (preset === "top") {
-      this.camera.yaw = 0;
-      this.camera.pitch = 1.42;
-    } else if (preset === "side") {
-      this.camera.yaw = Math.PI / 2;
-      this.camera.pitch = 0.05;
-    } else {
-      this.camera.yaw = Math.PI / 5;
-      this.camera.pitch = 0.35;
-    }
-  }
-
-  frameSparse(snapshot: ColmapSparseSnapshot | null) {
-    if (!snapshot || snapshot.positions.length < 3) return;
-    let minX = Infinity,
-      minY = Infinity,
-      minZ = Infinity;
-    let maxX = -Infinity,
-      maxY = -Infinity,
-      maxZ = -Infinity;
-    const pos = snapshot.positions;
-    for (let i = 0; i + 2 < pos.length; i += 3) {
-      const x = pos[i];
-      const y = pos[i + 1];
-      const z = pos[i + 2];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-      if (z > maxZ) maxZ = z;
-    }
-    this.frameBounds({ minX, maxX, minY, maxY, minZ, maxZ }, "iso");
-  }
-
-  getEyePosition(): Vec3 {
-    const { target, yaw, pitch, radius } = this.camera;
-    const cy = Math.cos(yaw);
-    const sy = Math.sin(yaw);
-    const cp = Math.cos(pitch);
-    const sp = Math.sin(pitch);
-    return [
-      target[0] + radius * cp * sy,
-      target[1] + radius * sp,
-      target[2] + radius * cp * cy,
-    ];
-  }
-
-  panByScreenDelta(dx: number, dy: number) {
-    const eye = this.getEyePosition();
-    const forward = norm3(sub3(this.camera.target, eye));
-    const right = norm3(cross3(forward, [0, 1, 0]));
-    const up = cross3(right, forward);
-    const scale = this.camera.radius * 0.0018;
-    const move: Vec3 = [
-      (-right[0] * dx + up[0] * dy) * scale,
-      (-right[1] * dx + up[1] * dy) * scale,
-      (-right[2] * dx + up[2] * dy) * scale,
-    ];
-    this.camera.target = [
-      this.camera.target[0] + move[0],
-      this.camera.target[1] + move[1],
-      this.camera.target[2] + move[2],
-    ];
-  }
-
-  moveWalkthrough(forwardAmt: number, rightAmt: number, upAmt: number) {
-    const eye = this.getEyePosition();
-    const forward = norm3(sub3(this.camera.target, eye));
-    const right = norm3(cross3(forward, [0, 1, 0]));
-    const up: Vec3 = [0, 1, 0];
-    const move: Vec3 = [
-      forward[0] * forwardAmt + right[0] * rightAmt + up[0] * upAmt,
-      forward[1] * forwardAmt + right[1] * rightAmt + up[1] * upAmt,
-      forward[2] * forwardAmt + right[2] * rightAmt + up[2] * upAmt,
-    ];
-    this.camera.target = [
-      this.camera.target[0] + move[0],
-      this.camera.target[1] + move[1],
-      this.camera.target[2] + move[2],
-    ];
+  toWorldSphere(sphere: Sphere): Sphere {
+    return sphere.clone().applyMatrix4(new Matrix4().fromArray(this.computeWorldTransform()));
   }
 
   private computeWorldTransform(): Float32Array {
@@ -713,19 +591,18 @@ export class WebGpuSplatRenderer {
       this.canvas.height = h;
     }
 
-    const eye = this.getEyePosition();
-    const view = lookAt(eye, this.camera.target, [0, 1, 0]);
-    const proj = perspectiveZO(
-      this.camera.fovYRad,
-      w / h,
-      this.camera.near,
-      this.camera.far
-    );
-    const viewProj = mulMat4(proj, view);
+    if (this.camera.aspect !== w / h) {
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+    }
+    this.camera.updateMatrixWorld();
+    this.viewProjection.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    const viewProj = this.viewProjectionUniform;
+    viewProj.set(this.viewProjection.elements);
     const worldXform = this.computeWorldTransform();
-    const focalYPx = (0.5 * h) / Math.tan(this.camera.fovYRad * 0.5);
+    const focalYPx = (0.5 * h) / Math.tan(MathUtils.degToRad(this.camera.getEffectiveFOV() / 2));
 
-    this.device.queue.writeBuffer(this.lineUniformBuffer, 0, viewProj as Float32Array<ArrayBuffer>);
+    this.device.queue.writeBuffer(this.lineUniformBuffer, 0, viewProj);
 
     if (this.sparseCount > 0) {
       const sUni = new ArrayBuffer(SPARSE_UNIFORM_BYTES);
@@ -842,65 +719,4 @@ function buildGridVertices(halfSize: number, divisions: number): Float32Array {
     pushLine(p, 0, -halfSize, p, 0, halfSize, c[0], c[1], c[2], c[3]);
   }
   return new Float32Array(verts);
-}
-
-function sub3(a: Vec3, b: Vec3): Vec3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-function cross3(a: Vec3, b: Vec3): Vec3 {
-  return [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  ];
-}
-function norm3(v: Vec3): Vec3 {
-  const l = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / l, v[1] / l, v[2] / l];
-}
-function dot3(a: Vec3, b: Vec3): number {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-function lookAt(eye: Vec3, center: Vec3, up: Vec3): Float32Array {
-  const f = norm3(sub3(center, eye));
-  const s = norm3(cross3(f, up));
-  const u = cross3(s, f);
-  return new Float32Array([
-    s[0], u[0], -f[0], 0,
-    s[1], u[1], -f[1], 0,
-    s[2], u[2], -f[2], 0,
-    -dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1,
-  ]);
-}
-
-function perspectiveZO(fovY: number, aspect: number, near: number, far: number): Float32Array {
-  const f = 1 / Math.tan(fovY / 2);
-  const nf = 1 / (near - far);
-  return new Float32Array([
-    f / aspect, 0, 0, 0,
-    0, f, 0, 0,
-    0, 0, far * nf, -1,
-    0, 0, far * near * nf, 0,
-  ]);
-}
-
-function mulMat4(a: Float32Array, b: Float32Array): Float32Array {
-  const out = new Float32Array(16);
-  for (let i = 0; i < 4; i++) {
-    for (let j = 0; j < 4; j++) {
-      let v = 0;
-      for (let k = 0; k < 4; k++) v += a[k * 4 + j] * b[i * 4 + k];
-      out[i * 4 + j] = v;
-    }
-  }
-  return out;
-}
-
-function transformPoint(m: Float32Array, p: Vec3): Vec3 {
-  return [
-    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-  ];
 }

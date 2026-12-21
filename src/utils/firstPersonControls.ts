@@ -6,17 +6,21 @@ const MOVE_KEYS = new Set([
 ]);
 const PITCH_LIMIT = Math.PI / 2 - 0.01;
 
-/** Mouse look rotates around the camera itself; target is only its look direction. */
+interface NavigationOptions {
+  orbit?: boolean;
+  onChange?: () => void;
+}
+
+/** Shared canvas input for first-person and orbit navigation. */
 export class FirstPersonControls {
   readonly target = new THREE.Vector3();
-  lookSpeed = 0.003;
-  moveSpeed = 1.5;
   didDrag = false;
 
+  private moveSpeed = 1.5;
   private active = true;
   private disposed = false;
   private keys = new Set<string>();
-  private pointer: { id: number; startX: number; startY: number; x: number; y: number } | null = null;
+  private pointer: { id: number; startX: number; startY: number; x: number; y: number; pan: boolean } | null = null;
   private lastTime = performance.now();
   private forward = new THREE.Vector3();
   private right = new THREE.Vector3();
@@ -28,7 +32,8 @@ export class FirstPersonControls {
   constructor(
     readonly object: THREE.Camera,
     readonly domElement: HTMLElement,
-    target = new THREE.Vector3()
+    target = new THREE.Vector3(),
+    private readonly options: NavigationOptions = {},
   ) {
     this.target.copy(target);
     this.previousTabIndex = domElement.tabIndex;
@@ -55,9 +60,35 @@ export class FirstPersonControls {
     if (!value) this.stop();
   }
 
+  setSceneRadius(radius: number) {
+    if (Number.isFinite(radius) && radius > 0) this.moveSpeed = radius * 0.85;
+  }
+
+  frameSphere({ center, radius }: THREE.Sphere, direction: THREE.Vector3) {
+    if (!(this.object instanceof THREE.PerspectiveCamera)) return;
+    const aspect = this.domElement.clientHeight > 0 && this.domElement.clientWidth > 0
+      ? this.domElement.clientWidth / this.domElement.clientHeight
+      : this.object.aspect;
+    const verticalHalfFov = THREE.MathUtils.degToRad(this.object.getEffectiveFOV() / 2);
+    const horizontalHalfFov = Math.atan(Math.tan(verticalHalfFov) * aspect);
+    const distance = (radius * 1.05) / Math.sin(Math.min(verticalHalfFov, horizontalHalfFov));
+    this.stop();
+    this.setSceneRadius(radius);
+    this.target.copy(center);
+    this.object.position.copy(direction).setLength(distance).add(center);
+    this.update();
+    this.options.onChange?.();
+  }
+
+  private translate() {
+    this.object.position.add(this.movement);
+    this.target.add(this.movement);
+    this.options.onChange?.();
+  }
+
   private getDirection() {
     this.forward.copy(this.target).sub(this.object.position);
-    if (this.forward.lengthSq() < 1e-12) this.object.getWorldDirection(this.forward);
+    if (this.forward.lengthSq() === 0) this.object.getWorldDirection(this.forward);
     this.forward.normalize();
     this.up.copy(this.object.up).normalize();
   }
@@ -80,6 +111,7 @@ export class FirstPersonControls {
     this.pointer = {
       id: event.pointerId, startX: event.clientX, startY: event.clientY,
       x: event.clientX, y: event.clientY,
+      pan: Boolean(this.options.orbit && (event.button === 2 || event.shiftKey)),
     };
     this.domElement.setPointerCapture(event.pointerId);
   };
@@ -94,18 +126,32 @@ export class FirstPersonControls {
     pointer.x = event.clientX;
     pointer.y = event.clientY;
     this.getDirection();
-    const distance = Math.max(this.target.distanceTo(this.object.position), 0.001);
-    this.forward.applyAxisAngle(this.up, -dx * this.lookSpeed);
+    const distance = this.target.distanceTo(this.object.position) || this.moveSpeed;
+    if (pointer.pan) {
+      this.right.crossVectors(this.forward, this.up).normalize();
+      this.movement.copy(this.right).multiplyScalar(-dx);
+      this.right.crossVectors(this.right, this.forward);
+      this.movement.addScaledVector(this.right, dy).multiplyScalar(distance * 0.0018);
+      this.translate();
+      return;
+    }
+    const lookSpeed = this.options.orbit ? 0.0055 : 0.003;
+    this.forward.applyAxisAngle(this.up, -dx * lookSpeed);
     this.right.crossVectors(this.forward, this.up);
     if (this.right.lengthSq() < 1e-12) {
       this.right.set(1, 0, 0).applyQuaternion(this.object.quaternion);
     }
     this.right.normalize();
     const pitch = Math.asin(THREE.MathUtils.clamp(this.forward.dot(this.up), -1, 1));
-    const nextPitch = THREE.MathUtils.clamp(pitch - dy * this.lookSpeed, -PITCH_LIMIT, PITCH_LIMIT);
+    const nextPitch = THREE.MathUtils.clamp(pitch - dy * lookSpeed, -PITCH_LIMIT, PITCH_LIMIT);
     this.forward.applyAxisAngle(this.right, nextPitch - pitch).normalize();
-    this.target.copy(this.object.position).addScaledVector(this.forward, distance);
+    if (this.options.orbit) {
+      this.object.position.copy(this.target).addScaledVector(this.forward, -distance);
+    } else {
+      this.target.copy(this.object.position).addScaledVector(this.forward, distance);
+    }
     this.object.lookAt(this.target);
+    this.options.onChange?.();
   };
 
   private onPointerUp = (event: PointerEvent) => {
@@ -127,9 +173,15 @@ export class FirstPersonControls {
     this.getDirection();
     const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.domElement.clientHeight : 1);
     const distance = -THREE.MathUtils.clamp(pixels, -500, 500) * 0.002 * this.moveSpeed;
+    if (this.options.orbit) {
+      const currentDistance = this.target.distanceTo(this.object.position);
+      const nextDistance = Math.max(currentDistance - distance, this.moveSpeed * 0.004);
+      this.object.position.copy(this.target).addScaledVector(this.forward, -nextDistance);
+      this.options.onChange?.();
+      return;
+    }
     this.movement.copy(this.forward).multiplyScalar(distance);
-    this.object.position.add(this.movement);
-    this.target.add(this.movement);
+    this.translate();
   };
 
   private onKeyDown = (event: KeyboardEvent) => {
@@ -163,11 +215,10 @@ export class FirstPersonControls {
       if (this.keys.has("KeyQ") || this.keys.has("KeyC")) this.movement.sub(this.up);
       const speed = this.moveSpeed * (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight") ? 3 : 1);
       this.movement.normalize().multiplyScalar(speed * dt);
-      this.object.position.add(this.movement);
-      this.target.add(this.movement);
+      if (this.movement.lengthSq() > 0) this.translate();
     }
     // Updating a target, including through presets, must never move the camera position.
-    if (this.target.distanceToSquared(this.object.position) > 1e-12) this.object.lookAt(this.target);
+    if (this.target.distanceToSquared(this.object.position) > 0) this.object.lookAt(this.target);
   }
 
   dispose() {

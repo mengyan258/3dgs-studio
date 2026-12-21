@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { FirstPersonControls } from "../utils/firstPersonControls";
+import { getSparsePreviewSphere } from "../utils/sparsePreviewBounds";
 import {
   Camera,
   CheckCircle2,
@@ -23,6 +24,12 @@ interface Props {
   colmapStatus?: "running" | "completed" | "failed" | "cancelled" | null;
 }
 
+function fitPreview(controls: FirstPersonControls, sphere: THREE.Sphere) {
+  const worldSphere = sphere.clone();
+  worldSphere.center.multiply(new THREE.Vector3(1, -1, -1));
+  controls.frameSphere(worldSphere, new THREE.Vector3(1.15, 0.75, 1.35));
+}
+
 export const ColmapViewport: React.FC<Props> = ({
   snapshot,
   progress,
@@ -43,9 +50,8 @@ export const ColmapViewport: React.FC<Props> = ({
   const trajObjRef = useRef<THREE.Line | null>(null);
 
   const prevCameraIdsRef = useRef<Set<number>>(new Set());
-  const hasAutoFittedRef = useRef(false);
-  const lastCentroidRef = useRef<THREE.Vector3>(new THREE.Vector3());
-  const lastRadiusRef = useRef<number>(5);
+  const fittedRunRef = useRef<Pick<ColmapSparseSnapshot, "projectDir" | "runId"> | null>(null);
+  const previewSphere = useMemo(() => snapshot && getSparsePreviewSphere(snapshot), [snapshot]);
 
   const [showFrustums, setShowFrustums] = useState(true);
   const [showTrajectory, setShowTrajectory] = useState(true);
@@ -117,6 +123,7 @@ export const ColmapViewport: React.FC<Props> = ({
       controls.dispose();
       controlsRef.current = null;
       cameraRef.current = null;
+      fittedRunRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -124,13 +131,32 @@ export const ColmapViewport: React.FC<Props> = ({
     };
   }, []);
 
-  // Reset auto-fit flag when a new run starts
   useEffect(() => {
-    if (isRunning && !snapshot) {
-      hasAutoFittedRef.current = false;
+    if (!snapshot || !previewSphere) {
+      fittedRunRef.current = null;
       prevCameraIdsRef.current = new Set();
+      return;
     }
-  }, [isRunning, snapshot]);
+
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+
+    const { radius } = previewSphere;
+    // Both walking and the wheel use the scale of the framed reconstruction.
+    controls.setSceneRadius(radius);
+    camera.near = radius * 0.002;
+    camera.far = Math.max(5000, radius * 1000);
+    camera.updateProjectionMatrix();
+
+    const { projectDir, runId } = snapshot;
+    const fittedRun = fittedRunRef.current;
+    if (!fittedRun || fittedRun.projectDir !== projectDir || fittedRun.runId !== runId) {
+      fittedRunRef.current = { projectDir, runId };
+      prevCameraIdsRef.current = new Set();
+      fitPreview(controls, previewSphere);
+    }
+  }, [snapshot, previewSphere]);
 
   // Update point cloud & camera frustums whenever snapshot updates
   useEffect(() => {
@@ -157,20 +183,15 @@ export const ColmapViewport: React.FC<Props> = ({
       trajObjRef.current = null;
     }
 
-    if (!snapshot) return;
+    if (!snapshot || !previewSphere) return;
 
     // 1. Sparse Point Cloud (THREE.Points)
-    const box = new THREE.Box3();
     if (snapshot.positions.length >= 3) {
       const ptGeo = new THREE.BufferGeometry();
       const posArr = new Float32Array(snapshot.positions);
       const colArr = new Uint8Array(snapshot.colors);
       ptGeo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
       ptGeo.setAttribute("color", new THREE.BufferAttribute(colArr, 3, true));
-      ptGeo.computeBoundingBox();
-      if (ptGeo.boundingBox) {
-        box.union(ptGeo.boundingBox);
-      }
       const ptMat = new THREE.PointsMaterial({
         size: pointSize,
         vertexColors: true,
@@ -181,21 +202,7 @@ export const ColmapViewport: React.FC<Props> = ({
       pointsObjRef.current = points;
     }
 
-    // Expand bounding box with camera positions
-    const tmpVec = new THREE.Vector3();
-    for (const cam of snapshot.cameras) {
-      tmpVec.set(cam.position[0], cam.position[1], cam.position[2]);
-      box.expandByPoint(tmpVec);
-    }
-
-    const sphere = new THREE.Sphere();
-    if (!box.isEmpty()) {
-      box.getBoundingSphere(sphere);
-    } else {
-      sphere.set(new THREE.Vector3(0, 0, 0), 3);
-    }
-    const radius = Math.max(sphere.radius, 0.5);
-    const frustumDepth = THREE.MathUtils.clamp(radius * 0.055, 0.06, 0.75);
+    const frustumDepth = previewSphere.radius * 0.055;
 
     // 2. All Camera Frustums merged into ONE THREE.LineSegments (8 segments = 16 vertices per camera)
     if (snapshot.cameras.length > 0) {
@@ -298,23 +305,7 @@ export const ColmapViewport: React.FC<Props> = ({
       worldGroup.add(trajLine);
       trajObjRef.current = trajLine;
     }
-
-    // Transform center into Three.js world coordinates (rotated PI around X: y -> -y, z -> -z)
-    const worldCenter = new THREE.Vector3(sphere.center.x, -sphere.center.y, -sphere.center.z);
-    lastCentroidRef.current.copy(worldCenter);
-    lastRadiusRef.current = radius;
-
-    if (!hasAutoFittedRef.current && cameraRef.current && controlsRef.current) {
-      hasAutoFittedRef.current = true;
-      controlsRef.current.target.copy(worldCenter);
-      cameraRef.current.position.set(
-        worldCenter.x + radius * 1.15,
-        worldCenter.y + radius * 0.75,
-        worldCenter.z + radius * 1.35
-      );
-      controlsRef.current.update();
-    }
-  }, [snapshot, pointSize, showFrustums, showTrajectory]);
+  }, [snapshot, previewSphere, pointSize, showFrustums, showTrajectory]);
 
   // Toggle visibility without rebuilding geometry
   useEffect(() => {
@@ -332,13 +323,8 @@ export const ColmapViewport: React.FC<Props> = ({
   }, [pointSize]);
 
   const handleResetView = () => {
-    if (!cameraRef.current || !controlsRef.current) return;
-    controlsRef.current.stop();
-    const c = lastCentroidRef.current;
-    const r = lastRadiusRef.current;
-    controlsRef.current.target.copy(c);
-    cameraRef.current.position.set(c.x + r * 1.15, c.y + r * 0.75, c.z + r * 1.35);
-    controlsRef.current.update();
+    if (!controlsRef.current || !previewSphere) return;
+    fitPreview(controlsRef.current, previewSphere);
   };
 
   const regRate =

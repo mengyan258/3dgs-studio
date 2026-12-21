@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import * as GaussianSplats3D from "@mkkellogg/gaussian-splats-3d";
 import { invoke } from "@tauri-apps/api/core";
@@ -28,8 +28,12 @@ import {
   getCameraUpVec,
   getInitCameraPos,
   inferSceneFormat,
+  setSplatNavigationScale,
   ViewerControlsLike,
 } from "../utils/splatViewerUtils";
+import { FirstPersonControls } from "../utils/firstPersonControls";
+import { getSampledPointSphere } from "../utils/previewBounds";
+import { getSparsePreviewSphere } from "../utils/sparsePreviewBounds";
 import {
   createRenderOnlyWebGpuDevice,
   LiveBrushState,
@@ -37,6 +41,20 @@ import {
   WebGpuSupportInfo,
 } from "../brush/nativeTrainer";
 import { WebGpuSplatRenderer } from "../brush/webgpuSplatRenderer";
+
+function frameLivePreview(renderer: WebGpuSplatRenderer, controls: FirstPersonControls, sphere: THREE.Sphere) {
+  renderer.camera.near = sphere.radius * 0.002;
+  renderer.camera.far = Math.max(300, sphere.radius * 1000);
+  renderer.camera.updateProjectionMatrix();
+  controls.frameSphere(renderer.toWorldSphere(sphere), new THREE.Vector3(0.55, 0.35, 0.76));
+}
+
+function frameSparseReference(controls: FirstPersonControls, sphere: THREE.Sphere, coordMode: CoordMode, flip: boolean) {
+  const worldSphere = sphere.clone();
+  if (flip || coordMode === "y-up") worldSphere.center.multiply(new THREE.Vector3(1, -1, -1));
+  const signY = coordMode === "y-down" ? -1 : 1;
+  controls.frameSphere(worldSphere, new THREE.Vector3(0.6, signY * 0.45, 1.35));
+}
 
 interface TrainLiveViewportProps {
   staticPort: number | null;
@@ -67,8 +85,14 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 }) => {
   const webgpuCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebGpuSplatRenderer | null>(null);
+  const liveControlsRef = useRef<FirstPersonControls | null>(null);
+  const liveSphereRef = useRef<THREE.Sphere | null>(null);
   const redrawLive = useRef(true);
-  const hasFramedLiveRef = useRef(false);
+
+  const sparseSphere = useMemo(() => {
+    if (!colmapSnapshot || (!colmapSnapshot.positions.length && !colmapSnapshot.cameras.length)) return null;
+    return getSparsePreviewSphere(colmapSnapshot);
+  }, [colmapSnapshot]);
 
   const plyContainerRef = useRef<HTMLDivElement | null>(null);
   const plyViewerRef = useRef<GaussianSplats3D.Viewer | null>(null);
@@ -89,6 +113,8 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   const activePlyPath = !showLiveWebGpu
     ? trainSnapshot?.plyPath || latestModelPly || ""
     : "";
+  const liveSettings = useRef({ coordMode, flipX180, adaptiveSplat, pointSizePx, colmapSnapshot, sparseSphere });
+  liveSettings.current = { coordMode, flipX180, adaptiveSplat, pointSizePx, colmapSnapshot, sparseSphere };
 
   useEffect(() => {
     if (showLiveWebGpu) {
@@ -105,7 +131,6 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   useEffect(() => {
     if (showLiveWebGpu) {
       setDismissedDoneBanner(false);
-      hasFramedLiveRef.current = false;
     }
   }, [showLiveWebGpu]);
 
@@ -134,76 +159,11 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
     const resize = new ResizeObserver(() => { redrawLive.current = true; });
     resize.observe(canvas);
     redrawLive.current = true;
-    hasFramedLiveRef.current = false;
+    liveSphereRef.current = null;
     let device: GPUDevice | null = null;
     let disposed = false;
     let rafId = 0;
     let renderer: WebGpuSplatRenderer | null = null;
-    const pressedKeys = new Set<string>();
-    let lastTime = performance.now();
-    let dragMode: "none" | "orbit" | "pan" = "none";
-    let lastX = 0;
-    let lastY = 0;
-
-    const onPointerDown = (e: PointerEvent) => {
-      dragMode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
-      lastX = e.clientX;
-      lastY = e.clientY;
-      canvas.setPointerCapture(e.pointerId);
-      canvas.focus();
-    };
-    const onPointerUp = (e: PointerEvent) => {
-      dragMode = "none";
-      try {
-        canvas.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
-    };
-    const onPointerMove = (e: PointerEvent) => {
-      if (!renderer || dragMode === "none") return;
-      redrawLive.current = true;
-      const dx = e.clientX - lastX;
-      const dy = e.clientY - lastY;
-      lastX = e.clientX;
-      lastY = e.clientY;
-      if (dragMode === "pan") {
-        renderer.panByScreenDelta(dx, dy);
-      } else {
-        renderer.camera.yaw -= dx * 0.0055;
-        renderer.camera.pitch = Math.max(
-          -1.5,
-          Math.min(1.5, renderer.camera.pitch + dy * 0.0055)
-        );
-      }
-    };
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      if (!renderer) return;
-      const factor = 1 + e.deltaY * 0.0012;
-      redrawLive.current = true;
-      renderer.camera.radius = Math.max(
-        0.15,
-        Math.min(200, renderer.camera.radius * factor)
-      );
-    };
-    const onContextMenu = (e: MouseEvent) => e.preventDefault();
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-      pressedKeys.add(e.code);
-    };
-    const onKeyUp = (e: KeyboardEvent) => pressedKeys.delete(e.code);
-    const onBlur = () => pressedKeys.clear();
-
-    canvas.addEventListener("pointerdown", onPointerDown);
-    canvas.addEventListener("pointerup", onPointerUp);
-    canvas.addEventListener("pointermove", onPointerMove);
-    canvas.addEventListener("wheel", onWheel, { passive: false });
-    canvas.addEventListener("contextmenu", onContextMenu);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
 
     const initDevice = createRenderOnlyWebGpuDevice();
 
@@ -217,15 +177,20 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         }
         device = gpuDevice;
         renderer = new WebGpuSplatRenderer(gpuDevice, canvas);
-        renderer.setOrientation(coordMode, flipX180);
-        renderer.adaptiveSplatSize = adaptiveSplat;
-        renderer.pointRadiusPx = pointSizePx;
-        if (colmapSnapshot) {
-          renderer.setSparseSnapshot(colmapSnapshot);
-          if (!hasFramedLiveRef.current) {
-            renderer.frameSparse(colmapSnapshot);
-            hasFramedLiveRef.current = true;
-          }
+        const settings = liveSettings.current;
+        renderer.setOrientation(settings.coordMode, settings.flipX180);
+        renderer.adaptiveSplatSize = settings.adaptiveSplat;
+        renderer.pointRadiusPx = settings.pointSizePx;
+        renderer.setSparseSnapshot(settings.colmapSnapshot);
+        renderer.camera.position.set(0.55, 0.35, 0.76).setLength(4.5);
+        const controls = new FirstPersonControls(renderer.camera, canvas, undefined, {
+          orbit: true,
+          onChange: () => { redrawLive.current = true; },
+        });
+        liveControlsRef.current = controls;
+        if (settings.sparseSphere) {
+          liveSphereRef.current = settings.sparseSphere;
+          frameLivePreview(renderer, controls, settings.sparseSphere);
         }
         rendererRef.current = renderer;
 
@@ -234,6 +199,15 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           const frame = await nativeTrainer.fetchNextPreviewFrame();
           if (!disposed && renderer && frame) {
             renderer.bindCpuPreviewFrame(frame);
+            if (!liveSphereRef.current) {
+              const sphere = getSampledPointSphere(frame.header.pointCount, (index, point) => {
+                point.fromArray(frame.positions, index * 3);
+              });
+              if (sphere) {
+                liveSphereRef.current = sphere;
+                frameLivePreview(renderer, controls, sphere);
+              }
+            }
             redrawLive.current = true;
           }
           if (!disposed) {
@@ -246,27 +220,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 
         const loop = (now: number) => {
           if (disposed || !renderer) return;
-          const dt = Math.min((now - lastTime) / 1000, 0.1);
-          lastTime = now;
-
-          if (pressedKeys.size > 0) {
-            const speed =
-              (pressedKeys.has("ShiftLeft") || pressedKeys.has("ShiftRight") ? 4.5 : 1.5) * dt;
-            let fwd = 0;
-            let right = 0;
-            let up = 0;
-            if (pressedKeys.has("KeyW") || pressedKeys.has("ArrowUp")) fwd += speed;
-            if (pressedKeys.has("KeyS") || pressedKeys.has("ArrowDown")) fwd -= speed;
-            if (pressedKeys.has("KeyD") || pressedKeys.has("ArrowRight")) right += speed;
-            if (pressedKeys.has("KeyA") || pressedKeys.has("ArrowLeft")) right -= speed;
-            if (pressedKeys.has("KeyE") || pressedKeys.has("Space")) up += speed;
-            if (pressedKeys.has("KeyQ") || pressedKeys.has("KeyC")) up -= speed;
-            if (fwd !== 0 || right !== 0 || up !== 0) {
-              renderer.moveWalkthrough(fwd, right, up);
-              redrawLive.current = true;
-            }
-          }
-
+          controls.update(now);
           if (redrawLive.current) {
             renderer.render();
             redrawLive.current = false;
@@ -289,43 +243,41 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       if (previewTimerId !== null) {
         window.clearTimeout(previewTimerId);
       }
-      canvas.removeEventListener("pointerdown", onPointerDown);
-      canvas.removeEventListener("pointerup", onPointerUp);
-      canvas.removeEventListener("pointermove", onPointerMove);
-      canvas.removeEventListener("wheel", onWheel);
-      canvas.removeEventListener("contextmenu", onContextMenu);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
+      liveControlsRef.current?.dispose();
+      liveControlsRef.current = null;
       if (rendererRef.current) {
         rendererRef.current.dispose();
         rendererRef.current = null;
       }
       device?.destroy();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showLiveWebGpu, nativePreviewEnabled]);
 
   // Update sparse reference in live WebGPU renderer if it arrives late
   useEffect(() => {
-    if (showLiveWebGpu && rendererRef.current && colmapSnapshot) {
-      rendererRef.current.setSparseSnapshot(colmapSnapshot);
+    const renderer = rendererRef.current;
+    const controls = liveControlsRef.current;
+    if (showLiveWebGpu && renderer && controls) {
+      renderer.setSparseSnapshot(colmapSnapshot);
       redrawLive.current = true;
-      if (!hasFramedLiveRef.current) {
-        rendererRef.current.frameSparse(colmapSnapshot);
-        hasFramedLiveRef.current = true;
+      if (!liveSphereRef.current && sparseSphere) {
+        liveSphereRef.current = sparseSphere;
+        frameLivePreview(renderer, controls, sparseSphere);
       }
     }
-  }, [showLiveWebGpu, colmapSnapshot]);
+  }, [showLiveWebGpu, colmapSnapshot, sparseSphere]);
 
   // Fetch bounds for idle PLY preview
   useEffect(() => {
+    boundsRef.current = null;
+    hasAutoFramedPlyRef.current = false;
     if (showLiveWebGpu || !activePlyPath || !activePlyPath.toLowerCase().endsWith(".ply")) {
-      boundsRef.current = null;
       return;
     }
+    let cancelled = false;
     invoke<PlyBounds>("get_ply_bounds", { path: activePlyPath })
       .then((b) => {
+        if (cancelled) return;
         boundsRef.current = b;
         if (!hasAutoFramedPlyRef.current && !savedCameraRef.current && plyViewerRef.current) {
           hasAutoFramedPlyRef.current = true;
@@ -333,6 +285,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         }
       })
       .catch(() => {});
+    return () => { cancelled = true; };
   }, [showLiveWebGpu, activePlyPath, coordMode, flipX180]);
 
   // Idle / Completed PLY Preview (or COLMAP sparse reference when idle)
@@ -394,33 +347,9 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 
     if (!activePlyPath) {
       viewer.start();
-      if (colmapSnapshot && colmapSnapshot.positions.length >= 3) {
-        const box = new THREE.Box3();
-        const pos = colmapSnapshot.positions;
-        const flipY = flipX180 || coordMode === "y-up";
-        for (let i = 0; i + 2 < pos.length; i += 3) {
-          box.expandByPoint(
-            new THREE.Vector3(
-              pos[i],
-              flipY ? -pos[i + 1] : pos[i + 1],
-              flipY ? -pos[i + 2] : pos[i + 2]
-            )
-          );
-        }
-        const sphere = new THREE.Sphere();
-        box.getBoundingSphere(sphere);
-        const v = viewer as unknown as ViewerControlsLike;
-        if (v.camera && v.controls && !box.isEmpty()) {
-          const r = Math.max(sphere.radius, 1);
-          const signY = coordMode === "y-down" ? -1 : 1;
-          v.controls.target.copy(sphere.center);
-          v.camera.position.set(
-            sphere.center.x + r * 0.6,
-            sphere.center.y + signY * r * 0.45,
-            sphere.center.z + r * 1.35
-          );
-          v.controls.update();
-        }
+      const { controls } = viewer as unknown as ViewerControlsLike;
+      if (sparseSphere && controls instanceof FirstPersonControls) {
+        frameSparseReference(controls, sparseSphere, coordMode, flipX180);
       }
       return () => {
         disposed = true;
@@ -450,6 +379,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         .then(() => {
           if (!disposed) {
             viewer.start();
+            setSplatNavigationScale(viewer);
             const v = viewer as unknown as ViewerControlsLike;
             if (savedCameraRef.current && v.camera && v.controls) {
               v.camera.position.copy(savedCameraRef.current.pos);
@@ -488,16 +418,23 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showLiveWebGpu, activePlyPath, staticPort, coordMode, flipX180, reloadNonce, colmapSnapshot]);
+  }, [showLiveWebGpu, activePlyPath, staticPort, coordMode, flipX180, reloadNonce, colmapSnapshot, sparseSphere]);
 
   const activeName = activePlyPath
     ? activePlyPath.split(/[/\\]/).pop() || activePlyPath
     : null;
 
   const handleResetView = () => {
-    if (showLiveWebGpu && rendererRef.current) {
-      rendererRef.current.frameSparse(colmapSnapshot);
-      redrawLive.current = true;
+    if (showLiveWebGpu) {
+      if (rendererRef.current && liveControlsRef.current) {
+        const sphere = sparseSphere ?? liveSphereRef.current ?? new THREE.Sphere(new THREE.Vector3(), 1.8);
+        frameLivePreview(rendererRef.current, liveControlsRef.current, sphere);
+      }
+      return;
+    }
+    const v = plyViewerRef.current as unknown as ViewerControlsLike | null;
+    if (!activePlyPath && sparseSphere && v?.controls instanceof FirstPersonControls) {
+      frameSparseReference(v.controls, sparseSphere, coordMode, flipX180);
       return;
     }
     savedCameraRef.current = null;

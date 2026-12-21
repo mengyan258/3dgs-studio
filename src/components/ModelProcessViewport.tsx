@@ -31,6 +31,7 @@ import {
 } from "../types";
 import {
   attachFirstPersonControls,
+  setSplatNavigationScale,
   CoordMode,
   createSplatViewer,
   disposeSplatViewer,
@@ -344,6 +345,7 @@ export const ModelProcessViewport: React.FC<ModelProcessViewportProps> = ({
         .then(() => {
           if (!disposed) {
             viewer.start();
+            setSplatNavigationScale(viewer);
             viewerReadyRef.current = true;
             hasFramedRef.current = initializeModelView(
               viewer, statsRef.current, coordMode, flipX180, initialViewRef.current

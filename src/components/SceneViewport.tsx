@@ -21,6 +21,7 @@ import {
 import { ColmapCameraPose, ColmapSparseSnapshot, ModelVersion, PlyStats } from "../types";
 import {
   attachFirstPersonControls,
+  setSplatNavigationScale,
   CoordMode,
   createSplatViewer,
   disposeSplatViewer,
@@ -217,6 +218,7 @@ export const SceneViewport: React.FC<SceneViewportProps> = ({
             if (renderer) {
               renderer.setClearColor(new THREE.Color(bgColor), 1.0);
             }
+            setSplatNavigationScale(viewer);
             viewerReadyRef.current = true;
             hasFramedRef.current = initializeModelView(
               viewer, statsRef.current, coordMode, flipX180, initialViewRef.current

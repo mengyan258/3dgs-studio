@@ -2,6 +2,7 @@ import * as THREE from "three";
 import * as GaussianSplats3D from "@mkkellogg/gaussian-splats-3d";
 import { ModelInitialView, PlyBounds } from "../types";
 import { FirstPersonControls } from "./firstPersonControls";
+import { getSampledPointSphere } from "./previewBounds";
 
 export type CoordMode = "y-up" | "y-down" | "z-up";
 export type ViewPreset = "iso" | "front" | "top" | "side";
@@ -127,6 +128,21 @@ export function initializeModelView(
   if (!bounds) return false;
   frameViewerToBounds(viewer, bounds, coordMode, flipX180);
   return true;
+}
+
+export function setSplatNavigationScale(viewer: GaussianSplats3D.Viewer) {
+  const { controls, getSplatMesh } = viewer as unknown as ViewerControlsLike & {
+    getSplatMesh?: () => {
+      getSplatCount: () => number;
+      getSplatCenter: (index: number, point: THREE.Vector3) => void;
+    };
+  };
+  if (!(controls instanceof FirstPersonControls) || !getSplatMesh) return;
+  const mesh = getSplatMesh.call(viewer);
+  const sphere = getSampledPointSphere(mesh.getSplatCount(), (index, point) => {
+    mesh.getSplatCenter(index, point);
+  });
+  if (sphere) controls.setSceneRadius(sphere.radius);
 }
 
 export function inferSceneFormat(path: string): number {
