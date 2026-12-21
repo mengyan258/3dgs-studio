@@ -35,6 +35,7 @@ pub struct ToolchainInfo {
     pub ffmpeg_source: Option<String>,
     pub colmap_path: Option<String>,
     pub colmap_source: Option<String>,
+    pub colmap_gpu: Option<crate::tool_manager::colmap_gpu::ColmapGpuDecision>,
     pub python_path: Option<String>,
     pub ai_cache_dir: String,
 }
@@ -496,8 +497,15 @@ pub async fn probe_core_tool_version(tool_name: &str) -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     stdout.lines().chain(stderr.lines()).find_map(|line| {
-        let version = line.trim().strip_prefix(prefix)?.split_whitespace().next()?;
-        Some(version.to_string())
+        if let Some(rest) = line.trim().strip_prefix(prefix) {
+            return rest.split_whitespace().next().map(str::to_owned);
+        }
+        if tool_name != "colmap" {
+            return None;
+        }
+        let (_, rest) = line.split_once(prefix)?;
+        let version = rest.split_whitespace().next()?;
+        version.starts_with(|c: char| c.is_ascii_digit()).then(|| version.to_string())
     })
 }
 
@@ -547,6 +555,7 @@ pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInf
             .as_ref()
             .map(|r| r.executable.to_string_lossy().to_string()),
         colmap_source: colmap_resolved.map(|r| r.source),
+        colmap_gpu: None,
         python_path: python.map(|p| p.to_string_lossy().to_string()),
         ai_cache_dir: ai_cache_dir.to_string_lossy().to_string(),
     }

@@ -26,6 +26,10 @@ pub enum ArchiveFormat {
 #[serde(rename_all = "camelCase")]
 pub struct ToolArtifactSpec {
     pub source_type: SourceType,
+    pub version: Option<String>,
+    pub cuda_version: Option<String>,
+    pub minimum_nvidia_driver: Option<String>,
+    pub nvidia_driver_branch: Option<u32>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -135,9 +139,7 @@ impl ToolManifest {
         let tool = self.find_tool(tool_name)?;
         let plat = tool.platforms.get(platform_key)?;
         if let Some(req) = requested_variant {
-            if let Some((k, v)) = plat.variants.get_key_value(req) {
-                return Some((tool, k.as_str(), v));
-            }
+            return plat.variants.get_key_value(req).map(|(k, v)| (tool, k.as_str(), v));
         }
         plat.variants
             .get_key_value(&plat.default_variant)
@@ -207,7 +209,10 @@ mod tests {
             .unwrap();
         assert_eq!(var, "cuda");
         assert_eq!(spec.executable, "bin/colmap.exe");
-        assert_eq!(spec.asset_exclude_pattern.as_deref(), Some("*nocuda*"));
+        assert_eq!(spec.version.as_deref(), Some("4.2.1"));
+        assert_eq!(spec.cuda_version.as_deref(), Some("13.2"));
+        assert_eq!(spec.nvidia_driver_branch, Some(595));
+        assert!(spec.sha256.is_some());
     }
 
     #[test]

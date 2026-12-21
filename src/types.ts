@@ -34,6 +34,11 @@ export interface ToolchainInfo {
   ffmpegSource?: string | null;
   colmapPath: string | null;
   colmapSource?: string | null;
+  colmapGpu?: {
+    allowed: boolean;
+    message: string;
+    recommendedDownload: { variant: string; version: string; cudaVersion: string | null } | null;
+  } | null;
   pythonPath: string | null;
   aiCacheDir: string;
 }

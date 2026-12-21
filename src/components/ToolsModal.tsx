@@ -64,7 +64,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
   const [activeTab, setActiveTab] = useState<ToolsTab>("core");
   const [dlFfmpeg, setDlFfmpeg] = useState(true);
   const [dlColmap, setDlColmap] = useState(true);
-  const [colmapCuda, setColmapCuda] = useState(false);
+  const [colmapCudaPreference, setColmapCudaPreference] = useState<boolean | null>(null);
   const [useMirror, setUseMirror] = useState(true);
   const [showLogs, setShowLogs] = useState(false);
   const [coreVersions, setCoreVersions] = useState<Partial<Record<"ffmpeg" | "colmap", string | null>>>({});
@@ -86,7 +86,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
   useEffect(() => {
     if (toolchain) {
       setDlFfmpeg(!toolchain.ffmpegPath);
-      setDlColmap(!toolchain.colmapPath);
+      setDlColmap(!toolchain.colmapPath || !!toolchain.colmapGpu?.recommendedDownload);
     }
   }, [toolchain]);
 
@@ -122,6 +122,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
   }, [onClose]);
 
   const isDownloading = runningStage === "env-setup";
+  const isWindows = toolchain?.platform === "windows-x86_64";
+  const isLinux = toolchain?.platform === "linux-x86_64";
+  const colmapCuda = (isWindows || isLinux) && (colmapCudaPreference ?? isWindows);
   const coreReady = Boolean(toolchain?.valid && toolchain?.canProcessData);
   const aiReadyCount = (aiEnv?.vggtReady ? 1 : 0) + (aiEnv?.sam2Ready ? 1 : 0);
   const toolsDirToOpen = toolchain?.writableToolsDir || toolchain?.toolsDir || "";
@@ -444,7 +447,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                       <span
                         className={`tools-pill-badge ${toolchain?.colmapPath ? "ok" : "warn"}`}
                       >
-                        {toolchain?.colmapPath ? "已就绪" : "缺失 · 传统建图必需"}
+                        {toolchain?.colmapPath
+                          ? toolchain.colmapGpu
+                            ? toolchain.colmapGpu.allowed ? "GPU 驱动符合要求" : "GPU 不可用"
+                            : "已找到"
+                          : "缺失 · 传统建图必需"}
                       </span>
                     </div>
                     <p className="tool-item-desc">
@@ -458,17 +465,28 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                         <div className="tool-item-meta" title={toolchain.colmapPath}>
                           路径：{toolchain.colmapPath}
                         </div>
+                        {toolchain.colmapGpu && (
+                          <div className="tool-item-meta">{toolchain.colmapGpu.message}</div>
+                        )}
                       </>
                     )}
-                    {dlColmap && (
+                    {toolchain?.colmapGpu?.recommendedDownload && (
+                      <div className="tool-item-meta">
+                        建议下载 COLMAP {toolchain.colmapGpu.recommendedDownload.version}{" "}
+                        {toolchain.colmapGpu.recommendedDownload.cudaVersion
+                          ? `CUDA ${toolchain.colmapGpu.recommendedDownload.cudaVersion} 版`
+                          : "CPU 版"}
+                      </div>
+                    )}
+                    {dlColmap && (isWindows || isLinux) && (
                       <label className="tool-sub-option">
                         <input
                           type="checkbox"
                           checked={colmapCuda}
                           disabled={isDownloading}
-                          onChange={(e) => setColmapCuda(e.target.checked)}
+                          onChange={(e) => setColmapCudaPreference(e.target.checked)}
                         />
-                        <span>使用 CUDA 加速版（安装包较大，仅 NVIDIA 显卡推荐）</span>
+                        <span>{isWindows ? "根据 NVIDIA 驱动自动选择 CUDA 版或 CPU 版" : "优先安装 CUDA 版"}</span>
                       </label>
                     )}
                   </div>

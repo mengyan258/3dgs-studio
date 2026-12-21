@@ -1,5 +1,6 @@
 pub mod downloader;
 pub mod manifest;
+pub mod colmap_gpu;
 
 use downloader::{
     cleanup_extracted_files, download_file_with_progress, ensure_unix_executable_permissions,
@@ -116,6 +117,8 @@ pub struct ActiveToolRecord {
     pub sha256: Option<String>,
     pub executable_rel: String,
     pub installed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_folder: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +130,7 @@ pub struct ResolvedTool {
     pub source: String,
     pub lib_dirs: Vec<PathBuf>,
     pub qt_plugin_dir: Option<PathBuf>,
+    pub active_record: Option<ActiveToolRecord>,
 }
 
 impl ResolvedTool {
@@ -374,12 +378,14 @@ fn build_resolved_tool(
         source,
         lib_dirs,
         qt_plugin_dir,
+        active_record: None,
     }
 }
 
 fn resolve_versioned_install(
     tool_name: &str,
     tool_root: &Path,
+    manifest: Option<&ToolManifest>,
     spec_opt: Option<&ToolArtifactSpec>,
 ) -> Option<ResolvedTool> {
     if !tool_root.is_dir() {
@@ -390,28 +396,29 @@ fn resolve_versioned_install(
     let active_path = tool_root.join("active.json");
     if let Ok(raw) = std::fs::read_to_string(&active_path) {
         if let Ok(active) = serde_json::from_str::<ActiveToolRecord>(&raw) {
-            let ver_dir = tool_root.join(&active.version);
+            let ver_dir = tool_root.join(active.install_folder.as_deref().unwrap_or(&active.version));
             let exe = ver_dir.join(&active.executable_rel);
-            if exe.is_file() {
-                return Some(build_resolved_tool(
-                    tool_name,
-                    ver_dir,
-                    exe,
-                    Some(active.version),
-                    "app_local".to_string(),
-                    spec_opt,
-                ));
-            }
-            let names = default_binary_names(tool_name);
-            if let Some(found) = find_file_in_dir_order(&ver_dir, names, 3) {
-                return Some(build_resolved_tool(
+            let recorded_executable = exe.is_file();
+            let executable = if recorded_executable {
+                Some(exe)
+            } else {
+                find_file_in_dir_order(&ver_dir, default_binary_names(tool_name), 3)
+            };
+            if let Some(found) = executable {
+                let active_spec = manifest
+                    .and_then(|m| m.resolve_variant(tool_name, TargetPlatform::current().as_str(), Some(&active.variant)))
+                    .map(|(_, _, spec)| spec)
+                    .or(spec_opt);
+                let mut resolved = build_resolved_tool(
                     tool_name,
                     ver_dir,
                     found,
-                    Some(active.version),
+                    Some(active.version.clone()),
                     "app_local".to_string(),
-                    spec_opt,
-                ));
+                    active_spec,
+                );
+                resolved.active_record = recorded_executable.then_some(active);
+                return Some(resolved);
             }
         }
     }
@@ -476,13 +483,13 @@ pub fn resolve_tool(
         .and_then(|m| m.resolve_variant(tool_name, platform.as_str(), None))
         .map(|(_, _, spec)| spec);
 
-    if let Some(resolved) = resolve_versioned_install(tool_name, &writable_tools_dir.join(tool_name), spec_opt) {
+    if let Some(resolved) = resolve_versioned_install(tool_name, &writable_tools_dir.join(tool_name), manifest.as_ref(), spec_opt) {
         return Some(resolved);
     }
 
     for dir in extra_search_dirs {
         let tool_sub = dir.join(tool_name);
-        if let Some(mut resolved) = resolve_versioned_install(tool_name, &tool_sub, spec_opt) {
+        if let Some(mut resolved) = resolve_versioned_install(tool_name, &tool_sub, manifest.as_ref(), spec_opt) {
             resolved.source = if dir.ends_with("src-tauri/tools") || dir.ends_with(r"src-tauri\tools") {
                 "dev_tools".to_string()
             } else {
@@ -585,6 +592,17 @@ where
     let platform = TargetPlatform::current();
     let platform_key = platform.as_str().to_string();
 
+    let windows_colmap = tool_name == "colmap" && platform == TargetPlatform::WindowsX86_64;
+    let requested_variant = if windows_colmap && requested_variant != Some("cpu") {
+        let (variant, message) = colmap_gpu::windows_download(&manifest).await;
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("下载已取消".to_string());
+        }
+        on_log(format!("[ToolManager] COLMAP {message}"));
+        Some(variant)
+    } else {
+        requested_variant
+    };
     let (tool_entry, variant_key, spec) = manifest
         .resolve_variant(tool_name, &platform_key, requested_variant)
         .ok_or_else(|| {
@@ -594,7 +612,7 @@ where
         })?;
 
     let variant_name = variant_key.to_string();
-    let base_version = tool_entry.version.clone();
+    let base_version = spec.version.clone().unwrap_or_else(|| tool_entry.version.clone());
     let spec = spec.clone();
 
     let (resolved_version, download_url, expected_sha256) = match spec.source_type {
@@ -661,9 +679,11 @@ where
     let staging_root = writable_tools_dir.join(".staging");
     std::fs::create_dir_all(&staging_root)
         .map_err(|e| format!("创建工具暂存目录失败 ({}): {e}", staging_root.display()))?;
-    let archive_path = staging_root.join(format!("{tool_name}-{resolved_version}.{archive_ext}"));
-    let extract_dir = staging_root.join(format!("{tool_name}-{resolved_version}-extract"));
-    let part_path = staging_root.join(format!("{tool_name}-{resolved_version}.{archive_ext}.part"));
+    let install_folder = windows_colmap.then(|| format!("{resolved_version}-{variant_name}"));
+    let folder = install_folder.as_deref().unwrap_or(&resolved_version);
+    let archive_path = staging_root.join(format!("{tool_name}-{folder}.{archive_ext}"));
+    let extract_dir = staging_root.join(format!("{tool_name}-{folder}-extract"));
+    let part_path = staging_root.join(format!("{tool_name}-{folder}.{archive_ext}.part"));
 
     let action_note = if archive_path.is_file() {
         "检查本地缓存安装包"
@@ -752,7 +772,7 @@ where
     let tool_base_dir = writable_tools_dir.join(tool_name);
     std::fs::create_dir_all(&tool_base_dir)
         .map_err(|e| format!("创建工具安装目录失败 ({}): {e}", tool_base_dir.display()))?;
-    let final_version_dir = tool_base_dir.join(&resolved_version);
+    let final_version_dir = tool_base_dir.join(folder);
     if final_version_dir.exists() {
         std::fs::remove_dir_all(&final_version_dir)
             .map_err(|e| format!("清理旧版本目录失败 ({}): {e}", final_version_dir.display()))?;
@@ -767,6 +787,7 @@ where
         sha256: Some(actual_sha256.clone()),
         executable_rel: verified_exe_rel.clone(),
         installed_at: chrono::Utc::now().to_rfc3339(),
+        install_folder,
     };
     let active_json = serde_json::to_string_pretty(&active_record)
         .map_err(|e| format!("序列化 active.json 失败: {e}"))?;
@@ -839,6 +860,7 @@ mod tests {
             sha256: None,
             executable_rel: format!("bin/{bin_name}"),
             installed_at: "2026-01-01T00:00:00Z".to_string(),
+            install_folder: None,
         };
         std::fs::write(
             writable.join("ffmpeg/active.json"),
@@ -851,6 +873,31 @@ mod tests {
         assert_eq!(resolved.version.as_deref(), Some("7.1"));
         assert!(resolved.executable.starts_with(&writable));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_colmap_uses_the_active_variant_folder_for_the_same_version() {
+        let base = std::env::temp_dir().join(format!("3dgs_tm_colmap_{}", std::process::id()));
+        let bin = if cfg!(windows) { "colmap.exe" } else { "colmap" };
+        for folder in ["4.2.1", "4.2.1-cpu"] {
+            let dir = base.join("colmap").join(folder).join("bin");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(bin), b"bin").unwrap();
+        }
+        let active = ActiveToolRecord {
+            version: "4.2.1".into(),
+            variant: "cpu".into(),
+            sha256: None,
+            executable_rel: format!("bin/{bin}"),
+            installed_at: "2026-12-21T00:00:00Z".into(),
+            install_folder: Some("4.2.1-cpu".into()),
+        };
+        std::fs::write(base.join("colmap/active.json"), serde_json::to_vec(&active).unwrap()).unwrap();
+        let resolved = resolve_tool("colmap", &base, &[]).unwrap();
+        assert_eq!(resolved.executable, base.join("colmap/4.2.1-cpu/bin").join(bin));
+        assert_eq!(resolved.version.as_deref(), Some("4.2.1"));
+        assert_eq!(resolved.active_record.unwrap().variant, "cpu");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -870,6 +917,7 @@ mod tests {
             source: "app_local".to_string(),
             lib_dirs: vec![base.join("bin")],
             qt_plugin_dir: Some(base.join("plugins")),
+            active_record: None,
         };
         let envs = resolved.build_env_overrides("colmap");
         assert!(envs.iter().any(|(k, v)| k == "PATH" && v.contains("bin")));

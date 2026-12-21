@@ -67,10 +67,12 @@
           "defaultVariant": "cpu",
           "variants": {
             "cuda": {
-              "sourceType": "github_release_asset",
-              "githubRepo": "colmap/colmap",
-              "assetPattern": "*windows*cuda*.zip",
-              "assetExcludePattern": "*nocuda*",
+              "sourceType": "direct_url",
+              "version": "4.2.1",
+              "url": "https://github.com/colmap/colmap/releases/download/4.2.1/colmap-x64-windows-cuda.zip",
+              "sha256": "e9c5cbd84c2ea986d2e970a2473fc2d2e6b34a2cdcf5d3df2765c319a63af881",
+              "cudaVersion": "13.2",
+              "nvidiaDriverBranch": 595,
               "archive": "zip",
               "executable": "bin/colmap.exe",
               "libDirs": ["bin", "lib"],
@@ -79,9 +81,10 @@
               "systemBinaryNames": ["colmap.exe", "COLMAP.bat"]
             },
             "cpu": {
-              "sourceType": "github_release_asset",
-              "githubRepo": "colmap/colmap",
-              "assetPattern": "*windows*nocuda*.zip",
+              "sourceType": "direct_url",
+              "version": "4.2.1",
+              "url": "https://github.com/colmap/colmap/releases/download/4.2.1/colmap-x64-windows-nocuda.zip",
+              "sha256": "c493d88cb4a43f21afba42cb55bf786e5434a0420e73db0ba1454c5d8b3686ae",
               "archive": "zip",
               "executable": "bin/colmap.exe",
               "libDirs": ["bin", "lib"],

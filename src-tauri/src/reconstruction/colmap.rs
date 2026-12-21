@@ -46,16 +46,21 @@ fn query_colmap_version(colmap_exe: &Path) -> Option<String> {
 pub async fn execute_colmap_run(
     manager: &ProcessManager,
     app: &AppHandle,
-    colmap: &Path,
+    tool: &crate::tool_manager::ResolvedTool,
+    gpu_decision: Option<&crate::tool_manager::colmap_gpu::ColmapGpuDecision>,
     project_dir: &Path,
     req: &GeometryRunRequest,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<Option<(String, PathBuf, GeometryQualityReport, ColmapSparseSnapshot)>, String> {
+    let colmap = tool.executable.as_path();
+    let use_gpu = req.use_gpu_colmap.unwrap_or(true);
     let config_val = serde_json::json!({
         "engine": "colmap",
         "cameraType": req.camera_type.as_deref().unwrap_or("perspective"),
         "matcherType": req.matcher_type.as_deref().unwrap_or("sequential"),
-        "useGpuColmap": req.use_gpu_colmap.unwrap_or(true),
+        "useGpuColmap": use_gpu,
+        "effectiveUseGpuColmap": use_gpu,
+        "colmapGpuCompatibility": gpu_decision,
         "selectedMediaIds": req.selected_media_ids,
         "cameraSharing": "single_if_same_dimensions",
         "baseGeometryRunId": req.base_geometry_run_id,
@@ -88,6 +93,11 @@ pub async fn execute_colmap_run(
             }
         }
     };
+    let device = if use_gpu { "GPU" } else { "CPU" };
+    let reason = gpu_decision.map_or("用户关闭了 GPU 加速。", |decision| decision.message.as_str());
+    let device_msg = format!("[Studio] [{run_id}] COLMAP 特征提取和匹配使用 {device}。{reason}");
+    write_run_log(&device_msg);
+    emit_stage_log(app, "colmap", device_msg);
 
     let prep_project = project_dir.to_path_buf();
     let prep_run_id = run_id.clone();
@@ -191,7 +201,7 @@ pub async fn execute_colmap_run(
     if let Some(plan) = &incremental {
         feat_args.extend(["--image_list_path".to_string(), plan.feature_list.to_string_lossy().to_string()]);
     }
-    if !req.use_gpu_colmap.unwrap_or(true) {
+    if !use_gpu {
         feat_args.push("--FeatureExtraction.use_gpu".to_string());
         feat_args.push("0".to_string());
     }
@@ -223,6 +233,9 @@ pub async fn execute_colmap_run(
             return Ok(None);
         }
         Err(e) => {
+            let failure = format!("[Studio] [{run_id}] 特征提取失败 ({device})：{e}");
+            write_run_log(&failure);
+            emit_stage_log(app, "colmap", failure);
             update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
             return Err(e);
         }
@@ -259,7 +272,7 @@ pub async fn execute_colmap_run(
     if let Some(plan) = &incremental {
         match_args.extend(["--match_type".to_string(), "pairs".to_string(), "--match_list_path".to_string(), plan.match_list.to_string_lossy().to_string()]);
     }
-    if !req.use_gpu_colmap.unwrap_or(true) {
+    if !use_gpu {
         match_args.push("--FeatureMatching.use_gpu".to_string());
         match_args.push("0".to_string());
     }
@@ -291,6 +304,9 @@ pub async fn execute_colmap_run(
             return Ok(None);
         }
         Err(e) => {
+            let failure = format!("[Studio] [{run_id}] 特征匹配失败 ({device})：{e}");
+            write_run_log(&failure);
+            emit_stage_log(app, "colmap", failure);
             update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
             return Err(e);
         }

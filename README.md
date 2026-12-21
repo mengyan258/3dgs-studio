@@ -68,6 +68,8 @@ pnpm dev
 
 这些大型资源已被 Git 忽略，需要另行准备。启动应用后，在工具设置中检查检测结果和路径。AI 引擎包支持本地离线导入与在线下载，可填写压缩包 SHA-256 校验值。
 
+Windows 启动时会检查已安装的 COLMAP 和 NVIDIA 驱动，并从发布清单里优先推荐兼容的 CUDA 包。清单可登记多个经过验证的 CUDA 构建及各自的最低驱动。目前内置 COLMAP 4.2.1 的 CUDA 13.2 版（R595 或更新驱动）和 CPU 版。没有匹配的 CUDA 包时，界面会给出驱动要求和 CPU 版的下载选项。使用 CPU 仍需手动取消 GPU 加速。已启动任务的设备和失败信息记录在该次重建的 `logs/run.log`。
+
 AI 适配器位于 `src-tauri/python/`，依赖清单见 [requirements-ai.txt](src-tauri/python/requirements-ai.txt)。准备依赖时应使用工具区内的独立运行时，再将运行时与权重一起交付。开发态从工具区探测资源，发布态同时支持安装资源目录。
 
 ## 使用流程

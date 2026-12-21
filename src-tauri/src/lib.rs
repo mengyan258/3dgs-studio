@@ -104,8 +104,13 @@ fn exit_app(app: AppHandle) {
 }
 
 #[tauri::command]
-fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
-    detect_toolchain_with_app(Some(&app))
+async fn get_toolchain_info(app: AppHandle) -> ToolchainInfo {
+    let mut info = detect_toolchain_with_app(Some(&app));
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        let tool = env_detector::resolve_managed_tool("colmap");
+        info.colmap_gpu = Some(tool_manager::colmap_gpu::installed(tool.as_ref()).await);
+    }
+    info
 }
 
 #[tauri::command]

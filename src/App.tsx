@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   AiEnvReport,
   AppPaths,
@@ -54,6 +55,7 @@ export function App() {
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
   const [restoringProject, setRestoringProject] = useState(initialRoute.page === "workspace");
   const [showToolsModal, setShowToolsModal] = useState(false);
+  const checkedColmapOnStartup = useRef(false);
 
   const [staticPort, setStaticPort] = useState<number | null>(null);
   const [activeModelPath, setActiveModelPath] = useState(
@@ -115,6 +117,26 @@ export function App() {
       .then(setToolchain)
       .catch((e) => appendSystemLog(`[Toolchain] 检测失败: ${String(e)}`));
   }, [appendSystemLog]);
+
+  useEffect(() => {
+    if (!toolchain || runningStage || showToolsModal || checkedColmapOnStartup.current) return;
+    checkedColmapOnStartup.current = true;
+    const gpu = toolchain?.colmapGpu;
+    const download = gpu?.recommendedDownload;
+    if (!gpu || !download) return;
+    const target = download.cudaVersion ? `CUDA ${download.cudaVersion} 版` : "CPU 版";
+    void confirm(
+      `${gpu.message}\n\n建议下载 COLMAP ${download.version} ${target}。`,
+      { title: "COLMAP 安装建议", kind: "info", okLabel: "前往下载", cancelLabel: "稍后" }
+    )
+      .then((accepted) => { if (accepted) setShowToolsModal(true); })
+      .catch((err) => appendSystemLog(`[COLMAP] 无法显示安装提示: ${String(err)}`));
+  }, [toolchain, runningStage, showToolsModal, appendSystemLog]);
+
+  const openToolsModal = useCallback(() => {
+    setShowToolsModal(true);
+    refreshToolchain();
+  }, [refreshToolchain]);
 
   const probeAiEnv = useCallback(() => {
     setProbingAi(true);
@@ -546,7 +568,7 @@ export function App() {
           toolchain={toolchain}
           onRefreshProjects={refreshProjects}
           onOpenProject={handleOpenProject}
-          onOpenToolsModal={() => setShowToolsModal(true)}
+          onOpenToolsModal={openToolsModal}
           onLog={appendSystemLog}
         />
       )}
@@ -587,7 +609,7 @@ export function App() {
           onModelPathChange={handleModelPathChange}
           onSelectGeometrySnapshot={setColmapSnapshot}
           onRefreshProject={refreshActiveProject}
-          onOpenToolsModal={() => setShowToolsModal(true)}
+          onOpenToolsModal={openToolsModal}
           onStopProcess={handleStop}
           onClearLogs={() => setLogs([])}
           onSystemLog={appendSystemLog}

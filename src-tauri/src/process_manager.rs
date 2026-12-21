@@ -473,21 +473,30 @@ impl ProcessManager {
                 .await.map_err(|e| format!("检查续建版本任务异常: {e}"))??;
         }
 
-        let colmap_exe_opt = if engine_norm == "colmap" {
-            let tc = detect_toolchain();
-            Some(PathBuf::from(tc.colmap_path.ok_or_else(|| {
-                "未检测到 COLMAP，请在「工具链设置」中自动下载或安装".to_string()
-            })?))
-        } else {
-            None
-        };
-
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        {
+        let (colmap_tool, colmap_gpu) = {
             let mut guard = self.active.lock().await;
             if guard.is_some() {
                 return Err("已有正在运行的任务，请先停止当前任务".to_string());
             }
+            let tool = if engine_norm == "colmap" {
+                Some(resolve_managed_tool("colmap").ok_or_else(|| {
+                    "未检测到 COLMAP，请在「环境与工具链管理」中下载".to_string()
+                })?)
+            } else {
+                None
+            };
+            let gpu = if let Some(tool) = tool.as_ref().filter(|_| req.use_gpu_colmap.unwrap_or(true)) {
+                let decision = crate::tool_manager::colmap_gpu::installed(Some(tool)).await;
+                if !decision.allowed {
+                    let reason = format!("COLMAP GPU 不可用。{}", decision.message);
+                    crate::app_logger::log_line("colmap", "system", &reason);
+                    return Err(reason);
+                }
+                Some(decision)
+            } else {
+                None
+            };
             *guard = Some(ActiveProcess {
                 stage: engine_norm.to_string(),
                 project_dir: Some(req.project_dir.clone()),
@@ -496,7 +505,8 @@ impl ProcessManager {
                 job: None,
                 cancel_tx: Some(cancel_tx),
             });
-        }
+            (tool, gpu)
+        };
 
         let _ = app.emit(
             "process-status",
@@ -530,7 +540,8 @@ impl ProcessManager {
                 execute_colmap_run(
                     &manager_clone,
                     &app_clone,
-                    colmap_exe_opt.as_ref().unwrap(),
+                    colmap_tool.as_ref().unwrap(),
+                    colmap_gpu.as_ref(),
                     &project_dir,
                     &req,
                     &mut cancel_rx,
@@ -1215,6 +1226,10 @@ pub(crate) async fn run_step_command_with_colmap(
 
     let exit = status.map_err(|e| format!("等待命令退出失败: {e}"))?;
     if !exit.success() {
+        #[cfg(windows)]
+        if let Some(code) = exit.code().filter(|code| *code < 0) {
+            return Err(format!("命令异常终止: {code} (0x{:08X})", code as u32));
+        }
         return Err(format!("命令退出码异常: {:?}", exit.code()));
     }
     Ok(true)

@@ -891,8 +891,16 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         },
       });
     } catch (err) {
-      setGeometryStartError(String(err));
-      onSystemLog(`[COLMAP Error] ${String(err)}`);
+      const error = String(err);
+      setGeometryStartError(error);
+      onSystemLog(`[COLMAP Error] ${error}`);
+      if (useGpuColmap && error.startsWith("COLMAP GPU 不可用。")) {
+        const openTools = await confirm(
+          `${error}\n\n可在工具链中查看推荐安装包。如需使用 CPU，请手动取消勾选 GPU 加速后重新开始。`,
+          { title: "无法启动 GPU 重建", kind: "warning", okLabel: "打开工具管理", cancelLabel: "关闭" }
+        ).catch(() => false);
+        if (openTools) onOpenToolsModal();
+      }
     } finally {
       setStartingGeometry(false);
     }
@@ -1873,6 +1881,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           />
                           使用 GPU 加速特征提取与匹配
                         </label>
+                        {useGpuColmap && toolchain?.colmapGpu && !toolchain.colmapGpu.allowed && (
+                          <small className="muted">{toolchain.colmapGpu.message}</small>
+                        )}
                         <button
                           className="primary-btn full-width"
                           disabled={
