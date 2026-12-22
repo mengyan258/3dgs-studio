@@ -1,0 +1,311 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  CaptureFrameItem,
+  CaptureProjectItem,
+  CaptureSessionItem,
+  DeleteProjectImpact,
+  DeviceCapabilities,
+  ExportResult,
+  SessionQualitySummary,
+} from "../types";
+
+export interface CapturePlatformBridge {
+  readonly isTauriBackend: boolean;
+  getCapabilities(): Promise<DeviceCapabilities>;
+  requestCameraPermission(): Promise<DeviceCapabilities["cameraPermission"]>;
+  startPreview(): Promise<void>;
+  stopPreview(): Promise<void>;
+  capturePhoto(sessionId: string): Promise<{ frameId: string; width: number; height: number; byteLen: number; tUs: number }>;
+  exportPackage(
+    projectId: string,
+    projectName: string,
+    sessionIds: string[],
+    frameCount: number,
+    estimatedBytes: number,
+    outputPath?: string
+  ): Promise<ExportResult>;
+  getAvailableSpaceBytes(): Promise<number | null>;
+  // Real Rust backend hooks (used when running inside Tauri host).
+  listProjects?(): Promise<CaptureProjectItem[]>;
+  createProject?(name: string): Promise<CaptureProjectItem>;
+  deleteProjectImpact?(projectId: string): Promise<DeleteProjectImpact>;
+  deleteProject?(projectId: string): Promise<void>;
+  createSession?(projectId: string, parentSessionId: string | null, kind: "capture" | "reshoot" | "reselection"): Promise<CaptureSessionItem>;
+  setFrameSelected?(sessionId: string, frameId: string, selected: boolean): Promise<void>;
+  branchReselection?(projectId: string, sourceSessionId: string, selectedFrameIds: string[]): Promise<CaptureSessionItem>;
+  analyzeSessionQuality?(sessionId: string): Promise<SessionQualitySummary>;
+  clearThumbnailCache?(): Promise<number>;
+}
+
+function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
+  );
+}
+
+/**
+ * Real bridge that invokes `apps/capture/src-tauri/src/commands.rs` through Tauri IPC.
+ */
+export function createTauriCaptureBridge(): CapturePlatformBridge {
+  return {
+    isTauriBackend: true,
+    async getCapabilities() {
+      return invoke<DeviceCapabilities>("capture_get_capabilities");
+    },
+    async requestCameraPermission() {
+      return invoke<DeviceCapabilities["cameraPermission"]>("capture_request_camera_permission");
+    },
+    async startPreview() {
+      await invoke("capture_start_preview");
+    },
+    async stopPreview() {
+      await invoke("capture_stop_preview");
+    },
+    async capturePhoto(sessionId) {
+      return invoke("capture_photo", { sessionId });
+    },
+    async exportPackage(projectId, projectName, sessionIds, frameCount, estimatedBytes, outputPath) {
+      try {
+        const res = await invoke<{
+          packageId: string;
+          outputPath: string;
+          packageBytes: number;
+          frameCount: number;
+        }>("capture_export_sessions_v1", {
+          projectId,
+          sessionIds,
+          outputPath: outputPath ?? `${projectName}.gsCapture`,
+        });
+        return {
+          status: "succeeded",
+          packageId: res.packageId,
+          frameCount: res.frameCount,
+          estimatedBytes: res.packageBytes,
+          targetLabel: res.outputPath,
+          message: `已导出并回读校验 ${res.frameCount} 张照片（${res.packageId}）。`,
+        };
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("EXPORT_CANCELLED")) {
+          return {
+            status: "cancelled",
+            frameCount,
+            estimatedBytes,
+            message: "导出已取消，源会话与旧导出保持不变。",
+          };
+        }
+        return {
+          status: "failed",
+          frameCount,
+          estimatedBytes,
+          message: `导出失败：${msg}`,
+        };
+      }
+    },
+    async getAvailableSpaceBytes() {
+      return null;
+    },
+    async listProjects() {
+      const projects = await invoke<
+        Array<{ projectId: string; name: string; createdAt: string; updatedAt: string }>
+      >("capture_list_projects");
+      const hydrated: CaptureProjectItem[] = [];
+      for (const p of projects) {
+        const sessions = await invoke<
+          Array<{
+            sessionId: string;
+            projectId: string;
+            parentSessionId?: string | null;
+            kind: "capture" | "reshoot" | "reselection";
+            createdAt: string;
+            exportedAt?: string | null;
+          }>
+        >("capture_list_sessions", { projectId: p.projectId });
+        const hydratedSessions: CaptureSessionItem[] = [];
+        for (const s of sessions) {
+          const frames = await invoke<CaptureFrameItem[]>("capture_list_frames", {
+            sessionId: s.sessionId,
+          });
+          hydratedSessions.push({ ...s, frames });
+        }
+        hydrated.push({ ...p, sessions: hydratedSessions });
+      }
+      return hydrated;
+    },
+    async createProject(name) {
+      const p = await invoke<{
+        projectId: string;
+        name: string;
+        createdAt: string;
+        updatedAt: string;
+      }>("capture_create_project", { name });
+      return { ...p, sessions: [] };
+    },
+    async deleteProjectImpact(projectId) {
+      return invoke<DeleteProjectImpact>("capture_project_delete_impact", { projectId });
+    },
+    async deleteProject(projectId) {
+      await invoke("capture_delete_project", { projectId });
+    },
+    async createSession(projectId, parentSessionId, kind) {
+      const s = await invoke<{
+        sessionId: string;
+        projectId: string;
+        parentSessionId?: string | null;
+        kind: "capture" | "reshoot" | "reselection";
+        createdAt: string;
+        exportedAt?: string | null;
+      }>("capture_create_session", { projectId, parentSessionId, kind });
+      return { ...s, frames: [] };
+    },
+    async setFrameSelected(sessionId, frameId, selected) {
+      await invoke("capture_set_frame_selected", { sessionId, frameId, selected });
+    },
+    async branchReselection(projectId, sourceSessionId, selectedFrameIds) {
+      const s = await invoke<{
+        sessionId: string;
+        projectId: string;
+        parentSessionId?: string | null;
+        kind: "capture" | "reshoot" | "reselection";
+        createdAt: string;
+        exportedAt?: string | null;
+      }>("capture_branch_reselection_session", {
+        projectId,
+        sourceSessionId,
+        selectedFrameIds,
+      });
+      const frames = await invoke<CaptureFrameItem[]>("capture_list_frames", {
+        sessionId: s.sessionId,
+      });
+      return { ...s, frames };
+    },
+    async analyzeSessionQuality(sessionId) {
+      return invoke<SessionQualitySummary>("capture_analyze_session_quality", { sessionId });
+    },
+    async clearThumbnailCache() {
+      const res = await invoke<{ freedBytes: number }>("capture_clear_thumbnail_cache");
+      return res.freedBytes;
+    },
+  };
+}
+
+/**
+ * Production fallback when native camera plugin is not linked.
+ * Never fakes camera availability or captured frames.
+ */
+export function createUnavailableNativeBridge(): CapturePlatformBridge {
+  const caps: DeviceCapabilities = {
+    platform: "web-unlinked",
+    tier: "unsupported",
+    cameraPermission: "notDetermined",
+    photoCapture: {
+      available: false,
+      reason: "当前构建未链接原生相机插件，仅可查看、整理和导出已有本地项目。",
+    },
+    videoCapture: { available: false, reason: "首版仅启用照片模式。" },
+    cameraIntrinsics: { available: false, reason: "无原生相机内参。" },
+    imu: { available: false, reason: "基础包不包含传感器轨迹。" },
+    spatialTracking: { available: false, reason: "未检测到已验证的 AR 服务。" },
+    depth: { available: false, reason: "无深度硬件或未验证。" },
+    fileExport: { available: true, reason: null },
+    hardwareVerified: false,
+    isSimulator: false,
+  };
+
+  return {
+    isTauriBackend: false,
+    async getCapabilities() {
+      return caps;
+    },
+    async requestCameraPermission() {
+      return "denied";
+    },
+    async startPreview() {
+      throw new Error("未链接原生相机插件，无法开启取景预览");
+    },
+    async stopPreview() {},
+    async capturePhoto() {
+      throw new Error("未链接原生相机插件，无法拍摄照片");
+    },
+    async exportPackage(_projectId, projectName, sessionIds, frameCount, estimatedBytes) {
+      return {
+        status: "failed",
+        frameCount,
+        estimatedBytes,
+        message: `请通过原生文件选择器完成「${projectName}」(${sessionIds.length} 个会话) 的 .gsCapture 导出。`,
+      };
+    },
+    async getAvailableSpaceBytes() {
+      return null;
+    },
+  };
+}
+
+/**
+ * Clearly-labeled browser simulator strictly for local UI debugging.
+ * Never used in production builds (`import.meta.env.DEV` guard).
+ */
+export function createDevSimulatorBridge(): CapturePlatformBridge {
+  let permission: DeviceCapabilities["cameraPermission"] = "notDetermined";
+  let seq = 0;
+
+  return {
+    isTauriBackend: false,
+    async getCapabilities() {
+      return {
+        platform: "browser-dev-sim",
+        tier: "photoOnly",
+        cameraPermission: permission,
+        photoCapture: { available: true, reason: null },
+        videoCapture: { available: false, reason: "模拟模式仅支持基础拍照" },
+        cameraIntrinsics: { available: false, reason: "模拟模式无标定内参" },
+        imu: { available: false, reason: "模拟模式无 IMU" },
+        spatialTracking: { available: false, reason: "模拟模式无 AR 追踪" },
+        depth: { available: false, reason: "模拟模式无深度" },
+        fileExport: { available: true, reason: null },
+        hardwareVerified: false,
+        isSimulator: true,
+      };
+    },
+    async requestCameraPermission() {
+      permission = "granted";
+      return permission;
+    },
+    async startPreview() {},
+    async stopPreview() {},
+    async capturePhoto() {
+      seq += 1;
+      return {
+        frameId: String(seq).padStart(6, "0"),
+        width: 4032,
+        height: 3024,
+        byteLen: 1_850_000,
+        tUs: seq * 420_000,
+      };
+    },
+    async exportPackage(_projectId, projectName, sessionIds, frameCount, estimatedBytes) {
+      return {
+        status: "succeeded",
+        packageId: `pkg_sim_${Date.now().toString(36)}`,
+        frameCount,
+        estimatedBytes,
+        targetLabel: `${projectName}.gsCapture`,
+        message: `调试模拟：已生成 ${sessionIds.length} 个会话、${frameCount} 张照片的 v1 导出预览。`,
+      };
+    },
+    async getAvailableSpaceBytes() {
+      return 32 * 1024 * 1024 * 1024;
+    },
+  };
+}
+
+export function createCaptureBridge(): CapturePlatformBridge {
+  if (isTauriRuntime()) {
+    return createTauriCaptureBridge();
+  }
+  if (import.meta.env.DEV) {
+    return createDevSimulatorBridge();
+  }
+  return createUnavailableNativeBridge();
+}

@@ -1,0 +1,25 @@
+[package]
+name = "capture-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "3DGS Capture offline mobile app backend (local store, quality hints, v1 exporter)"
+publish = false
+
+[lib]
+name = "capture_app_lib"
+crate-type = ["rlib"]
+
+# Independent Cargo dependencies: never pulls desktop wgpu, CubeCL, Brush, Python,
+# or AI-Pack dependencies into the mobile build.
+[dependencies]
+capture-format = { path = "../../../crates/capture-format" }
+capture-lan = { path = "../../../crates/capture-lan" }
+tauri-plugin-capture = { path = "../../../plugins/tauri-plugin-capture" }
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
