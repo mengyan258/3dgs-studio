@@ -1,5 +1,8 @@
+pub mod alignment;
 pub mod artifact;
 pub mod colmap;
+pub mod diagnostics;
+pub mod ground_plane;
 pub mod vggt;
 pub mod registration;
 pub mod incremental;
@@ -226,40 +229,93 @@ pub fn resolve_geometry_run_dataset_dir(
     Ok((run, dataset_dir))
 }
 
-/// Load sparse snapshot for a specific `run_id`, or for a specific `model_ply_path` (strictly via its recorded
-/// `geometry_run_id` without guessing), or for the project's active geometry run.
+/// Load sparse snapshot for a specific `run_id`, or for a specific `model_ply_path` (preferring its
+/// frozen `input-dataset` so overlay cameras match the model's exact training alignment, falling back
+/// to its recorded `geometry_run_id` without guessing), or for the project's active geometry run.
+/// When `apply_alignment` is true, any valid active `geometry-alignment.json` is applied in memory.
 pub fn load_geometry_sparse_snapshot(
     project_dir: &Path,
     run_id_opt: Option<&str>,
     model_ply_path_opt: Option<&str>,
 ) -> Result<ColmapSparseSnapshot, String> {
-    let effective_run_id: Option<String> = if let Some(rid) = run_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(rid.to_string())
-    } else if let Some(ply_path) = model_ply_path_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        let conn = open_project_db(project_dir)?;
-        let geo_id: Option<String> = conn
-            .query_row(
-                "SELECT geometry_run_id FROM model_versions WHERE ply_path = ?1 ORDER BY rowid DESC LIMIT 1",
-                rusqlite::params![ply_path],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        match geo_id {
-            Some(id) if !id.trim().is_empty() => Some(id),
-            _ => {
-                return Err("MODEL_GEOMETRY_UNRECORDED:该历史模型未记录几何来源，可在版本列表中手动关联几何版本后叠加相机".to_string());
+    load_geometry_sparse_snapshot_ex(project_dir, run_id_opt, model_ply_path_opt, true)
+}
+
+pub fn load_geometry_sparse_snapshot_ex(
+    project_dir: &Path,
+    run_id_opt: Option<&str>,
+    model_ply_path_opt: Option<&str>,
+    apply_alignment: bool,
+) -> Result<ColmapSparseSnapshot, String> {
+    let explicit_run_id = run_id_opt.map(str::trim).filter(|s| !s.is_empty());
+    let mut frozen_model_geo_id: Option<String> = None;
+
+    if explicit_run_id.is_none() {
+        if let Some(ply_path) = model_ply_path_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            let conn = open_project_db(project_dir)?;
+            let row: Option<(Option<String>, String)> = conn
+                .query_row(
+                    "SELECT geometry_run_id, ply_path FROM model_versions WHERE ply_path = ?1 ORDER BY rowid DESC LIMIT 1",
+                    rusqlite::params![ply_path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            match row {
+                Some((geo_id, recorded_ply)) => {
+                    // Prefer the model's own frozen `input-dataset/sparse/0` when present so later
+                    // alignment edits on the geometry run never shift an older model's overlay.
+                    let frozen_ds = Path::new(&recorded_ply)
+                        .parent()
+                        .map(|p| p.join("input-dataset"));
+                    if let Some(ref fds) = frozen_ds {
+                        if resolve_sparse_model_files(fds).is_ok() {
+                            let mut snap = load_sparse_snapshot_from_dataset_dir(fds)?;
+                            snap.run_id = geo_id.filter(|s| !s.trim().is_empty());
+                            snap.project_dir = Some(project_dir.to_string_lossy().to_string());
+                            return Ok(snap);
+                        }
+                    }
+                    match geo_id {
+                        Some(id) if !id.trim().is_empty() => {
+                            frozen_model_geo_id = Some(id);
+                        }
+                        _ => {
+                            return Err("MODEL_GEOMETRY_UNRECORDED:该历史模型未记录几何来源，可在版本列表中手动关联几何版本后叠加相机".to_string());
+                        }
+                    }
+                }
+                None => {
+                    return Err("MODEL_GEOMETRY_UNRECORDED:该历史模型未记录几何来源，可在版本列表中手动关联几何版本后叠加相机".to_string());
+                }
             }
         }
-    } else {
-        None
-    };
+    }
+
+    let effective_run_id = explicit_run_id
+        .map(str::to_string)
+        .or(frozen_model_geo_id);
 
     let (run, dataset_dir) = resolve_geometry_run_dataset_dir(project_dir, effective_run_id.as_deref())?;
     let mut snap = load_sparse_snapshot_from_dataset_dir(&dataset_dir)?;
     snap.run_id = Some(run.id.clone());
     snap.project_dir = Some(project_dir.to_string_lossy().to_string());
     snap.engine = Some(run.engine.clone());
+
+    // Apply valid active alignment record in memory when requested (never mutates source files).
+    if apply_alignment {
+        if let Ok((sparse_dir, is_bin)) = resolve_sparse_model_files(&dataset_dir) {
+            if let Ok(hashes) = alignment::compute_sparse_dir_hashes(&sparse_dir, is_bin) {
+                let run_root = PathBuf::from(&run.output_dir);
+                if let Ok((Some(rec), false)) =
+                    alignment::load_active_alignment_record(&run_root, &hashes)
+                {
+                    if !rec.is_identity {
+                        alignment::apply_alignment_to_snapshot_preview(&mut snap, &rec);
+                    }
+                }
+            }
+        }
+    }
 
     // Enrich with quality.json if available
     if let Some(ref qstr) = run.quality_json {

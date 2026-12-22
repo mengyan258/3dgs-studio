@@ -859,8 +859,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     setSceneGeoNote(`已绑定几何版本: ${ver.geometryRunId}`);
     invoke<ColmapSparseSnapshot>("get_geometry_sparse_data", {
       projectDir: project.summary.projectDir,
-      runId: ver.geometryRunId,
-      modelPlyPath: null,
+      runId: null,
+      modelPlyPath: resolvedModelPath,
+      applyAlignment: true,
     })
       .then(setSceneBoundSnapshot)
       .catch(() => setSceneBoundSnapshot(null));
@@ -2177,11 +2178,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                               className="version-row"
                               style={{
                                 cursor: "pointer",
-                                borderColor: isInspected ? "#38bdf8" : undefined,
                                 flexDirection: "column",
                                 alignItems: "stretch",
                                 gap: 4,
                                 padding: "8px 10px",
+                                borderColor: isInspected ? "#38bdf8" : undefined,
                                 background: isInspected ? "rgba(56, 189, 248, 0.08)" : undefined,
                               }}
                               onClick={() => r.status === "completed" && handleInspectGeometryRun(r.id)}
@@ -2642,11 +2643,22 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       runningEngine={runningEngine || geoEngine}
                       hasColmap={project.summary.hasGeometry}
                       keepImageCount={project.summary.keepImageCount}
+                      staticPort={staticPort}
                       colmapStatus={
                         lastProcessStatus?.stage === "colmap" || lastProcessStatus?.stage === "vggt"
                           ? lastProcessStatus.status
                           : null
                       }
+                      onAlignmentSaved={(runId) => {
+                        invoke<ColmapSparseSnapshot>("get_geometry_sparse_data", {
+                          projectDir: project.summary.projectDir,
+                          runId,
+                          modelPlyPath: null,
+                          applyAlignment: true,
+                        })
+                          .then((snap) => onSelectGeometrySnapshot(snap))
+                          .catch((err) => onSystemLog(`[Alignment Refresh Error] ${String(err)}`));
+                      }}
                     />
                   </Suspense>
                 ) : trainMode === "large-scene" ? (

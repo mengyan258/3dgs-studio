@@ -723,16 +723,76 @@ async fn get_geometry_sparse_data(
     project_dir: String,
     run_id: Option<String>,
     model_ply_path: Option<String>,
+    apply_alignment: Option<bool>,
 ) -> Result<ColmapSparseSnapshot, String> {
     tokio::task::spawn_blocking(move || {
-        load_geometry_sparse_snapshot(
+        reconstruction::load_geometry_sparse_snapshot_ex(
             Path::new(&project_dir),
             run_id.as_deref(),
             model_ply_path.as_deref(),
+            apply_alignment.unwrap_or(true),
         )
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn get_geometry_alignment(
+    project_dir: String,
+    run_id: String,
+) -> Result<reconstruction::alignment::GeometryAlignmentState, String> {
+    tokio::task::spawn_blocking(move || {
+        reconstruction::alignment::load_geometry_alignment_state(Path::new(&project_dir), &run_id)
+    })
+    .await
+    .map_err(|e| format!("读取坐标校正状态任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_geometry_diagnostics(
+    project_dir: String,
+    run_id: String,
+) -> Result<reconstruction::diagnostics::GeometryDiagnosticsReport, String> {
+    tokio::task::spawn_blocking(move || {
+        reconstruction::diagnostics::load_geometry_diagnostics(Path::new(&project_dir), &run_id)
+    })
+    .await
+    .map_err(|e| format!("读取轨迹诊断任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn preview_geometry_alignment(
+    project_dir: String,
+    run_id: String,
+    params: reconstruction::alignment::AlignmentEditParams,
+) -> Result<reconstruction::alignment::GeometryAlignmentRecord, String> {
+    tokio::task::spawn_blocking(move || {
+        reconstruction::alignment::preview_geometry_alignment(
+            Path::new(&project_dir),
+            &run_id,
+            &params,
+        )
+    })
+    .await
+    .map_err(|e| format!("预览坐标校正任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn save_geometry_alignment(
+    project_dir: String,
+    run_id: String,
+    params: reconstruction::alignment::AlignmentEditParams,
+) -> Result<reconstruction::alignment::GeometryAlignmentRecord, String> {
+    tokio::task::spawn_blocking(move || {
+        reconstruction::alignment::save_geometry_alignment(
+            Path::new(&project_dir),
+            &run_id,
+            &params,
+        )
+    })
+    .await
+    .map_err(|e| format!("保存坐标校正任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1075,6 +1135,10 @@ pub fn run() {
             crop_ply,
             get_colmap_sparse_data,
             get_geometry_sparse_data,
+            get_geometry_alignment,
+            get_geometry_diagnostics,
+            preview_geometry_alignment,
+            save_geometry_alignment,
             get_geometry_registration_report,
             scene_commands::list_model_assets,
             scene_commands::import_model_asset,

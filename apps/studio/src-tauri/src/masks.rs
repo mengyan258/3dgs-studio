@@ -825,17 +825,73 @@ pub fn materialize_training_input_dataset(
     std::fs::create_dir_all(&dst_images).map_err(|e| format!("创建训练输入图像目录失败: {e}"))?;
     std::fs::create_dir_all(&dst_sparse).map_err(|e| format!("创建训练输入稀疏目录失败: {e}"))?;
 
-    // Copy sparse model (or transforms.json for legacy)
+    // Copy sparse model (applying locked coordinate alignment once when present), or transforms.json for legacy.
     let transforms = src_dataset_dir.join("transforms.json");
+    let mut alignment_summary = serde_json::Value::Null;
     if let Ok((src_sparse, is_bin)) = resolve_sparse_model_files(&src_dataset_dir) {
-        let files = if is_bin {
-            ["cameras.bin", "images.bin", "points3D.bin"]
+        let run = get_recon_run(project_dir, geometry_run_id)?;
+        let run_root = PathBuf::from(&run.output_dir);
+        let src_hashes = crate::reconstruction::alignment::compute_sparse_dir_hashes(&src_sparse, is_bin)?;
+        let (active_alignment, hash_mismatch) =
+            crate::reconstruction::alignment::load_active_alignment_record(&run_root, &src_hashes)?;
+        if hash_mismatch {
+            return Err(
+                "ALIGNMENT_HASH_MISMATCH:几何版本的源稀疏文件已变更，当前坐标校正记录与源文件哈希不匹配，请先在「03 几何重建」重新确认校正后再训练"
+                    .to_string(),
+            );
+        }
+
+        if let Some(rec) = active_alignment {
+            if rec.is_identity {
+                let files = if is_bin {
+                    ["cameras.bin", "images.bin", "points3D.bin"]
+                } else {
+                    ["cameras.txt", "images.txt", "points3D.txt"]
+                };
+                for f in files {
+                    std::fs::copy(src_sparse.join(f), dst_sparse.join(f))
+                        .map_err(|e| format!("复制稀疏模型文件 {f} 失败: {e}"))?;
+                }
+            } else {
+                let verify = crate::reconstruction::alignment::write_aligned_sparse_copy(
+                    &src_sparse,
+                    &dst_sparse,
+                    is_bin,
+                    rec.rotation,
+                    rec.translation,
+                )?;
+                let frozen_rec_path = input_ds.join("alignment.json");
+                let frozen_json = serde_json::json!({
+                    "record": rec,
+                    "verification": verify,
+                    "fingerprint": crate::reconstruction::alignment::record_fingerprint(&rec),
+                });
+                let frozen_str = serde_json::to_string_pretty(&frozen_json)
+                    .map_err(|e| format!("序列化冻结校正信息失败: {e}"))?;
+                crate::reconstruction::alignment::write_json_atomic(&frozen_rec_path, &frozen_str)?;
+            }
+            alignment_summary = serde_json::json!({
+                "revision": rec.revision,
+                "basis": rec.basis.as_str(),
+                "isIdentity": rec.is_identity,
+                "fingerprint": crate::reconstruction::alignment::record_fingerprint(&rec),
+                "dataUpTarget": rec.data_up_target,
+                "displayFlipConvention": rec.display_flip_convention,
+                "manualEulerDeg": rec.manual_euler_deg,
+                "pivot": rec.pivot,
+                "rotation": rec.rotation,
+                "translation": rec.translation,
+            });
         } else {
-            ["cameras.txt", "images.txt", "points3D.txt"]
-        };
-        for f in files {
-            std::fs::copy(src_sparse.join(f), dst_sparse.join(f))
-                .map_err(|e| format!("复制稀疏模型文件 {f} 失败: {e}"))?;
+            let files = if is_bin {
+                ["cameras.bin", "images.bin", "points3D.bin"]
+            } else {
+                ["cameras.txt", "images.txt", "points3D.txt"]
+            };
+            for f in files {
+                std::fs::copy(src_sparse.join(f), dst_sparse.join(f))
+                    .map_err(|e| format!("复制稀疏模型文件 {f} 失败: {e}"))?;
+            }
         }
     } else if transforms.is_file() {
         std::fs::copy(&transforms, input_ds.join("transforms.json"))
@@ -953,6 +1009,7 @@ pub fn materialize_training_input_dataset(
         "imageCount": images.len(),
         "inputDatasetDir": input_ds.to_string_lossy().to_string(),
         "mask": mask_summary,
+        "alignment": alignment_summary,
     });
     Ok((input_ds, summary))
 }

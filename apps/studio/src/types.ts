@@ -1151,3 +1151,207 @@ export interface LsParentRunSummary {
   createdAt: string;
   updatedAt: string;
 }
+
+export type AlignmentBasis =
+  | "identity"
+  | "camera_up"
+  | "trajectory_plane"
+  | "explicit_gravity"
+  | "manual_plane";
+
+export type AlignmentConfidence = "high" | "medium" | "low" | "unavailable";
+
+export interface GeometryAlignmentRecord {
+  schemaVersion: number;
+  geometryRunId: string;
+  revision: number;
+  updatedAt: string;
+  sourceSparseSha256: Record<string, string>;
+  dataUpTarget: [number, number, number];
+  displayFlipConvention: string;
+  quaternionOrder: string;
+  matrixLayout: string;
+  basis: AlignmentBasis;
+  pivot: [number, number, number];
+  autoRotation: number[][];
+  manualEulerDeg: [number, number, number];
+  rotation: number[][];
+  translation: [number, number, number];
+  quaternionWxyz: [number, number, number, number];
+  matrix4x4: number[][];
+  basisNote: string;
+  confidence: AlignmentConfidence;
+  supportRatio: number;
+  totalCameras: number;
+  warnings: string[];
+  isIdentity: boolean;
+}
+
+export interface AlignmentEstimateCandidate {
+  basis: AlignmentBasis;
+  available: boolean;
+  estimatedUp: [number, number, number] | null;
+  autoRotation: number[][];
+  confidence: AlignmentConfidence;
+  supportRatio: number;
+  supportedCameras: number;
+  totalCameras: number;
+  divergenceFromOtherDeg: number | null;
+  note: string;
+  warnings: string[];
+}
+
+export interface GeometryAlignmentState {
+  geometryRunId: string;
+  supported: boolean;
+  unsupportedReason: string | null;
+  sparseFormat: "bin" | "txt" | null;
+  sourceSparseSha256: Record<string, string>;
+  sourceHashMismatch: boolean;
+  corruptedError: string | null;
+  defaultPivot: [number, number, number];
+  activeRecord: GeometryAlignmentRecord | null;
+  revisionHistoryCount: number;
+  cameraUpCandidate: AlignmentEstimateCandidate;
+  trajectoryPlaneCandidate: AlignmentEstimateCandidate;
+  recommendedBasis: AlignmentBasis;
+  divergenceDeg: number | null;
+  globalWarnings: string[];
+  groundPlaneReport: GroundPlaneDetectionReport | null;
+}
+
+export type PlaneClassification =
+  | "ground_candidate"
+  | "wall_suspected"
+  | "ceiling_suspected"
+  | "slope_suspected"
+  | "low_support";
+
+export interface GroundPlaneCandidate {
+  id: string;
+  normal: [number, number, number];
+  center: [number, number, number];
+  inlierCount: number;
+  sampledPointCount: number;
+  inlierRatio: number;
+  angleToCameraUpDeg: number | null;
+  camerasAboveRatio: number;
+  spanRatio: number;
+  score: number;
+  classification: PlaneClassification;
+  confidence: AlignmentConfidence;
+  autoRotation: number[][];
+  note: string;
+}
+
+export interface GroundPlaneDetectionReport {
+  totalPoints: number;
+  downsampledPoints: number;
+  distanceThreshold: number;
+  sceneRadius: number;
+  candidates: GroundPlaneCandidate[];
+  bestGroundIndex: number | null;
+  warnings: string[];
+}
+
+export interface AlignmentEditParams {
+  basis: AlignmentBasis;
+  manualEulerDeg: [number, number, number];
+  pivot?: [number, number, number] | null;
+  gravityUp?: [number, number, number] | null;
+  planeNormal?: [number, number, number] | null;
+}
+
+export type TrajectoryOrderingMode = "frame_index" | "timestamp" | "filename_reference";
+
+export interface ImageDiagnosticMetric {
+  imageId: number;
+  name: string;
+  originalFileName: string;
+  imagePath: string;
+  batchId: string;
+  frameIndex: number | null;
+  timestampSecs: number | null;
+  validObservations: number;
+  medianReprojErrorPx: number | null;
+  reprojAvailable: boolean;
+  cameraModel: string;
+}
+
+export interface TrajectorySegmentDiagnostic {
+  segmentId: string;
+  batchId: string;
+  orderingMode: TrajectoryOrderingMode;
+  fromImageId: number;
+  toImageId: number;
+  fromName: string;
+  toName: string;
+  fromOriginalName: string;
+  toOriginalName: string;
+  fromImagePath: string;
+  toImagePath: string;
+  fromFrameIndex: number | null;
+  toFrameIndex: number | null;
+  fromTimestampSecs: number | null;
+  toTimestampSecs: number | null;
+  gapValue: number | null;
+  gapUnit: string | null;
+  isGapped: boolean;
+  distance: number;
+  normalizedStep: number | null;
+  stepRatioToMedian: number | null;
+  rotationAngleDeg: number | null;
+  fromValidObservations: number;
+  toValidObservations: number;
+  fromMedianReprojPx: number | null;
+  toMedianReprojPx: number | null;
+  isLegacySpike: boolean;
+  isSuspicious: boolean;
+  severity: "normal" | "single" | "multi" | string;
+  reasons: string[];
+}
+
+export interface TrajectoryBatchSummary {
+  batchId: string;
+  orderingMode: TrajectoryOrderingMode;
+  cameraCount: number;
+  segmentCount: number;
+  medianStep: number | null;
+  legacyMedianDistance: number | null;
+  legacySpikeSegments: number;
+  suspiciousSegments: number;
+  involvedCameras: number;
+  notes: string[];
+}
+
+export interface PointCloudOutlierSummary {
+  totalPoints: number;
+  outlierCount: number;
+  outlierRatio: number;
+  medianRadius: number;
+  madRadius: number;
+  thresholdRadius: number;
+  center: [number, number, number];
+  method: string;
+  samplePointIds: number[];
+  note: string;
+}
+
+export interface GeometryDiagnosticsReport {
+  geometryRunId: string;
+  hasInputManifest: boolean;
+  totalCameras: number;
+  totalSegments: number;
+  legacySpikeSegments: number;
+  legacyMedianDistance: number | null;
+  suspiciousSegments: number;
+  suspiciousInvolvedCameras: number;
+  multiAnomalySegments: number;
+  reprojAvailable: boolean;
+  reprojNote: string;
+  batches: TrajectoryBatchSummary[];
+  segments: TrajectorySegmentDiagnostic[];
+  images: ImageDiagnosticMetric[];
+  pointOutliers: PointCloudOutlierSummary;
+  warnings: string[];
+}
