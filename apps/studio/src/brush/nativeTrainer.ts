@@ -49,7 +49,7 @@ export async function probeWebGpuSupport(): Promise<WebGpuSupportInfo> {
   if (typeof navigator === "undefined" || !("gpu" in navigator) || !navigator.gpu) {
     return {
       supported: false,
-      reason: "当前 WebView2 环境未暴露 navigator.gpu（实时预览将不可用，但不影响原生训练）",
+      reason: "当前 WebView 未提供实时预览需要的 WebGPU 接口",
     };
   }
   try {
@@ -77,7 +77,7 @@ export async function getNativeEngineInfo(): Promise<NativeEngineInfo> {
 
 export async function createRenderOnlyWebGpuDevice(): Promise<GPUDevice> {
   if (typeof navigator === "undefined" || !("gpu" in navigator) || !navigator.gpu) {
-    throw new Error("当前 WebView2 不支持 WebGPU (navigator.gpu 不可用)");
+    throw new Error("当前 WebView 未提供实时预览需要的 WebGPU 接口");
   }
   const adapter = await navigator.gpu.requestAdapter({
     powerPreference: "high-performance",

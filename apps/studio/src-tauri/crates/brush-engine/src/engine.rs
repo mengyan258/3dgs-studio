@@ -23,7 +23,7 @@ const PERF_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum wait during synchronous/bounded cancellation confirmation.
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Probe native WebGPU / Metal device availability and adapter metadata.
+/// Probe native wgpu / Metal device availability and adapter metadata.
 pub async fn probe_native_device() -> Result<NativeDeviceInfo, EngineError> {
     if cfg!(target_os = "macos") {
         return Ok(NativeDeviceInfo {
@@ -45,7 +45,7 @@ pub async fn probe_native_device() -> Result<NativeDeviceInfo, EngineError> {
             ..Default::default()
         })
         .await
-        .map_err(|e| EngineError::DeviceUnavailable(format!("No WebGPU/Vulkan/DX12 adapter found: {e}")))?;
+        .map_err(|e| EngineError::DeviceUnavailable(format!("No native wgpu adapter found: {e}")))?;
 
     let info = adapter.get_info();
     Ok(NativeDeviceInfo {

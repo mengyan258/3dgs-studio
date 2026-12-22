@@ -145,6 +145,7 @@ pub struct NativeEngineInfoDto {
     pub available: bool,
     pub engine: String,
     pub reason: Option<String>,
+    pub brush_version: String,
     pub brush_commit: String,
     pub cubecl_commit: String,
     pub target_os: String,

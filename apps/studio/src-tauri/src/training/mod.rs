@@ -26,6 +26,7 @@ impl NativeTrainingCoordinator {
             available: false,
             engine: "brush-native".to_string(),
             reason: Some("当前构建未启用 brush-native Cargo feature".to_string()),
+            brush_version: dataset::native_brush_version().to_owned(),
             brush_commit: prov
                 .get("brushCommit")
                 .and_then(|v| v.as_str())

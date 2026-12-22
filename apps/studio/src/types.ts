@@ -28,6 +28,7 @@ export interface ToolchainInfo {
   toolsDir: string;
   writableToolsDir?: string;
   nativeEngineCompiled?: boolean;
+  nativeBrushVersion?: string;
   nativeBrushCommit?: string;
   nativeCubeclCommit?: string;
   ffmpegPath: string | null;
@@ -571,6 +572,7 @@ export interface NativeEngineInfo {
   available: boolean;
   engine: string;
   reason: string | null;
+  brushVersion?: string;
   brushCommit: string;
   cubeclCommit: string;
   targetOs: string;

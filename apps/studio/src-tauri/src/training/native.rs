@@ -12,7 +12,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::process_manager::{ProcessLogPayload, ProcessManager, ProcessStatusPayload, TrainProgressPayload};
 use crate::training::dataset::{
-    ModelCommitParams, native_build_provenance, patch_train_config_files,
+    ModelCommitParams, native_brush_version, native_build_provenance, patch_train_config_files,
     prepare_training_workspace, validate_and_commit_model, write_train_config_files,
 };
 use crate::training::types::{
@@ -143,6 +143,7 @@ impl NativeTrainingCoordinator {
                 available: true,
                 engine: "brush-native".to_string(),
                 reason: None,
+                brush_version: native_brush_version().to_owned(),
                 brush_commit,
                 cubecl_commit,
                 target_os: std::env::consts::OS.to_string(),
@@ -155,6 +156,7 @@ impl NativeTrainingCoordinator {
                 available: false,
                 engine: "brush-native".to_string(),
                 reason: Some(err.to_string()),
+                brush_version: native_brush_version().to_owned(),
                 brush_commit,
                 cubecl_commit,
                 target_os: std::env::consts::OS.to_string(),

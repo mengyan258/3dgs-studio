@@ -1201,7 +1201,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         try {
                           const tv = JSON.parse(v.toolVersionsJson) as {
                             brushVersion?: string;
-                            buildInfo?: { brushCommit?: string };
+                            buildInfo?: { brushVersion?: string; brushCommit?: string };
                             requestedParams?: {
                               maxResolution?: number;
                               shDegree?: number;
@@ -1214,7 +1214,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             elapsedSecs?: number;
                           };
                           const parts: string[] = [];
-                          if (tv.brushVersion) parts.push(tv.brushVersion);
+                          if (tv.buildInfo?.brushVersion) parts.push(`Brush ${tv.buildInfo.brushVersion}`);
+                          else if (tv.brushVersion) parts.push(tv.brushVersion);
                           else if (tv.buildInfo?.brushCommit) {
                             parts.push(`brush-native @ ${tv.buildInfo.brushCommit.slice(0, 7)}`);
                           }
@@ -2350,7 +2351,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         }}
                       >
                         {nativeEngineInfo.available
-                          ? `原生设备就绪: ${nativeEngineInfo.device?.deviceDebug ?? "GPU"} (commit ${nativeEngineInfo.brushCommit.slice(0, 7)})`
+                          ? `Brush ${nativeEngineInfo.brushVersion ?? nativeEngineInfo.brushCommit.slice(0, 7)} · ${nativeEngineInfo.device?.deviceDebug ?? "GPU"} 就绪`
                           : `原生引擎不可用: ${nativeEngineInfo.reason || "未知原因"}`}
                       </div>
                     )}

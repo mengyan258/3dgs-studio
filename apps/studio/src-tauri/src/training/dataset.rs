@@ -26,6 +26,13 @@ pub fn vendor_manifest() -> &'static Value {
         .get_or_init(|| serde_json::from_str(VENDOR_MANIFEST_RAW).unwrap_or(Value::Null))
 }
 
+pub fn native_brush_version() -> &'static str {
+    vendor_manifest()
+        .pointer("/vendors/brush/forkTag")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
 pub fn native_build_provenance() -> Value {
     let manifest = vendor_manifest();
     let brush_commit = manifest
@@ -48,6 +55,10 @@ pub fn native_build_provenance() -> Value {
     json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
         "engine": "brush-native",
+        "brushVersion": native_brush_version(),
+        "brushForkRepo": manifest.pointer("/vendors/brush/forkRepo"),
+        "brushForkCommit": manifest.pointer("/vendors/brush/forkCommit"),
+        "brushSourceTree": manifest.pointer("/vendors/brush/sourceTree"),
         "brushCommit": brush_commit,
         "cubeclCommit": cubecl_commit,
         "brushPatches": brush_patches,

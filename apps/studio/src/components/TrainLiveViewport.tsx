@@ -110,6 +110,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   const [dismissedDoneBanner, setDismissedDoneBanner] = useState(false);
 
   const showLiveWebGpu = isTraining || liveBrushState.isTraining;
+  const livePreviewEnabled = nativePreviewEnabled && webGpuSupport?.supported !== false;
   const activePlyPath = !showLiveWebGpu
     ? trainSnapshot?.plyPath || latestModelPly || ""
     : "";
@@ -119,14 +120,14 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
   useEffect(() => {
     if (showLiveWebGpu) {
       void nativeTrainer.recoverState();
-      void nativeTrainer.setPreviewEnabled(nativePreviewEnabled);
+      void nativeTrainer.setPreviewEnabled(livePreviewEnabled);
       return () => {
         // Leaving or unmounting viewport only pauses preview snapshot production,
         // never stops background native training.
         void nativeTrainer.setPreviewEnabled(false);
       };
     }
-  }, [showLiveWebGpu, nativePreviewEnabled]);
+  }, [showLiveWebGpu, livePreviewEnabled]);
 
   useEffect(() => {
     if (showLiveWebGpu) {
@@ -153,7 +154,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
 
   // Live WebGPU Preview Renderer (active during brush-native training)
   useEffect(() => {
-    if (!showLiveWebGpu || !nativePreviewEnabled || !webgpuCanvasRef.current) return;
+    if (!showLiveWebGpu || !livePreviewEnabled || !webgpuCanvasRef.current) return;
 
     const canvas = webgpuCanvasRef.current;
     const resize = new ResizeObserver(() => { redrawLive.current = true; });
@@ -251,7 +252,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
       }
       device?.destroy();
     };
-  }, [showLiveWebGpu, nativePreviewEnabled]);
+  }, [showLiveWebGpu, livePreviewEnabled]);
 
   // Update sparse reference in live WebGPU renderer if it arrives late
   useEffect(() => {
@@ -447,7 +448,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         <canvas
           ref={webgpuCanvasRef}
           className="colmap-canvas-host"
-          style={{ width: "100%", height: "100%", display: nativePreviewEnabled ? "block" : "none", outline: "none" }}
+          style={{ width: "100%", height: "100%", display: livePreviewEnabled ? "block" : "none", outline: "none" }}
           tabIndex={0}
         />
       ) : (
@@ -464,7 +465,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
           )}
           <span>
             {showLiveWebGpu
-              ? "brush-native 原生 GPU 训练 (二进制预览)"
+              ? "Brush 原生 GPU 训练"
               : activePlyPath
               ? "3DGS 训练结果预览"
               : "等待启动原生 Rust 训练"}
@@ -485,7 +486,7 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
               title={webGpuSupport.adapterName || webGpuSupport.reason}
             >
               <Zap size={10} style={{ verticalAlign: "middle", marginRight: 2 }} />
-              {webGpuSupport.supported ? "WebGPU 就绪" : "WebGPU 不可用"}
+              {webGpuSupport.supported ? "支持实时预览" : "实时预览不可用"}
             </span>
           )}
         </div>
@@ -537,11 +538,12 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
               {liveBrushState.isPaused ? "继续" : "暂停"}
             </button>
             <button
-              className={`mini-btn ${nativePreviewEnabled ? "active-pill" : ""}`}
+              className={`mini-btn ${livePreviewEnabled ? "active-pill" : ""}`}
               onClick={() => setNativePreviewEnabled((v) => !v)}
+              disabled={webGpuSupport?.supported === false}
               title="关闭预览可停止读取模型并释放预览渲染资源，训练继续运行"
             >
-              {nativePreviewEnabled ? "预览开启" : "预览已关"}
+              {webGpuSupport?.supported === false ? "预览不可用" : nativePreviewEnabled ? "预览开启" : "预览已关"}
             </button>
             <button
               className={`mini-btn ${adaptiveSplat ? "active-pill" : ""}`}
@@ -597,19 +599,17 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
         )}
       </div>
 
-      {/* WebGPU unsupported warning */}
       {showLiveWebGpu && !nativePreviewEnabled && (
         <div className="colmap-empty-overlay" style={{ pointerEvents: "none" }}>
           <p>实时预览已关闭，训练进度仍会更新。</p>
         </div>
       )}
-      {webGpuSupport && !webGpuSupport.supported && (
+      {showLiveWebGpu && nativePreviewEnabled && webGpuSupport && !webGpuSupport.supported && (
         <div className="colmap-empty-overlay" style={{ pointerEvents: "none" }}>
           <div className="warning-box" style={{ maxWidth: 520, pointerEvents: "auto" }}>
             <AlertTriangle size={16} />
             <div>
-              <strong>WebGPU 不可用：</strong>
-              当前 WebView2 无法渲染实时预览，但仍可启动原生 Rust GPU 训练。
+              当前 WebView 无法显示实时预览，原生训练进度仍会更新。
             </div>
           </div>
         </div>

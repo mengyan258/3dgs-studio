@@ -29,6 +29,7 @@ pub struct ToolchainInfo {
     pub tools_dir: String,
     pub writable_tools_dir: String,
     pub native_engine_compiled: bool,
+    pub native_brush_version: String,
     pub native_brush_commit: String,
     pub native_cubecl_commit: String,
     pub ffmpeg_path: Option<String>,
@@ -545,6 +546,7 @@ pub fn detect_toolchain_with_app(app: Option<&tauri::AppHandle>) -> ToolchainInf
         tools_dir: paths.tools_dir,
         writable_tools_dir: writable_tools_dir.to_string_lossy().to_string(),
         native_engine_compiled: cfg!(feature = "brush-native"),
+        native_brush_version: crate::training::dataset::native_brush_version().to_owned(),
         native_brush_commit,
         native_cubecl_commit,
         ffmpeg_path: ffmpeg_resolved
@@ -865,8 +867,6 @@ pub fn probe_ai_environment() -> AiEnvReport {
 /// COLMAP on Windows fails on paths with non-ASCII characters (e.g. Chinese).
 /// Spaces are supported because executables are invoked directly via Command::args without shell splitting
 /// (including the default `3DGS Studio` installation directory).
-pub fn validate_ascii_path(path: &str) -> Result<(), String> {
-    let trimmed = path.trim();
 /// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`)
 /// produced by `std::fs::canonicalize()` so user-facing paths, SQLite records,
 /// and external tool arguments remain clean (`D:\...` / `\\server\share\...`).
@@ -885,6 +885,8 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub fn validate_ascii_path(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }

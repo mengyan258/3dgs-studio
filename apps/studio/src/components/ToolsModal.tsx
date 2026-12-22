@@ -129,6 +129,15 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
   const aiReadyCount = (aiEnv?.vggtReady ? 1 : 0) + (aiEnv?.sam2Ready ? 1 : 0);
   const toolsDirToOpen = toolchain?.writableToolsDir || toolchain?.toolsDir || "";
 
+  const handleOpenDir = async (dirPath: string, label: string) => {
+    try {
+      await openPath(dirPath);
+    } catch (err) {
+      setShowLogs(true);
+      onLog(`[OpenDir Error] 打开 ${label} 失败 (${dirPath}): ${String(err)}`);
+    }
+  };
+
   const handleRefreshAll = () => {
     onRefresh();
     onProbeAi();
@@ -263,7 +272,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() => void openPath(toolsDirToOpen)}
+                onClick={() => void handleOpenDir(toolsDirToOpen, "tools 目录")}
                 title={toolsDirToOpen}
               >
                 <FolderOpen size={12} /> 打开 tools 目录
@@ -273,7 +282,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() => void openPath(appPaths.logsDir)}
+                onClick={() => void handleOpenDir(appPaths.logsDir, "logs 目录")}
                 title={appPaths.logsDir}
               >
                 <FolderOpen size={12} /> 打开 logs 目录
@@ -389,7 +398,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
                     </p>
                     {toolchain?.nativeEngineCompiled && (
                       <div className="tool-item-meta">
-                        Brush {toolchain.nativeBrushCommit?.slice(0, 7) ?? "—"} · CubeCL{" "}
+                        Brush {toolchain.nativeBrushVersion} · 上游 {toolchain.nativeBrushCommit?.slice(0, 7) ?? "—"} · CubeCL{" "}
                         {toolchain.nativeCubeclCommit?.slice(0, 7) ?? "—"}
                       </div>
                     )}
