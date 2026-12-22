@@ -856,6 +856,7 @@ fn many_frames(count: usize) -> (Manifest, BTreeMap<String, Vec<u8>>) {
             frame_id: format!("f{index:06}"),
             path: format!("images/s/f{index:06}.jpg"),
             t_us: index as u64 * 33_000,
+            focal_length_px: None,
         })
         .collect();
     let manifest = Manifest {

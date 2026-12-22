@@ -223,6 +223,9 @@ impl Package {
                 "{}\t{}\t{}\t{}x{}\n",
                 frame.frame_id, frame.t_us, info.sha256, image.width, image.height
             ));
+            if let Some(focal) = frame.focal_length_px {
+                hasher.update(format!("focal:{focal:.3}\n"));
+            }
         }
         Some(to_hex(&hasher.finalize()))
     }

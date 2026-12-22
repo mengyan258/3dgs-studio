@@ -10,6 +10,7 @@ dist-release/
 # Rust / Tauri build output
 apps/*/src-tauri/target/
 crates/*/target/
+plugins/*/target/
 
 # Bundled external binaries, portable AI Python, and model weights (kept in <app>/src-tauri/tools/ for packaging)
 apps/*/src-tauri/tools/*

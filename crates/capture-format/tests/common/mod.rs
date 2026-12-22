@@ -46,6 +46,7 @@ pub fn session(id: &str, frames: &[(&str, u64)]) -> Session {
                 frame_id: (*frame_id).to_owned(),
                 path: format!("images/{id}/{frame_id}.jpg"),
                 t_us: *t_us,
+                focal_length_px: None,
             })
             .collect(),
     }

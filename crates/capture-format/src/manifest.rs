@@ -18,7 +18,7 @@ const MAX_FEATURE_BYTES: usize = 64;
 ///
 /// Unknown fields are ignored so that optional data can be added without
 /// breaking older readers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     /// Format version. Must be [`SCHEMA_VERSION`].
@@ -38,7 +38,7 @@ pub struct Manifest {
 }
 
 /// One continuous capture. Its exported content is immutable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     /// Unique within the project, also ignoring ASCII case.
@@ -48,7 +48,7 @@ pub struct Session {
 }
 
 /// One photo of a session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Frame {
     /// Unique within the session, also ignoring ASCII case.
@@ -57,6 +57,10 @@ pub struct Frame {
     pub path: String,
     /// Microseconds since the start of the session. Never decreases.
     pub t_us: u64,
+    /// Optional non-sensitive focal length prior in pixels (derived from EXIF
+    /// without retaining GPS or device identifiers). Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focal_length_px: Option<f64>,
 }
 
 impl Manifest {
@@ -134,6 +138,14 @@ impl Manifest {
                     }
                 }
                 previous_us = Some(frame.t_us);
+                if let Some(focal) = frame.focal_length_px {
+                    if !focal.is_finite() || focal <= 0.0 {
+                        return Err(Error::Manifest(format!(
+                            "invalid focalLengthPx `{focal}` for frame `{}/{}`",
+                            session.session_id, frame.frame_id
+                        )));
+                    }
+                }
             }
         }
         Ok(())

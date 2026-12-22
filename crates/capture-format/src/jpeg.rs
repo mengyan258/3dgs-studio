@@ -254,6 +254,179 @@ pub(crate) fn strip_metadata(data: &[u8]) -> Result<Vec<u8>, JpegError> {
     Ok(out)
 }
 
+/// Returns the primary JPEG slice ending at its first scan-terminating EOI
+/// marker (`FF D9`), stripping trailing containers such as Android MPF /
+/// Ultra HDR gain-map images. Returns `None` if `data` is not a valid JPEG.
+pub fn strip_trailing_after_primary_eoi(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut position = 2usize;
+    let mut saw_scan = false;
+    while position < data.len() {
+        if data[position] != 0xFF {
+            return None;
+        }
+        while position < data.len() && data[position] == 0xFF {
+            position += 1;
+        }
+        if position >= data.len() {
+            return None;
+        }
+        let marker = data[position];
+        position += 1;
+        if marker == 0xD9 {
+            return if saw_scan {
+                Some(&data[..position])
+            } else {
+                None
+            };
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let length_bytes = data.get(position..position + 2)?;
+        let length = u16::from_be_bytes([length_bytes[0], length_bytes[1]]) as usize;
+        if length < 2 {
+            return None;
+        }
+        position = position.checked_add(length)?;
+        if position > data.len() {
+            return None;
+        }
+        if marker == 0xDA {
+            saw_scan = true;
+            position = skip_entropy_coded(data, position).ok()?;
+        }
+    }
+    None
+}
+
+/// Extracts only the non-sensitive focal length prior in pixels from a JPEG's
+/// EXIF APP1 block (never reads GPS, serial numbers or timestamps).
+///
+/// Mirrors COLMAP's prior calculation:
+/// 1. `FocalLengthIn35mmFilm` (0xA405): `max(w, h) * focal_35mm / 36.0`
+/// 2. Fallback: `FocalLength` (0x920A) * `FocalPlaneXResolution` (0xA20E)
+///    converted by `FocalPlaneResolutionUnit` (0xA210).
+pub fn extract_focal_length_px(data: &[u8]) -> Option<f64> {
+    let primary = strip_trailing_after_primary_eoi(data).unwrap_or(data);
+    let info = inspect(primary).ok()?;
+    let max_dim = info.width.max(info.height) as f64;
+    if max_dim <= 0.0 {
+        return None;
+    }
+
+    let walk = walk(primary);
+    for &(start, end) in &walk.segments {
+        if primary[start + 1] != 0xE1 {
+            continue;
+        }
+        let payload = primary.get(start + 4..end)?;
+        if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
+            if let Some(px) = read_exif_focal_px(tiff, max_dim) {
+                if px.is_finite() && px > 0.0 {
+                    return Some((px * 100.0).round() / 100.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_exif_focal_px(tiff: &[u8], max_dim: f64) -> Option<f64> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b = tiff.get(at..at + 2)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b = tiff.get(at..at + 4)?;
+        Some(if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let rational_at = |at: usize| -> Option<f64> {
+        let num = u32_at(at)? as f64;
+        let den = u32_at(at + 4)? as f64;
+        if den > 0.0 && num > 0.0 {
+            Some(num / den)
+        } else {
+            None
+        }
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd0 = u32_at(4)? as usize;
+    let ifd0_count = u16_at(ifd0)? as usize;
+    let mut exif_ifd: Option<usize> = None;
+    for i in 0..ifd0_count {
+        let entry = ifd0 + 2 + i * 12;
+        if u16_at(entry)? == 0x8769 && u16_at(entry + 2)? == 4 && u32_at(entry + 4)? == 1 {
+            exif_ifd = Some(u32_at(entry + 8)? as usize);
+            break;
+        }
+    }
+    let exif = exif_ifd?;
+    let exif_count = u16_at(exif)? as usize;
+    let mut focal_35mm: Option<f64> = None;
+    let mut focal_mm: Option<f64> = None;
+    let mut plane_x_res: Option<f64> = None;
+    let mut plane_unit: Option<u16> = None;
+    for i in 0..exif_count {
+        let entry = exif + 2 + i * 12;
+        let tag = u16_at(entry)?;
+        let ty = u16_at(entry + 2)?;
+        let cnt = u32_at(entry + 4)?;
+        match tag {
+            0xA405 if ty == 3 && cnt == 1 => {
+                let v = u16_at(entry + 8)? as f64;
+                if v > 0.0 {
+                    focal_35mm = Some(v);
+                }
+            }
+            0x920A if ty == 5 && cnt == 1 => {
+                let off = u32_at(entry + 8)? as usize;
+                focal_mm = rational_at(off);
+            }
+            0xA20E if ty == 5 && cnt == 1 => {
+                let off = u32_at(entry + 8)? as usize;
+                plane_x_res = rational_at(off);
+            }
+            0xA210 if ty == 3 && cnt == 1 => {
+                plane_unit = Some(u16_at(entry + 8)?);
+            }
+            _ => {}
+        }
+    }
+    if let Some(f35) = focal_35mm {
+        return Some(max_dim * (f35 / 36.0));
+    }
+    if let (Some(f_mm), Some(res)) = (focal_mm, plane_x_res) {
+        let unit_mm = match plane_unit {
+            Some(2) => 25.4,
+            Some(3) => 10.0,
+            _ => return None,
+        };
+        return Some(f_mm * res / unit_mm);
+    }
+    None
+}
+
 /// Returns the offset of the `0xFF` that starts the next marker after a scan.
 fn skip_entropy_coded(data: &[u8], mut position: usize) -> Result<usize, JpegError> {
     while position < data.len() {

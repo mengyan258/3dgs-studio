@@ -22,7 +22,7 @@ mod read;
 mod write;
 
 pub use error::Error;
-pub use jpeg::ImageInfo;
+pub use jpeg::{extract_focal_length_px, strip_trailing_after_primary_eoi, ImageInfo};
 pub use limits::{LimitKind, Limits};
 pub use manifest::{Frame, Manifest, Session, SCHEMA_VERSION};
 pub use read::{
