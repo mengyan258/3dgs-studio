@@ -13,6 +13,7 @@ pub enum DeletionTarget {
     Batch { batch_id: String },
     Model { model_id: String },
     Training { run_id: String },
+    Geometry { run_id: String },
 }
 
 // Staged paths are relative to the project so recovery also works after a move.
@@ -181,6 +182,79 @@ pub fn delete_project_items(project: &Path, target: DeletionTarget) -> Result<()
                 }
             }
         }
+        DeletionTarget::Geometry { run_id } => {
+            if run_id.trim().is_empty()
+                || Path::new(&run_id).components().count() != 1
+            {
+                return Err("几何版本名称无效".into());
+            }
+            let row: Option<(String, String, i64)> = tx
+                .query_row(
+                    "SELECT status, output_dir, is_legacy FROM recon_runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let (status, output_dir, is_legacy) = row.ok_or("几何版本不存在")?;
+            if status == "running" {
+                return Err("几何版本正在运行中，无法删除".into());
+            }
+            let recon_root = project.join("reconstruction");
+            let runs_root = recon_root.join("runs");
+            let legacy_root = recon_root.join("colmap");
+            let raw_out = PathBuf::from(&output_dir);
+            if raw_out.exists() {
+                let resolved = raw_out.canonicalize().map_err(|error| error.to_string())?;
+                let in_runs = runs_root
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|rr| resolved.parent() == Some(rr.as_path()));
+                let is_legacy_dir = (is_legacy != 0 || run_id == "legacy_colmap")
+                    && legacy_root.canonicalize().ok().is_some_and(|lr| resolved == lr);
+                if in_runs || is_legacy_dir {
+                    candidates.push(resolved);
+                } else {
+                    return Err("几何版本目录不在受管路径内，已拒绝删除".into());
+                }
+            }
+            tx.execute("DELETE FROM recon_runs WHERE id = ?1", params![run_id])
+                .map_err(|error| error.to_string())?;
+
+            // If deleting the active geometry run, switch to the newest remaining completed run (or clear).
+            let current_active: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM project_settings WHERE key = 'active_geometry_run_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if current_active.as_deref() == Some(run_id.as_str()) {
+                let next_active: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM recon_runs WHERE status = 'completed' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                if let Some(next_id) = next_active {
+                    tx.execute(
+                        "INSERT INTO project_settings (key, value) VALUES ('active_geometry_run_id', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![next_id],
+                    )
+                    .map_err(|error| error.to_string())?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM project_settings WHERE key = 'active_geometry_run_id'",
+                        [],
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+            }
+        }
         target => {
             let (ids, batch) = match target {
                 DeletionTarget::Media { media_ids } => (media_ids, None),
@@ -250,9 +324,17 @@ pub fn delete_project_items(project: &Path, target: DeletionTarget) -> Result<()
             .map_err(|_| "文件不在项目内，删除已取消")?;
         if !matches!(
             relative.iter().next().and_then(|part| part.to_str()),
-            Some("assets" | "models" | "training")
+            Some("assets" | "models" | "training" | "reconstruction")
         ) {
-            return Err("只能删除项目的素材、模型和训练文件".into());
+            return Err("只能删除项目的素材、模型、训练和几何重建文件".into());
+        }
+        if relative.iter().next().and_then(|part| part.to_str()) == Some("reconstruction") {
+            let comps: Vec<&str> = relative.iter().filter_map(|c| c.to_str()).collect();
+            let valid_geo = matches!(comps.as_slice(), ["reconstruction", "colmap"])
+                || matches!(comps.as_slice(), ["reconstruction", "runs", _]);
+            if !valid_geo {
+                return Err("只能删除单个受管几何版本目录".into());
+            }
         }
         checked_path(&project, relative)?;
         paths.push(relative.to_path_buf());
@@ -473,5 +555,66 @@ mod tests {
             assert!(!stage.exists());
         }
         assert!(checked_path(project, Path::new("../outside")).is_err());
+    }
+
+    #[test]
+    fn delete_geometry_run_switches_active_and_rejects_running() {
+        let fixture = Fixture::new();
+        let project = &fixture.0;
+        let conn = open_project_db(project).unwrap();
+
+        let run1_dir = project.join("reconstruction/runs/geo_001_colmap");
+        let run2_dir = project.join("reconstruction/runs/geo_002_vggt");
+        let running_dir = project.join("reconstruction/runs/geo_003_colmap");
+        std::fs::create_dir_all(&run1_dir).unwrap();
+        std::fs::create_dir_all(&run2_dir).unwrap();
+        std::fs::create_dir_all(&running_dir).unwrap();
+
+        conn.execute(
+            "INSERT INTO recon_runs (id, engine, stage, status, image_count, output_dir, is_legacy, created_at)
+             VALUES ('geo_001_colmap', 'colmap', 'colmap', 'completed', 10, ?1, 0, '2026-01-01T00:00:00Z')",
+            params![run1_dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recon_runs (id, engine, stage, status, image_count, output_dir, is_legacy, created_at)
+             VALUES ('geo_002_vggt', 'vggt', 'vggt', 'completed', 10, ?1, 0, '2026-01-02T00:00:00Z')",
+            params![run2_dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recon_runs (id, engine, stage, status, image_count, output_dir, is_legacy, created_at)
+             VALUES ('geo_003_colmap', 'colmap', 'colmap', 'running', 10, ?1, 0, '2026-01-03T00:00:00Z')",
+            params![running_dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_settings (key, value) VALUES ('active_geometry_run_id', 'geo_002_vggt')",
+            [],
+        )
+        .unwrap();
+
+        // Running geometry run must be rejected.
+        assert!(delete_project_items(
+            project,
+            DeletionTarget::Geometry {
+                run_id: "geo_003_colmap".into(),
+            },
+        )
+        .is_err());
+        assert!(running_dir.is_dir());
+
+        // Deleting active completed run removes its directory and switches active to geo_001_colmap.
+        delete_project_items(
+            project,
+            DeletionTarget::Geometry {
+                run_id: "geo_002_vggt".into(),
+            },
+        )
+        .unwrap();
+        assert!(!run2_dir.exists());
+        assert!(run1_dir.is_dir());
+        let active = get_project_setting(&conn, "active_geometry_run_id");
+        assert_eq!(active.as_deref(), Some("geo_001_colmap"));
     }
 }

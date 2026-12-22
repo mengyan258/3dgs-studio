@@ -577,16 +577,41 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   );
 
   const handleDelete = async (
-    target: { kind: "media"; mediaIds: number[] } | { kind: "batch"; batchId: string } | { kind: "model"; modelId: string } | { kind: "training"; runId: string },
+    target:
+      | { kind: "media"; mediaIds: number[] }
+      | { kind: "batch"; batchId: string }
+      | { kind: "model"; modelId: string }
+      | { kind: "training"; runId: string }
+      | { kind: "geometry"; runId: string },
     name: string,
   ) => {
     if (deleting || runningStage || liveBrushState.isTraining || importingAssets) return;
     setDeleteError(null);
     setDeleting(true);
     try {
-      let description = target.kind === "model" || target.kind === "training"
-        ? "将永久删除此模型版本及其独占的训练文件。"
-        : "将永久删除项目内对应素材与记录。引用导入的源文件会保留，已冻结的几何与训练输入也会保留。";
+      let description =
+        target.kind === "model" || target.kind === "training"
+          ? "将永久删除此模型版本及其独占的训练文件。"
+          : target.kind === "geometry"
+          ? "将永久删除此几何重建版本目录与记录（含其坐标校正修订）。"
+          : "将永久删除项目内对应素材与记录。引用导入的源文件会保留，已冻结的几何与训练输入也会保留。";
+      if (target.kind === "geometry") {
+        const refModels = project.modelVersions.filter((v) => v.geometryRunId === target.runId).length;
+        const refMasks = project.maskSets.filter((m) => m.geometryRunId === target.runId).length;
+        const notes: string[] = [];
+        if (refModels > 0) {
+          notes.push(`${refModels} 个已训练模型记录了该来源（已冻结输入副本，删除不影响模型与续训）`);
+        }
+        if (refMasks > 0) {
+          notes.push(`${refMasks} 个 Mask 集合绑定了该几何版本`);
+        }
+        if (project.activeGeometryRunId === target.runId) {
+          notes.push("该版本为当前训练输入，删除后将自动切换至其他已完成版本");
+        }
+        if (notes.length > 0) {
+          description = `${notes.join("；")}。\n\n${description}`;
+        }
+      }
       if (target.kind === "model" || target.kind === "training") {
         try {
           const impact = await invoke<AssetReferenceImpact>("list_asset_references", {
@@ -614,6 +639,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
         setBatchMedia((items) => items.filter((item) => !ids.has(item.id)));
       } else if (target.kind === "batch") {
         setBatchMedia((items) => items.filter((item) => item.batchId !== target.batchId));
+      } else if (target.kind === "geometry") {
+        if (inspectedRunId === target.runId) setInspectedRunId("");
+        if (trainGeoRunId === target.runId) setTrainGeoRunId("");
+        if (baseRunId === target.runId) setBaseRunId("");
+        if (colmapSnapshot?.runId === target.runId) onSelectGeometrySnapshot(null);
       } else {
         const removed = project.modelVersions.find((version) => target.kind === "model"
           ? version.id === target.modelId
@@ -2148,31 +2178,66 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                               style={{
                                 cursor: "pointer",
                                 borderColor: isInspected ? "#38bdf8" : undefined,
+                                flexDirection: "column",
+                                alignItems: "stretch",
+                                gap: 4,
+                                padding: "8px 10px",
                                 background: isInspected ? "rgba(56, 189, 248, 0.08)" : undefined,
                               }}
                               onClick={() => r.status === "completed" && handleInspectGeometryRun(r.id)}
                             >
-                              <div>
-                                <strong>{r.id}</strong>{" "}
-                                <span className={r.status === "completed" ? "tag-ok" : "tag-dim"}>
-                                  {r.status}
-                                </span>
-                                <div className="version-sub">
-                                  {r.engine.toUpperCase()} · {r.registeredImages}/{r.imageCount} 相机 ·{" "}
-                                  {r.pointCount.toLocaleString()} 点{r.isLegacy ? " · Legacy" : ""}
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                                  <strong style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    {r.id}
+                                  </strong>
+                                  <span
+                                    className={r.status === "completed" ? "tag-ok" : "tag-dim"}
+                                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                                  >
+                                    {r.status}
+                                  </span>
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                  {r.status === "completed" && (
+                                    <button
+                                      className="mini-btn"
+                                      style={{
+                                        whiteSpace: "nowrap",
+                                        padding: "2px 8px",
+                                        fontSize: 11,
+                                        background: isActive ? "#38bdf8" : undefined,
+                                        borderColor: isActive ? "#38bdf8" : undefined,
+                                        color: isActive ? "#082f49" : undefined,
+                                        fontWeight: isActive ? 600 : undefined,
+                                      }}
+                                      title={isActive ? "当前训练使用的几何输入" : `将 ${r.id} 设为当前训练输入`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleSetActiveGeometryRun(r.id);
+                                      }}
+                                    >
+                                      {isActive ? "当前输入" : "设为输入"}
+                                    </button>
+                                  )}
+                                  <button
+                                    className="mini-btn"
+                                    disabled={deleting || !!runningStage || liveBrushState.isTraining || importingAssets || r.status === "running"}
+                                    title={r.status === "running" ? "运行中不可删除" : `删除几何版本 ${r.id}`}
+                                    style={{ color: "#f87171", padding: "3px 6px", flexShrink: 0 }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDelete({ kind: "geometry", runId: r.id }, `几何版本 ${r.id}`);
+                                    }}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
                                 </div>
                               </div>
-                              {r.status === "completed" && (
-                                <button
-                                  className={isActive ? "primary-btn" : "mini-btn"}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleSetActiveGeometryRun(r.id);
-                                  }}
-                                >
-                                  {isActive ? "当前训练输入" : "设为输入"}
-                                </button>
-                              )}
+                              <div className="version-sub" style={{ marginTop: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                {r.engine.toUpperCase()} · {r.registeredImages}/{r.imageCount} 相机 ·{" "}
+                                {r.pointCount.toLocaleString()} 点{r.isLegacy ? " · Legacy" : ""}
+                              </div>
                             </div>
                           );
                         })}
