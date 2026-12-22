@@ -8,13 +8,9 @@
   </i>
 </p>
 
-Brush is a 3D reconstruction engine using [Gaussian splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/). It works on a wide range of systems: **macOS/windows/linux**, **AMD/Nvidia/Intel** cards, **Android**, and in a **browser**. To achieve this, it uses WebGPU compatible tech and the [Burn](https://github.com/tracel-ai/burn) machine learning framework.
+Brush is a 3D reconstruction engine using [Gaussian splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/). 3DGS Studio embeds the native Rust training crates from this source tree. Training uses [Burn](https://github.com/tracel-ai/burn) and native GPU backends.
 
 Machine learning for real time rendering has tons of potential, but most ML tools don't work well with it: Rendering requires realtime interactivity, usually involve dynamic shapes & computations, don't run on most platforms, and it can be cumbersome to ship apps with large CUDA deps. Brush on the other hand produces simple dependency free binaries, runs on nearly all devices, without any setup.
-
-[**Try the web demo** <img src="https://cdn-icons-png.flaticon.com/256/888/888846.png" alt="chrome logo" width="24"/>
-](https://arthurbrussee.github.io/brush-demo)
-_NOTE: Only works on Chrome and Edge. Firefox and Safari are hopefully supported soon)_
 
 [![](https://dcbadge.limes.pink/api/server/https://discord.gg/TbxJST2BbC)](https://discord.gg/TbxJST2BbC)
 
@@ -22,7 +18,7 @@ _NOTE: Only works on Chrome and Edge. Firefox and Safari are hopefully supported
 
 ## Training
 
-Brush takes in COLMAP data or datasets in the Nerfstudio format. Training is fully supported natively, on mobile, and in a browser. While training you can interact with the scene and see the training dynamics live, and compare the current rendering to input views as the training progresses.
+Brush takes in COLMAP data or datasets in the Nerfstudio format. While training you can interact with the scene and see the training dynamics live, and compare the current rendering to input views as the training progresses.
 
 It also supports masking images:
 - Images with transparency. This will force the final splat to match the transparency of the input.
@@ -30,7 +26,7 @@ It also supports masking images:
   Black pixels in the mask are ignored, white pixels are kept. Pass `--invert-masks` if your masks are the other way around.
 
 ## Viewer
-Brush also works well as a splat viewer, including on the web. It can load .ply & .compressed.ply files. You can stream in data from a URL (for a web app, simply append `?url=`).
+The standalone Brush viewer can load .ply and .compressed.ply files.
 
 Brush also can load .zip of splat files to display them as an animation, or a special ply that includes delta frames (see [cat-4D](https://cat-4d.github.io/) and [Cap4D](https://felixtaubner.github.io/cap4d/)!).
 
@@ -48,13 +44,6 @@ First install rust 1.88+. You can run tests with `cargo test --all`. Brush uses 
 
 ### Windows/macOS/Linux
 Use `cargo run --release` from the workspace root to make an optimized build. Use `cargo run` to run a debug build. 
-
-### Web
-Brush can be compiled to WASM. Run `npm run dev` to start the demo website using Next.js, see the web directory in app/brush-app/web.
-
-Brush uses [`wasm-pack`](https://drager.github.io/wasm-pack/) to build the WASM bundle. You can also use it without a bundler, see [wasm-pack's documentation](https://drager.github.io/wasm-pack/book/).
-
-WebGPU is still an upcoming standard, and as such, only Chrome 134+ on Windows and macOS is currently supported.
 
 ### Android
 

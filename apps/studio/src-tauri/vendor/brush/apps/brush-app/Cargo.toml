@@ -6,7 +6,7 @@ readme.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# Lib for android NDK and WASM.
+# Lib for the Android NDK.
 [lib]
 name = "brush_app"
 crate-type = ["cdylib", "rlib"]
@@ -55,7 +55,6 @@ brush-async.path = "../../crates/brush-async"
 async-channel.workspace = true
 web-time.workspace = true
 humantime.workspace = true
-wasm-bindgen.workspace = true
 bytemuck = { version = "1.14", features = ["derive"] }
 
 image = { workspace = true }
@@ -77,35 +76,6 @@ winit = { version = "0.30", features = ["android-game-activity"] }
 tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread"] }
 android_logger = "0.15.0"
 jni = "0.22"
-
-# On WASM
-[target.'cfg(target_family = "wasm")'.dependencies]
-glam.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt"] }
-wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = [
-    "HtmlCanvasElement",
-    "console",
-] }
-# wasm_js random backend needs to be enabled explicitly.
-getrandom = { version = "0.4", features = ["wasm_js"] }
-# Activate wasm_js for getrandom 0.3 as well (pulled in via `ahash` → `burn-core`).
-getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
-
-[package.metadata.wasm-pack.profile.dev.wasm-bindgen]
-dwarf-debug-info = true
-
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = [
-    "-Oz",
-    "--converge",
-    "--enable-bulk-memory",
-    "--enable-nontrapping-float-to-int",
-]
-
-[package.metadata.cargo-shear]
-ignored = ["getrandom", "wasm-bindgen-futures"]
 
 [lints]
 workspace = true

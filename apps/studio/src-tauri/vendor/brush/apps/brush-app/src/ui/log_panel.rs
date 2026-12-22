@@ -20,8 +20,7 @@ struct LogEntry {
 static LOG_BUFFER: Mutex<VecDeque<LogEntry>> = Mutex::new(VecDeque::new());
 
 /// A logger that pushes records into the in-memory ring buffer used by
-/// [`LogPanel`] and forwards them to an underlying logger (`env_logger`,
-/// `wasm_logger`, or whatever the platform installs).
+/// [`LogPanel`] and forwards them to the platform logger.
 struct ChainedLogger {
     inner: Box<dyn Log>,
 }
@@ -58,23 +57,6 @@ impl Log for ChainedLogger {
 pub fn install_global_logger(inner: Box<dyn Log>, max_level: LevelFilter) {
     log::set_max_level(max_level);
     let _ = log::set_boxed_logger(Box::new(ChainedLogger { inner }));
-}
-
-/// On wasm we don't have access to the private `wasm_logger::WasmLogger`,
-/// so this is a small inline replacement that writes to `console.log`.
-#[cfg(target_family = "wasm")]
-pub struct ConsoleLogger;
-
-#[cfg(target_family = "wasm")]
-impl Log for ConsoleLogger {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-    fn log(&self, record: &Record<'_>) {
-        let line = format!("[{}] {}", record.level(), record.args());
-        web_sys::console::log_1(&line.into());
-    }
-    fn flush(&self) {}
 }
 
 fn format_clock(unix_secs: u64) -> String {

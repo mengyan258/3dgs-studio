@@ -1,7 +1,6 @@
 #![recursion_limit = "256"]
 
 // The desktop binary only compiles on native platforms.
-// On WASM, brush-app is used as a library (cdylib) via wasm.rs instead.
 #[cfg(not(target_family = "wasm"))]
 mod ui;
 
@@ -94,6 +93,6 @@ fn main() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-// On WASM, just stub a dummy main.
+// The standalone binary only runs on native targets.
 #[cfg(target_family = "wasm")]
 fn main() {}

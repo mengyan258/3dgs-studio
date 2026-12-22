@@ -1090,8 +1090,6 @@ dependencies = [
  "egui",
  "egui_tiles",
  "env_logger",
- "getrandom 0.3.4",
- "getrandom 0.4.3",
  "glam",
  "humantime",
  "image",
@@ -1105,9 +1103,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
  "web-time",
  "wgpu",
  "winapi",
@@ -1224,30 +1219,6 @@ dependencies = [
  "tokio",
  "tracing",
  "wasm-bindgen-test",
-]
-
-[[package]]
-name = "brush-js"
-version = "1.0.0"
-dependencies = [
- "brush-process",
- "brush-render",
- "brush-serde",
- "burn",
- "console_error_panic_hook",
- "getrandom 0.3.4",
- "getrandom 0.4.3",
- "log",
- "rrfd",
- "serde",
- "serde-wasm-bindgen",
- "tokio",
- "tokio-stream",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-logger",
- "web-sys",
- "wgpu",
 ]
 
 [[package]]
@@ -1487,7 +1458,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "burn"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-core",
  "burn-linalg",
@@ -1503,7 +1474,7 @@ dependencies = [
 [[package]]
 name = "burn-autodiff"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-std",
@@ -1518,7 +1489,7 @@ dependencies = [
 [[package]]
 name = "burn-backend"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-std",
  "cubecl",
@@ -1537,7 +1508,7 @@ dependencies = [
 [[package]]
 name = "burn-backend-extension"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1547,7 +1518,7 @@ dependencies = [
 [[package]]
 name = "burn-core"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-backend-extension",
@@ -1578,7 +1549,7 @@ dependencies = [
 [[package]]
 name = "burn-cpu"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -1589,7 +1560,7 @@ dependencies = [
 [[package]]
 name = "burn-cubecl"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-cubecl-fusion",
@@ -1608,7 +1579,7 @@ dependencies = [
 [[package]]
 name = "burn-cubecl-fusion"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -1626,7 +1597,7 @@ dependencies = [
 [[package]]
 name = "burn-cuda"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -1637,7 +1608,7 @@ dependencies = [
 [[package]]
 name = "burn-derive"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-einsum",
  "derive-new",
@@ -1649,7 +1620,7 @@ dependencies = [
 [[package]]
 name = "burn-dispatch"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-autodiff",
  "burn-backend",
@@ -1665,12 +1636,12 @@ dependencies = [
 [[package]]
 name = "burn-einsum"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 
 [[package]]
 name = "burn-flex"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-ir",
@@ -1687,7 +1658,7 @@ dependencies = [
 [[package]]
 name = "burn-fusion"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-ir",
@@ -1703,7 +1674,7 @@ dependencies = [
 [[package]]
 name = "burn-instrument"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-fusion",
  "burn-instrument-macros",
@@ -1719,7 +1690,7 @@ dependencies = [
 [[package]]
 name = "burn-instrument-macros"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1729,7 +1700,7 @@ dependencies = [
 [[package]]
 name = "burn-ir"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-std",
@@ -1740,7 +1711,7 @@ dependencies = [
 [[package]]
 name = "burn-linalg"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-autodiff",
  "burn-core",
@@ -1754,7 +1725,7 @@ dependencies = [
 [[package]]
 name = "burn-nn"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-core",
  "burn-linalg",
@@ -1764,7 +1735,7 @@ dependencies = [
 [[package]]
 name = "burn-optim"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-core",
  "burn-derive",
@@ -1779,7 +1750,7 @@ dependencies = [
 [[package]]
 name = "burn-pack"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-std",
  "byteorder",
@@ -1790,7 +1761,7 @@ dependencies = [
 [[package]]
 name = "burn-remote"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -1812,7 +1783,7 @@ dependencies = [
 [[package]]
 name = "burn-rocm"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -1823,7 +1794,7 @@ dependencies = [
 [[package]]
 name = "burn-router"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -1839,7 +1810,7 @@ dependencies = [
 [[package]]
 name = "burn-signal"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-autodiff",
  "burn-core",
@@ -1852,7 +1823,7 @@ dependencies = [
 [[package]]
 name = "burn-std"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1877,7 +1848,7 @@ dependencies = [
 [[package]]
 name = "burn-store"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-core",
  "burn-pack",
@@ -1895,7 +1866,7 @@ dependencies = [
 [[package]]
 name = "burn-tensor"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-derive",
@@ -1911,7 +1882,7 @@ dependencies = [
 [[package]]
 name = "burn-vision"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "aligned-vec",
  "bon",
@@ -1932,7 +1903,7 @@ dependencies = [
 [[package]]
 name = "burn-wgpu"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -7607,7 +7578,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 [[package]]
 name = "pytorch-reader"
 version = "0.23.0-pre.2"
-source = "git+https://github.com/tracel-ai/burn?branch=main#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
+source = "git+https://github.com/tracel-ai/burn?rev=bb4d9ddd57e5c4905061d8fe3c25d84e9811613b#bb4d9ddd57e5c4905061d8fe3c25d84e9811613b"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -9538,17 +9509,6 @@ checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
 dependencies = [
  "ordered-float 2.10.1",
  "serde",
-]
-
-[[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
 ]
 
 [[package]]

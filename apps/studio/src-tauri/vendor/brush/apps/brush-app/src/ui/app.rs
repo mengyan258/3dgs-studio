@@ -237,11 +237,6 @@ impl App {
         }
     }
 
-    #[allow(dead_code)] // Used from wasm.rs.
-    pub fn context(&self) -> &UiProcess {
-        &self.tree_ctx.process
-    }
-
     fn build_default_layout(
         tiles: &mut Tiles<PaneRef>,
         scene_pane: TileId,
@@ -288,11 +283,6 @@ impl App {
 }
 
 impl eframe::App for App {
-    #[cfg(target_arch = "wasm32")]
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
-    }
-
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, TREE_STORAGE_KEY, &self.tree);
     }
@@ -395,7 +385,6 @@ impl eframe::App for App {
             let new_mode = match self.tree_ctx.process.ui_mode() {
                 UiMode::Default => UiMode::FullScreenSplat,
                 UiMode::FullScreenSplat => UiMode::Default,
-                UiMode::EmbeddedViewer => UiMode::EmbeddedViewer,
             };
             self.tree_ctx.process.set_ui_mode(new_mode);
         }

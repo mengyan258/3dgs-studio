@@ -928,9 +928,7 @@ impl AppPane for ScenePanel {
         self.last_draw = Some(cur_time);
 
         // Empty scene, nothing to show - show load buttons
-        let show_welcome = !process.is_training()
-            && !self.has_splats
-            && process.ui_mode() != UiMode::EmbeddedViewer;
+        let show_welcome = !process.is_training() && !self.has_splats;
 
         if show_welcome {
             let box_color = Color32::from_rgba_unmultiplied(40, 40, 45, 200);

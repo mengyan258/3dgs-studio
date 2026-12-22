@@ -140,19 +140,6 @@ impl UiProcess {
         inner.splat_scale = settings.splat_scale;
     }
 
-    #[allow(dead_code)] // Used from wasm.rs / android.rs.
-    pub fn set_cam_transform(&self, position: Vec3, rotation: Quat) {
-        self.write().set_camera_transform(position, rotation);
-        self.read().repaint();
-    }
-
-    #[allow(dead_code)] // Used from wasm.rs / android.rs.
-    pub fn set_focal_point(&self, focal_point: Vec3, focus_distance: f32, rotation: Quat) {
-        self.write()
-            .set_focal_point(focal_point, focus_distance, rotation);
-        self.read().repaint();
-    }
-
     pub fn set_cam_fov(&self, fov_y: f64) {
         let mut inner = self.write();
         // Scale fov_x proportionally to maintain the camera's aspect ratio.
@@ -388,20 +375,5 @@ impl UiProcessInner {
 
     fn repaint(&self) {
         self.ui_ctx.request_repaint();
-    }
-
-    #[allow(dead_code)] // Used from wasm.rs / android.rs.
-    fn set_camera_transform(&mut self, position: Vec3, rotation: Quat) {
-        self.controls.position = position;
-        self.controls.rotation = rotation;
-        self.camera.position = position;
-        self.camera.rotation = rotation;
-    }
-
-    #[allow(dead_code)] // Used from wasm.rs / android.rs.
-    fn set_focal_point(&mut self, focal_point: Vec3, focus_distance: f32, rotation: Quat) {
-        let position = focal_point - rotation * Vec3::Z * focus_distance;
-        self.set_camera_transform(position, rotation);
-        self.controls.focus_distance = focus_distance;
     }
 }

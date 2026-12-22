@@ -4,7 +4,6 @@ members = [
     "apps/brush-app",
     "apps/brush-c",
     "apps/brush-cli",
-    "apps/brush-js",
     "crates/brush-async",
     "crates/brush-bench-test",
     "crates/brush-cube",
