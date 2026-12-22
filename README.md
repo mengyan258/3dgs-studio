@@ -58,7 +58,7 @@ pnpm dev
 
 ## 外部工具与 AI 环境
 
-外部可执行文件、可迁移 Python 运行时和权重统一放入 `src-tauri/tools/`，并按目标操作系统与 CPU 架构准备对应文件。
+外部可执行文件、可迁移 Python 运行时和权重统一放入 `apps/studio/src-tauri/tools/`，并按目标操作系统与 CPU 架构准备对应文件。
 
 - `colmap/` 存放 COLMAP 可执行文件及所需动态库。
 - `ffmpeg/` 存放 FFmpeg 可执行文件。
@@ -70,7 +70,7 @@ pnpm dev
 
 Windows 启动时会检查已安装的 COLMAP 和 NVIDIA 驱动，并从发布清单里优先推荐兼容的 CUDA 包。清单可登记多个经过验证的 CUDA 构建及各自的最低驱动。目前内置 COLMAP 4.2.1 的 CUDA 13.2 版（R595 或更新驱动）和 CPU 版。没有匹配的 CUDA 包时，界面会给出驱动要求和 CPU 版的下载选项。使用 CPU 仍需手动取消 GPU 加速。已启动任务的设备和失败信息记录在该次重建的 `logs/run.log`。
 
-AI 适配器位于 `src-tauri/python/`，依赖清单见 [requirements-ai.txt](src-tauri/python/requirements-ai.txt)。准备依赖时应使用工具区内的独立运行时，再将运行时与权重一起交付。开发态从工具区探测资源，发布态同时支持安装资源目录。
+AI 适配器位于 `apps/studio/src-tauri/python/`，依赖清单见 [requirements-ai.txt](apps/studio/src-tauri/python/requirements-ai.txt)。准备依赖时应使用工具区内的独立运行时，再将运行时与权重一起交付。开发态从工具区探测资源，发布态同时支持安装资源目录。
 
 ## 使用流程
 
@@ -103,12 +103,12 @@ AI 适配器位于 `src-tauri/python/`，依赖清单见 [requirements-ai.txt](s
 
 ## 目录结构
 
-- `src/` 包含 React 界面、原生训练桥接和模型查看器。
-- `src-tauri/src/` 包含 Tauri 命令、进程调度、环境检测、项目存储、几何与模型处理。
-- `src-tauri/crates/brush-engine/` 包含内嵌 Brush 训练引擎、控制接口、预览与导出逻辑。
-- `src-tauri/vendor/brush/` 与 `src-tauri/vendor/cubecl/` 包含项目使用的第三方源码及本地调整。
-- `src-tauri/python/` 包含 AI 适配器和依赖清单。
-- `src-tauri/tools/` 存放随应用交付的外部工具、AI 运行时和模型权重。
+- `apps/studio/src/` 包含 React 界面、原生训练桥接和模型查看器。
+- `apps/studio/src-tauri/src/` 包含 Tauri 命令、进程调度、环境检测、项目存储、几何与模型处理。
+- `apps/studio/src-tauri/crates/brush-engine/` 包含内嵌 Brush 训练引擎、控制接口、预览与导出逻辑。
+- `apps/studio/src-tauri/vendor/brush/` 与 `apps/studio/src-tauri/vendor/cubecl/` 包含项目使用的第三方源码及本地调整。
+- `apps/studio/src-tauri/python/` 包含 AI 适配器和依赖清单。
+- `apps/studio/src-tauri/tools/` 存放随应用交付的外部工具、AI 运行时和模型权重。
 - `scripts/` 包含发布打包脚本。
 
 每个用户项目在自己的目录中保存 `project.json`、`project.db`、`assets/`、`reconstruction/`、`masks/`、`training/`、`models/` 和 `exports/`。SQLite 保存项目记录，模型目录保存训练输入快照和成果。迁移或备份时应保留完整项目目录。
@@ -118,10 +118,10 @@ AI 适配器位于 `src-tauri/python/`，依赖清单见 [requirements-ai.txt](s
 在仓库根目录运行以下命令。
 
 ```sh
-pnpm exec tsc --noEmit
+pnpm --dir apps/studio exec tsc --noEmit
 pnpm build
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml --lib
+cargo check --manifest-path apps/studio/src-tauri/Cargo.toml
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib
 ```
 
 GitHub Actions 的 `CI` 工作流在推送到 `master` 或提交拉取请求时执行前端检查和 Linux Rust 单元测试。`Release` 在推送版本标签或手动触发时运行四个目标的 Rust 测试、打包和签名检查。
@@ -129,7 +129,7 @@ GitHub Actions 的 `CI` 工作流在推送到 `master` 或提交拉取请求时�
 停止保存与续训的 GPU 集成测试需要本机可用 GPU，可显式运行。
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml -p brush-engine test_native_checkpoint_continues_from_saved_model_and_iteration -- --ignored
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml -p brush-engine test_native_checkpoint_continues_from_saved_model_and_iteration -- --ignored
 ```
 
 ## 打包发布
@@ -138,7 +138,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -p brush-engine test_native_chec
 
 首次发布前，用 `pnpm tauri signer generate -w <安全位置的密钥文件>` 生成一套长期使用的更新签名密钥。在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中，把 `.pub` 文件的内容设置为变量 `TAURI_UPDATER_PUBLIC_KEY`，把私钥内容设置为 secret `TAURI_SIGNING_PRIVATE_KEY`。如果私钥设置了密码，再配置 secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。将私钥及密码备份在仓库之外，后续版本继续使用同一套密钥。
 
-1. 同步更新 `package.json`、`src-tauri/tauri.conf.json` 和 `src-tauri/Cargo.toml` 的版本，运行 `cargo check --manifest-path src-tauri/Cargo.toml` 更新锁文件并随版本提交。
+1. 同步更新 `apps/studio/package.json`、`apps/studio/src-tauri/tauri.conf.json` 和 `apps/studio/src-tauri/Cargo.toml` 的版本，运行 `cargo check --manifest-path apps/studio/src-tauri/Cargo.toml` 更新锁文件并随版本提交。
 2. 首次可在 GitHub Actions 手动运行 **Release**，下载 `release-candidate` 验证安装包、`.sig`、`latest.json` 和 `SHA256SUMS.txt`。手动运行只生成 Actions 产物。
 3. 推送与应用版本一致的正式标签，例如 `v0.2.1`。工作流验证四个平台更新包的签名和版本，上传全部文件后再公开 Release 并标为 Latest。客户端直接从该 Release 检查和下载更新。
 
@@ -178,4 +178,4 @@ macOS 与 Linux 应使用匹配平台的工具和 AI 运行时，通过 Tauri �
 
 ## 许可证
 
-本项目自有代码采用 [MIT License](LICENSE)。`src-tauri/crates/brush-engine/`、`src-tauri/vendor/` 等带有单独许可证声明的组件继续遵循其各自许可证。
+本项目自有代码采用 [MIT License](LICENSE)。`apps/studio/src-tauri/crates/brush-engine/`、`apps/studio/src-tauri/vendor/` 等带有单独许可证声明的组件继续遵循其各自许可证。

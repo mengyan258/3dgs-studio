@@ -3,7 +3,7 @@
   Package 3DGS Studio into a slimmed Core app + separable AI-Pack archive (zip or tar.gz).
 
 .DESCRIPTION
-  Produces two decoupled release artifacts inside `dist-release/` (never mutating `src-tauri/tools/`):
+  Produces two decoupled release artifacts inside `dist-release/` (never mutating `apps/studio/src-tauri/tools/`):
     1. Core bundle staging (`Core/` + Tauri release exe + python/ + slimmed brush/colmap/ffmpeg)
     2. `3DGS-Studio-AI-Pack.zip` (or `.tar.gz`) containing slimmed `ai_python/`, `ai_cache/checkpoints/`,
        and `ai_pack_manifest.json` with SHA-256 checksums for online CDN hosting or offline delivery.
@@ -19,7 +19,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$SrcTools = Join-Path $RepoRoot "src-tauri\tools"
+$StudioDir = Join-Path $RepoRoot "apps\studio"
+$SrcTools = Join-Path $StudioDir "src-tauri\tools"
 if (-not $OutputDir) {
     $OutputDir = Join-Path $RepoRoot "dist-release"
 }
@@ -43,9 +44,9 @@ if (-not $SkipCoreBuild) {
     Write-Host "[1/4] Building Core release binary (pnpm tauri build --no-bundle)..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
-        & pnpm tauri build -- --no-bundle
+        & pnpm tauri build --no-bundle
         if ($LASTEXITCODE -ne 0) {
-            throw "pnpm tauri build -- --no-bundle failed (exit=$LASTEXITCODE)"
+            throw "pnpm tauri build --no-bundle failed (exit=$LASTEXITCODE)"
         }
     } finally {
         Pop-Location
@@ -55,11 +56,11 @@ if (-not $SkipCoreBuild) {
     Remove-IfExists $CoreDir
     New-Item -ItemType Directory -Force -Path (Join-Path $CoreDir "tools") | Out-Null
 
-    $ReleaseDir = Join-Path $RepoRoot "src-tauri\target\release"
+    $ReleaseDir = Join-Path $StudioDir "src-tauri\target\release"
     Get-ChildItem $ReleaseDir -Filter "*.exe" | ForEach-Object {
         Copy-Item $_.FullName (Join-Path $CoreDir $_.Name) -Force
     }
-    Copy-Tree (Join-Path $RepoRoot "src-tauri\python") (Join-Path $CoreDir "python")
+    Copy-Tree (Join-Path $StudioDir "src-tauri\python") (Join-Path $CoreDir "python")
     Remove-IfExists (Join-Path $CoreDir "python\__pycache__")
 
     foreach ($toolName in @("brush", "colmap", "ffmpeg")) {

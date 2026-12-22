@@ -6,7 +6,7 @@ settings:
 
 importers:
 
-  .:
+  apps/studio:
     dependencies:
       '@mkkellogg/gaussian-splats-3d':
         specifier: ^0.4.7

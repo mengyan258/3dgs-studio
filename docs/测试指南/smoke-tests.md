@@ -15,33 +15,33 @@
 
 ## 2. 命令与覆盖边界
 
-按[开发环境](../../README.md#开发环境)准备依赖，在仓库根目录执行。前端脚本来自 [package.json](../../package.json)，原生检查入口见 [Cargo.toml](../../src-tauri/Cargo.toml)。
+按[开发环境](../../README.md#开发环境)准备依赖，在仓库根目录执行。前端脚本来自 [package.json](../../apps/studio/package.json)，原生检查入口见 [Cargo.toml](../../apps/studio/src-tauri/Cargo.toml)。
 
 ```sh
-pnpm exec tsc --noEmit
+pnpm --dir apps/studio exec tsc --noEmit
 pnpm build
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml --lib
+cargo check --manifest-path apps/studio/src-tauri/Cargo.toml
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib
 ```
 
 按问题选择过滤用例。核对输出的实际运行数量，过滤结果为 0 项时检查测试名称。
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml --lib test_db_migration_idempotent_and_legacy_registration
-cargo test --manifest-path src-tauri/Cargo.toml --lib test_native_startup_recovery_and_idempotent_registration
-cargo test --manifest-path src-tauri/Cargo.toml --lib checkpoint_resume_preserves_source_and_uses_frozen_inputs
-cargo test --manifest-path src-tauri/Cargo.toml --lib failed_run_offers_latest_valid_autosave_and_effective_limits
-cargo test --manifest-path src-tauri/Cargo.toml --lib checkpoint_list_skips_truncated_files_and_orders_latest_first
-cargo test --manifest-path src-tauri/Cargo.toml -p brush-engine rolling_checkpoint_schedule_avoids_eval_refine_and_final_steps
-cargo test --manifest-path src-tauri/Cargo.toml --lib model_initial_view_persists_per_model_and_survives_project_move
-cargo test --manifest-path src-tauri/Cargo.toml --lib test_analyze_and_process_binary_ply
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib test_db_migration_idempotent_and_legacy_registration
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib test_native_startup_recovery_and_idempotent_registration
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib checkpoint_resume_preserves_source_and_uses_frozen_inputs
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib failed_run_offers_latest_valid_autosave_and_effective_limits
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib checkpoint_list_skips_truncated_files_and_orders_latest_first
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml -p brush-engine rolling_checkpoint_schedule_avoids_eval_refine_and_final_steps
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib model_initial_view_persists_per_model_and_survives_project_move
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --lib test_analyze_and_process_binary_ply
 ```
 
-测试定义见[项目存储](../../src-tauri/src/project_store.rs)、[续训](../../src-tauri/src/training/checkpoints.rs)和 [PLY 处理](../../src-tauri/src/ply_processor.rs)。真实 GPU 续训测试在 [brush-engine](../../src-tauri/crates/brush-engine/src/engine.rs) 中默认忽略，需要可用的 GPU 和足够的空闲显存，单独执行。
+测试定义见[项目存储](../../apps/studio/src-tauri/src/project_store.rs)、[续训](../../apps/studio/src-tauri/src/training/checkpoints.rs)和 [PLY 处理](../../apps/studio/src-tauri/src/ply_processor.rs)。真实 GPU 续训测试在 [brush-engine](../../apps/studio/src-tauri/crates/brush-engine/src/engine.rs) 中默认忽略，需要可用的 GPU 和足够的空闲显存，单独执行。
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml -p brush-engine test_native_checkpoint_continues_from_saved_model_and_iteration -- --ignored
-cargo test --manifest-path src-tauri/Cargo.toml -p brush-engine test_stage_b_minimal_native_training_and_ply_export -- --ignored
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml -p brush-engine test_native_checkpoint_continues_from_saved_model_and_iteration -- --ignored
+cargo test --manifest-path apps/studio/src-tauri/Cargo.toml -p brush-engine test_stage_b_minimal_native_training_and_ply_export -- --ignored
 ```
 
 桌面交互用 `pnpm tauri dev`。`pnpm dev` 仅启动前端，适用于无需原生接口的页面检查。Tauri 文件框、SQLite、进程调度、GPU 与关闭恢复需在桌面环境实测。仓库现有脚本未提供 `test:e2e` 入口。

@@ -87,9 +87,9 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: apps/studio/src-tauri -> target
           key: ci-linux
           cache-on-failure: true
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -p nerfstudio-3dgs-studio -p brush-engine --lib
+        run: cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --locked -p nerfstudio-3dgs-studio -p brush-engine --lib

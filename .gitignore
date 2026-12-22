@@ -8,9 +8,14 @@ dist-ssr/
 dist-release/
 
 # Rust / Tauri build output
-src-tauri/target/
+apps/*/src-tauri/target/
 
-# Bundled external binaries, portable AI Python, and model weights (kept in src-tauri/tools/ for packaging)
+# Bundled external binaries, portable AI Python, and model weights (kept in <app>/src-tauri/tools/ for packaging)
+apps/*/src-tauri/tools/*
+!apps/*/src-tauri/tools/README.txt
+
+# Pre-layout copies of the tool area and build cache left at the old root until they are cleaned up by hand
+src-tauri/target/
 src-tauri/tools/*
 !src-tauri/tools/README.txt
 
