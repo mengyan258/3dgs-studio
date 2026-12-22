@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import {
   CaptureFrameItem,
   CaptureProjectItem,
@@ -9,20 +9,23 @@ import {
   SessionQualitySummary,
 } from "../types";
 
+function invoke<T>(command: string, payload: object = {}): Promise<T> {
+  return tauriInvoke<T>("capture_dispatch", { command, payload });
+}
+
 export interface CapturePlatformBridge {
   readonly isTauriBackend: boolean;
   getCapabilities(): Promise<DeviceCapabilities>;
   requestCameraPermission(): Promise<DeviceCapabilities["cameraPermission"]>;
-  startPreview(): Promise<void>;
+  startPreview(bounds: DOMRect): Promise<void>;
   stopPreview(): Promise<void>;
-  capturePhoto(sessionId: string): Promise<{ frameId: string; width: number; height: number; byteLen: number; tUs: number }>;
+  capturePhoto(sessionId: string, projectId: string): Promise<{ frameId: string; width: number; height: number; byteLen: number; tUs: number }>;
   exportPackage(
     projectId: string,
     projectName: string,
     sessionIds: string[],
     frameCount: number,
-    estimatedBytes: number,
-    outputPath?: string
+    estimatedBytes: number
   ): Promise<ExportResult>;
   getAvailableSpaceBytes(): Promise<number | null>;
   // Real Rust backend hooks (used when running inside Tauri host).
@@ -35,6 +38,7 @@ export interface CapturePlatformBridge {
   branchReselection?(projectId: string, sourceSessionId: string, selectedFrameIds: string[]): Promise<CaptureSessionItem>;
   analyzeSessionQuality?(sessionId: string): Promise<SessionQualitySummary>;
   clearThumbnailCache?(): Promise<number>;
+  thumbnail?(sessionId: string, frameId: string): Promise<ArrayBuffer>;
 }
 
 function isTauriRuntime(): boolean {
@@ -50,22 +54,30 @@ function isTauriRuntime(): boolean {
 export function createTauriCaptureBridge(): CapturePlatformBridge {
   return {
     isTauriBackend: true,
+    thumbnail(sessionId, frameId) {
+      return tauriInvoke<ArrayBuffer>("capture_thumbnail", { sessionId, frameId });
+    },
     async getCapabilities() {
       return invoke<DeviceCapabilities>("capture_get_capabilities");
     },
     async requestCameraPermission() {
       return invoke<DeviceCapabilities["cameraPermission"]>("capture_request_camera_permission");
     },
-    async startPreview() {
-      await invoke("capture_start_preview");
+    async startPreview(bounds) {
+      await invoke("capture_start_preview", {
+        top: bounds.top / window.innerHeight,
+        left: bounds.left / window.innerWidth,
+        width: bounds.width / window.innerWidth,
+        height: bounds.height / window.innerHeight,
+      });
     },
     async stopPreview() {
       await invoke("capture_stop_preview");
     },
-    async capturePhoto(sessionId) {
-      return invoke("capture_photo", { sessionId });
+    async capturePhoto(sessionId, projectId) {
+      return invoke("capture_photo", { sessionId, projectId });
     },
-    async exportPackage(projectId, projectName, sessionIds, frameCount, estimatedBytes, outputPath) {
+    async exportPackage(projectId, _projectName, sessionIds, frameCount, estimatedBytes) {
       try {
         const res = await invoke<{
           packageId: string;
@@ -75,7 +87,6 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
         }>("capture_export_sessions_v1", {
           projectId,
           sessionIds,
-          outputPath: outputPath ?? `${projectName}.gsCapture`,
         });
         return {
           status: "succeeded",
@@ -104,7 +115,7 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
       }
     },
     async getAvailableSpaceBytes() {
-      return null;
+      return invoke<number>("capture_available_space");
     },
     async listProjects() {
       const projects = await invoke<

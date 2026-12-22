@@ -14,6 +14,7 @@ use capture_format::{
     Limits, Manifest, PayloadSource, Session, WriteOptions, SCHEMA_VERSION,
 };
 use chrono::Utc;
+use image::{codecs::jpeg::{JpegDecoder, JpegEncoder}, metadata::Orientation, DynamicImage, ImageDecoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -55,11 +56,43 @@ impl PayloadSource for FramePathSource {
         // Strip trailing MPF / Ultra HDR gain-map containers after the primary
         // JPEG EOI marker so real smartphone photos always satisfy v1 format.
         let bytes = fs::read(abs)?;
-        let clean = strip_trailing_after_primary_eoi(&bytes)
-            .map(|slice| slice.to_vec())
-            .unwrap_or(bytes);
-        Ok(Box::new(io::Cursor::new(clean)))
+        Ok(Box::new(io::Cursor::new(upright_jpeg(bytes)?)))
     }
+}
+
+// CameraX may store the sensor pixels sideways and set an EXIF orientation.
+// v1 removes EXIF, so normalize the exported pixels first, leaving originals intact.
+fn upright_jpeg(mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    if let Some(primary) = strip_trailing_after_primary_eoi(&bytes) {
+        bytes.truncate(primary.len());
+    }
+    let mut decoder = JpegDecoder::new(io::Cursor::new(&bytes)).map_err(io::Error::other)?;
+    let orientation = decoder.orientation().map_err(io::Error::other)?;
+    if orientation == Orientation::NoTransforms {
+        return Ok(bytes);
+    }
+    let mut image = DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+    image.apply_orientation(orientation);
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, 95)
+        .encode_image(&image).map_err(io::Error::other)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn portrait_export_rotates_pixels_and_preserves_upright_jpegs() {
+    let image = DynamicImage::new_rgb8(64, 32);
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes).encode_image(&image).unwrap();
+    assert_eq!(upright_jpeg(bytes.clone()).unwrap(), bytes);
+    // EXIF IFD0: orientation = 6 (90 degrees clockwise).
+    let exif = b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    bytes.splice(2..2, exif.iter().copied());
+    let out = upright_jpeg(bytes).unwrap();
+    let mut decoder = JpegDecoder::new(io::Cursor::new(out)).unwrap();
+    assert_eq!(decoder.dimensions(), (32, 64));
+    assert_eq!(decoder.orientation().unwrap(), Orientation::NoTransforms);
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
@@ -143,6 +176,20 @@ pub fn export_sessions_v1(
     output_path: &Path,
     limits: &Limits,
     is_cancelled: &dyn Fn() -> bool,
+) -> Result<ExportOutcome, String> {
+    export_with_delivery(store, project_id, session_ids, output_path, limits, is_cancelled, |_| Ok(()))
+}
+
+/// A document provider may still reject or cancel delivery after ZIP verification.
+/// Mark sessions exported only once the destination has accepted the package.
+pub(crate) fn export_with_delivery(
+    store: &CaptureStore,
+    project_id: &str,
+    session_ids: &[String],
+    output_path: &Path,
+    limits: &Limits,
+    is_cancelled: &dyn Fn() -> bool,
+    deliver: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<ExportOutcome, String> {
     if session_ids.is_empty() {
         return Err("请至少选择一个会话".to_string());
@@ -288,6 +335,7 @@ pub fn export_sessions_v1(
         format!("交付导出包失败: {e}")
     })?;
 
+    deliver(output_path)?;
     store.record_export(
         &ExportRecord {
             export_id: export_id.clone(),

@@ -1,6 +1,8 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+const host = process.env.TAURI_DEV_HOST;
+
 export default defineConfig({
   plugins: [react()],
   build: {
@@ -9,6 +11,9 @@ export default defineConfig({
   clearScreen: false,
   server: {
     port: 1425,
+    host: host || "127.0.0.1",
+    // The Android WebView serves assets at tauri.localhost. Send HMR over adb reverse.
+    hmr: host ? { host, protocol: "ws", clientPort: 1425 } : undefined,
     strictPort: true,
     watch: {
       ignored: ["**/src-tauri/**"],

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -50,6 +50,36 @@ function loadProjects(): CaptureProjectItem[] {
   }
 }
 
+function Thumbnail({ load, sessionId, frameId }: {
+  load: (sessionId: string, frameId: string) => Promise<ArrayBuffer>;
+  sessionId: string;
+  frameId: string;
+}) {
+  const ref = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const img = ref.current;
+    if (!img) return;
+    let url: string | undefined;
+    let disposed = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      void load(sessionId, frameId).then((bytes) => {
+        if (disposed) return;
+        url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+        img.src = url;
+      }).catch(() => { img.alt = "预览不可用"; });
+    });
+    observer.observe(img);
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [load, sessionId, frameId]);
+  return <img ref={ref} alt="照片预览" />;
+}
+
 export const App: React.FC = () => {
   const bridge = useMemo(() => createCaptureBridge(), []);
   const [screen, setScreen] = useState<Screen>("home");
@@ -64,6 +94,53 @@ export const App: React.FC = () => {
   const [selectedExportSessions, setSelectedExportSessions] = useState<Set<string>>(new Set());
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
+  const finder = useRef<HTMLDivElement>(null);
+
+  const runAction = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      setNotice(String(error));
+      if (screen === "camera") setScreen("project");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (screen !== "camera" || !finder.current) return;
+    const element = finder.current;
+    let generation = 0;
+    const refresh = () => {
+      const token = ++generation;
+      setReady(false);
+      if (document.hidden) {
+        void bridge.stopPreview().catch(() => {});
+        return;
+      }
+      void bridge.startPreview(element.getBoundingClientRect()).then(() => {
+        if (token === generation) setReady(true);
+      }).catch((err) => {
+        if (token !== generation) return;
+        setNotice(`取景失败：${String(err)}`);
+        setScreen("project");
+      });
+    };
+    refresh();
+    window.addEventListener("resize", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      generation++;
+      setReady(false);
+      window.removeEventListener("resize", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      void bridge.stopPreview().catch((err) => setNotice(String(err)));
+    };
+  }, [bridge, screen]);
 
   useEffect(() => {
     if (!bridge.isTauriBackend) {
@@ -72,8 +149,8 @@ export const App: React.FC = () => {
   }, [projects, bridge.isTauriBackend]);
 
   useEffect(() => {
-    void bridge.getCapabilities().then(setCaps);
-    void bridge.getAvailableSpaceBytes().then(setFreeBytes);
+    void bridge.getCapabilities().then(setCaps).catch((err) => setNotice(String(err)));
+    void bridge.getAvailableSpaceBytes().then(setFreeBytes).catch(() => setFreeBytes(null));
     if (bridge.listProjects) {
       void bridge
         .listProjects()
@@ -164,13 +241,14 @@ export const App: React.FC = () => {
       )
     );
     setActiveSessionId(session.sessionId);
-    await bridge.startPreview();
+    setNotice(null);
     setScreen("camera");
   };
 
   const handleCaptureShot = async () => {
     if (!activeProject || !activeSession) return;
-    const shot = await bridge.capturePhoto(activeSession.sessionId);
+    const shot = await bridge.capturePhoto(activeSession.sessionId, activeProject.projectId);
+    void bridge.getAvailableSpaceBytes().then(setFreeBytes).catch(() => setFreeBytes(null));
     setProjects((prev) =>
       prev.map((p) => {
         if (p.projectId !== activeProject.projectId) return p;
@@ -396,8 +474,8 @@ export const App: React.FC = () => {
           {screen !== "home" && (
             <button
               className="cap-icon-btn"
-              onClick={async () => {
-                if (screen === "camera") await bridge.stopPreview();
+              disabled={busy}
+              onClick={() => {
                 setScreen(
                   activeProject && screen !== "project" && screen !== "settings" && screen !== "lan"
                     ? "project"
@@ -413,14 +491,14 @@ export const App: React.FC = () => {
             <Smartphone size={18} /> 3DGS Capture
           </h1>
         </div>
-        <div className="cap-header-actions">
+        {screen !== "camera" && !busy && <div className="cap-header-actions">
           <button className="cap-icon-btn" onClick={() => setScreen("lan")} title="局域网传输（可选）">
             <Wifi size={18} />
           </button>
           <button className="cap-icon-btn" onClick={() => setScreen("settings")} title="设置与存储">
             <Settings size={18} />
           </button>
-        </div>
+        </div>}
       </header>
 
       {caps?.isSimulator && (
@@ -507,13 +585,15 @@ export const App: React.FC = () => {
               <div className="cap-row" style={{ marginTop: 12 }}>
                 <button
                   className="cap-primary"
-                  onClick={() => void startNewSession(activeProject, "capture")}
+                  disabled={busy}
+                  onClick={() => void runAction(() => startNewSession(activeProject, "capture"))}
                 >
                   <Camera size={16} /> 开始新会话
                 </button>
                 <button
                   className="cap-secondary"
-                  onClick={() => void startNewSession(activeProject, "reshoot")}
+                  disabled={busy || !activeProject.sessions.length}
+                  onClick={() => void runAction(() => startNewSession(activeProject, "reshoot"))}
                 >
                   <RefreshCw size={16} /> 补拍
                 </button>
@@ -522,7 +602,9 @@ export const App: React.FC = () => {
                   disabled={activeProject.sessions.length === 0}
                   onClick={() => {
                     setSelectedExportSessions(
-                      new Set(activeProject.sessions.map((s) => s.sessionId))
+                      new Set(activeProject.sessions.filter((s) =>
+                        s.frames.some((f) => f.selected && f.state === "committed")
+                      ).map((s) => s.sessionId))
                     );
                     setExportResult(null);
                     setScreen("export");
@@ -568,6 +650,8 @@ export const App: React.FC = () => {
                         className={`cap-frame-tile ${f.selected ? "selected" : "excluded"}`}
                         onClick={() => void toggleFrameSelected(s, f.frameId)}
                       >
+                        {bridge.thumbnail && f.state === "committed" &&
+                          <Thumbnail load={bridge.thumbnail} sessionId={s.sessionId} frameId={f.frameId} />}
                         <span>#{f.frameId}</span>
                         <small>{f.selected ? "保留" : "排除"}</small>
                         {f.blurHint && <small className="warn-text">模糊提示</small>}
@@ -583,24 +667,23 @@ export const App: React.FC = () => {
 
         {screen === "camera" && activeProject && activeSession && (
           <div className="cap-camera-screen">
-            <div className="cap-viewfinder">
+            <div className="cap-viewfinder" ref={finder}>
               <Camera size={40} />
               <p>{caps?.isSimulator ? "调试模拟取景框" : "原生相机取景"}</p>
-              <small>
+            </div>
+            <small>
                 已保存 {activeSession.frames.length} 张 · 剩余{" "}
                 {freeBytes != null ? formatBytes(freeBytes) : "未知"}
-              </small>
-            </div>
+            </small>
             <div className="cap-camera-controls">
-              <button className="cap-primary cap-shutter" onClick={() => void handleCaptureShot()}>
-                拍照
+              <button className="cap-primary cap-shutter" disabled={!ready || busy}
+                onClick={() => void runAction(handleCaptureShot)}>
+                {busy ? "保存中…" : ready ? "拍照" : "正在启动…"}
               </button>
               <button
                 className="cap-secondary"
-                onClick={async () => {
-                  await bridge.stopPreview();
-                  setScreen("project");
-                }}
+                disabled={busy}
+                onClick={() => setScreen("project")}
               >
                 停止并返回
               </button>
@@ -622,6 +705,7 @@ export const App: React.FC = () => {
                     <label key={s.sessionId} className="cap-check-row">
                       <input
                         type="checkbox"
+                        disabled={busy || !s.frames.some((f) => f.selected && f.state === "committed")}
                         checked={checked}
                         onChange={() =>
                           setSelectedExportSessions((prev) => {
@@ -642,10 +726,10 @@ export const App: React.FC = () => {
               <button
                 className="cap-primary"
                 style={{ width: "100%", marginTop: 12 }}
-                disabled={selectedExportSessions.size === 0}
-                onClick={() => void handleExport()}
+                disabled={busy || selectedExportSessions.size === 0}
+                onClick={() => void runAction(handleExport)}
               >
-                导出所选会话
+                {busy ? "导出中…" : "导出所选会话"}
               </button>
               {exportResult && (
                 <div

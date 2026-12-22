@@ -701,6 +701,37 @@ impl CaptureStore {
         Ok(report)
     }
 
+    pub fn thumbnail(&self, session_id: &str, frame_id: &str) -> Result<Vec<u8>, String> {
+        use image::ImageDecoder;
+        // Resolve all path components from an existing committed frame.
+        let (project, session, frame, rel): (String, String, String, String) = self.conn()?
+            .query_row(
+                "SELECT project_id, session_id, frame_id, rel_path FROM frames
+                 WHERE session_id = ?1 AND frame_id = ?2 AND state = 'committed'",
+                params![session_id, frame_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).map_err(|e| format!("读取照片记录失败: {e}"))?;
+        let folder = self.thumb_cache_dir().join(project).join(session);
+        let target = folder.join(format!("{frame}.jpg"));
+        if let Ok(bytes) = fs::read(&target) {
+            return Ok(bytes);
+        }
+        let mut decoder = image::ImageReader::open(self.abs_path(&rel))
+            .map_err(|e| e.to_string())?.into_decoder().map_err(|e| e.to_string())?;
+        let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+        let mut thumb = image::DynamicImage::from_decoder(decoder)
+            .map_err(|e| e.to_string())?.thumbnail(320, 320);
+        thumb.apply_orientation(orientation);
+        let mut out = io::Cursor::new(Vec::new());
+        thumb.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+        let bytes = out.into_inner();
+        let tmp = target.with_extension("tmp");
+        if fs::create_dir_all(folder).and_then(|_| fs::write(&tmp, &bytes)).is_ok() {
+            let _ = fs::rename(tmp, target);
+        }
+        Ok(bytes)
+    }
+
     /// Clears only rebuildable thumbnail cache; never touches original images.
     pub fn clear_thumbnail_cache(&self) -> Result<u64, String> {
         let dir = self.thumb_cache_dir();
@@ -761,11 +792,18 @@ impl CaptureStore {
 
     pub fn delete_project(&self, project_id: &str) -> Result<(), String> {
         let conn = self.conn()?;
-        conn.execute(
+        // Only a persisted, app-generated identifier can name a project directory.
+        if !project_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err("无效的项目标识".into());
+        }
+        let deleted = conn.execute(
             "DELETE FROM projects WHERE project_id = ?1",
             params![project_id],
         )
         .map_err(|e| format!("删除项目失败: {e}"))?;
+        if deleted == 0 {
+            return Ok(());
+        }
         let dir = self.root.join("projects").join(project_id);
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);

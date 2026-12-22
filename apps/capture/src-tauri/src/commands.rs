@@ -92,6 +92,22 @@ impl CaptureBackend {
         self.store.list_frames(session_id)
     }
 
+    pub fn save_photo(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        jpeg: &[u8],
+        t_us: u64,
+    ) -> Result<CaptureFrame, String> {
+        let session = self.list_sessions(project_id)?.into_iter()
+            .find(|s| s.session_id == session_id)
+            .ok_or_else(|| "项目中没有此会话".to_string())?;
+        if session.closed_at.is_some() || session.exported_at.is_some() || session.kind == "reselection" {
+            return Err("会话已关闭，请新建补拍会话".into());
+        }
+        self.store.save_frame(&session.project_id, &session.session_id, jpeg, t_us)
+    }
+
     pub fn set_frame_selected(
         &self,
         session_id: &str,
@@ -323,6 +339,43 @@ impl CaptureBackend {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn photo_and_document_delivery_obey_session_boundaries() {
+        let dir = std::env::temp_dir().join(format!("capture-delivery-{}", uuid::Uuid::new_v4()));
+        let backend = CaptureBackend::open(&dir).unwrap();
+        let id = backend.create_project("相机测试").unwrap().project_id;
+        let other = backend.create_project("独立项目").unwrap().project_id;
+        let sid = backend.create_session(&id, None, "capture").unwrap().session_id;
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(256, 256)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let bytes = jpeg.into_inner();
+        assert!(backend.save_photo(&other, &sid, &bytes, 1).is_err());
+        let saved = backend.save_photo(&id, &sid, &bytes, 2).unwrap();
+        assert_eq!(saved.frame_id, "000001");
+        assert_eq!(saved.t_us, 2);
+        let thumb = backend.store().thumbnail(&sid, &saved.frame_id).unwrap();
+        assert!(image::load_from_memory(&thumb).is_ok());
+        assert!(backend.clear_thumbnail_cache().unwrap() > 0);
+        assert_eq!(backend.store().thumbnail(&sid, &saved.frame_id).unwrap(), thumb);
+        let path = dir.join("private.gsCapture");
+        let session_ids = std::slice::from_ref(&sid);
+        let result = exporter::export_with_delivery(
+            backend.store(), &id, session_ids, &path, &Limits::default(), &|| false,
+            |staged| {
+                assert!(staged.is_file());
+                Err("EXPORT_CANCELLED".into())
+            },
+        );
+        assert_eq!(result.unwrap_err(), "EXPORT_CANCELLED");
+        assert!(backend.list_sessions(&id).unwrap()[0].exported_at.is_none());
+        backend.export_sessions_v1(&id, session_ids, &path).unwrap();
+        assert!(backend.save_photo(&id, &sid, &bytes, 3).is_err());
+        assert!(backend.delete_project("..").is_err());
+        assert!(backend.store().db_path().exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn command_dispatcher_roundtrips_project_session_and_cache() {

@@ -12,6 +12,21 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "android")]
+pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    use tauri::Manager;
+    tauri::plugin::Builder::new("capture")
+        .setup(|app, api| {
+            let camera = api.register_android_plugin("com.cxkf.capture.plugin", "CapturePlugin")?;
+            app.manage(Camera(camera));
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(target_os = "android")]
+pub struct Camera<R: tauri::Runtime>(pub tauri::plugin::PluginHandle<R>);
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionState {

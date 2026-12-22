@@ -2,6 +2,10 @@
   "name": "nerfstudio-3dgs",
   "private": true,
   "scripts": {
+    "capture:dev": "pnpm --dir apps/capture run dev",
+    "android:dev": "adb reverse tcp:1425 tcp:1425 && pnpm --dir apps/capture run tauri android dev --host 127.0.0.1",
+    "android:debug": "pnpm --dir apps/capture run tauri android build --debug --apk --target aarch64",
+    "android:build": "pnpm --dir apps/capture run tauri android build --apk --target aarch64",
     "dev": "pnpm --dir apps/studio run dev",
     "build": "pnpm --dir apps/studio run build",
     "preview": "pnpm --dir apps/studio run preview",
