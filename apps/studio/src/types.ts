@@ -128,6 +128,76 @@ export interface AssetImportProgress {
   currentFile: string | null;
 }
 
+export type CaptureSessionDisposition =
+  | "new"
+  | "duplicate"
+  | "conflict"
+  | "deletedEarlier";
+
+export interface CaptureSessionPlan {
+  sessionId: string;
+  disposition: CaptureSessionDisposition;
+  frameCount: number;
+  fileBytes: number;
+  batchId: string | null;
+}
+
+export interface CaptureImportPlan {
+  fingerprint: string;
+  projectId: string;
+  projectName: string;
+  packageId: string;
+  packageBytes: number;
+  sessionCount: number;
+  frameCount: number;
+  newSessionCount: number;
+  duplicateSessionCount: number;
+  conflictSessionCount: number;
+  deletedSessionCount: number;
+  newBytes: number;
+  availableBytes: number | null;
+  sessions: CaptureSessionPlan[];
+}
+
+export type CaptureImportPhase =
+  | "checking"
+  | "copying"
+  | "registering"
+  | "completed";
+
+export interface CaptureImportProgressEvent {
+  operationId: string;
+  projectDir: string;
+  mode: "plan" | "import";
+  phase: CaptureImportPhase;
+  processedFiles: number;
+  totalFiles: number | null;
+  currentFile: string | null;
+}
+
+export interface CaptureSkippedSession {
+  sessionId: string;
+  batchId: string;
+}
+
+export interface CaptureImportResult {
+  importId: string;
+  batches: AssetBatch[];
+  skipped: CaptureSkippedSession[];
+  frameCount: number;
+  writtenBytes: number;
+}
+
+export interface CaptureSessionInfo {
+  batchId: string;
+  importId: string;
+  sessionId: string;
+  projectId: string;
+  projectName: string;
+  packageId: string;
+  importedAt: string;
+}
+
 export interface MediaItem {
   id: number;
   batchId: string;

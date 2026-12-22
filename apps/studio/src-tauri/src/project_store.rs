@@ -2795,7 +2795,6 @@ mod tests {
     }
 }
 // Nothing calls the import until CAP-P1-03 registers its commands.
-#[allow(dead_code)]
 pub(crate) mod capture;
 mod deletion;
 pub use deletion::{delete_project_items, DeletionTarget};

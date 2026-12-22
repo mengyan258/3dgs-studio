@@ -26,14 +26,18 @@ import {
   RefreshCw,
   Scissors,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Terminal,
   Trash2,
+  Wifi,
 } from "lucide-react";
 import {
   AiEnvReport,
   AssetBatch,
   AssetImportProgress,
+  CaptureImportResult,
+  CaptureSessionInfo,
   ColmapProgressPayload,
   ColmapSparseSnapshot,
   ExportFormat,
@@ -57,6 +61,8 @@ import {
 } from "../types";
 import { AssetReferenceImpact } from "../scene/types";
 import { HelpTip } from "./HelpTip";
+import { CaptureImportModal } from "./CaptureImportModal";
+import { LanReceiveModal } from "./LanReceiveModal";
 import { LossChart } from "./LossChart";
 import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
@@ -184,6 +190,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [importResult, setImportResult] = useState<string | null>(null);
   const [pendingImportedBatchId, setPendingImportedBatchId] = useState<string | null>(null);
   const activeImportRef = useRef<object | null>(null);
+  const [captureImportOpen, setCaptureImportOpen] = useState(false);
+  const [captureInitialPath, setCaptureInitialPath] = useState<string | null>(null);
+  const [lanReceiveOpen, setLanReceiveOpen] = useState(false);
+  const [captureSessions, setCaptureSessions] = useState<CaptureSessionInfo[]>([]);
   const [batchMedia, setBatchMedia] = useState<MediaItem[]>([]);
   const [loadingBatchMedia, setLoadingBatchMedia] = useState(false);
   const [batchMediaError, setBatchMediaError] = useState<string | null>(null);
@@ -354,6 +364,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     setGeometryStartError(null);
     setBatchMedia([]);
     setLightboxIndex(null);
+    setCaptureImportOpen(false);
+    setCaptureInitialPath(null);
+    setLanReceiveOpen(false);
+    setCaptureSessions([]);
     mediaBatchRef.current = "";
     return () => {
       activeImportRef.current = null;
@@ -391,6 +405,54 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
       setExportVersionPath(project.modelVersions[0].plyPath);
     }
   }, [project.modelVersions, exportVersionPath]);
+
+  const captureSessionByBatchId = useMemo(() => {
+    const map = new Map<string, CaptureSessionInfo>();
+    for (const info of captureSessions) {
+      map.set(info.batchId, info);
+    }
+    return map;
+  }, [captureSessions]);
+
+  const loadCaptureSessions = useCallback(async () => {
+    try {
+      const list = await invoke<CaptureSessionInfo[]>("list_capture_sessions_cmd", {
+        projectDir: project.summary.projectDir,
+      });
+      setCaptureSessions(list);
+    } catch {
+      setCaptureSessions([]);
+    }
+  }, [project.summary.projectDir]);
+
+  useEffect(() => {
+    void loadCaptureSessions();
+  }, [loadCaptureSessions, project.batches.length]);
+
+  const handleCaptureImported = useCallback(
+    async (result: CaptureImportResult) => {
+      if (result.batches.length > 0) {
+        setPendingImportedBatchId(result.batches[0].id);
+        setImportResult(
+          `已从手机采集包导入 ${result.batches.length} 个会话、共 ${result.frameCount.toLocaleString()} 张照片${
+            result.skipped.length > 0 ? `（跳过 ${result.skipped.length} 个已存在会话）` : ""
+          }。`
+        );
+        onSystemLog(
+          `[Capture] 已导入采集包 ${result.importId}: ${result.batches
+            .map((b) => b.id)
+            .join(", ")}`
+        );
+      } else {
+        setImportResult(
+          `所选采集包的 ${result.skipped.length} 个会话均已存在，未新增批次。`
+        );
+      }
+      await onRefreshProject();
+      await loadCaptureSessions();
+    },
+    [loadCaptureSessions, onRefreshProject, onSystemLog]
+  );
 
   const selectedBatch = useMemo(
     () => project.batches.find((b) => b.id === selectedBatchId) ?? null,
@@ -1443,6 +1505,25 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   )}
                   {importError && <div className="asset-import-status error-text" role="alert">导入失败：{importError}</div>}
                   {importResult && <div className="asset-import-status tag-ok" role="status">{importResult}</div>}
+                  <button
+                    className="secondary-btn full-width"
+                    style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+                    disabled={importingAssets}
+                    onClick={() => {
+                      setCaptureInitialPath(null);
+                      setCaptureImportOpen(true);
+                    }}
+                  >
+                    <Smartphone size={14} /> 导入手机采集包 (.gsCapture)
+                  </button>
+                  <button
+                    className="secondary-btn full-width"
+                    style={{ marginTop: 6, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+                    disabled={importingAssets}
+                    onClick={() => setLanReceiveOpen(true)}
+                  >
+                    <Wifi size={14} /> 局域网接收（可选）
+                  </button>
                 </section>
 
                 <section className="config-card">
@@ -1466,7 +1547,17 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                               {b.sourceType === "video" ? <Film size={13} /> : <ImageIcon size={13} />}{" "}
                               {b.name}
                             </strong>
-                            <span className="badge">{b.importMode}</span>
+                            <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                              {captureSessionByBatchId.has(b.id) && (
+                                <span
+                                  className="badge capture-source-badge"
+                                  title={`手机采集会话 ${captureSessionByBatchId.get(b.id)?.sessionId ?? ""}`}
+                                >
+                                  <Smartphone size={10} /> 手机采集
+                                </span>
+                              )}
+                              <span className="badge">{b.importMode}</span>
+                            </span>
                           </div>
                           <div className="batch-item-sub">
                             保留 {b.keepCount} / {b.itemCount} 张 · {b.createdAt}
@@ -3175,6 +3266,31 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           </div>
         )}
       </div>
+      {captureImportOpen && (
+        <CaptureImportModal
+          key={`${project.summary.projectDir}:${captureInitialPath ?? ""}`}
+          projectDir={project.summary.projectDir}
+          initialPackagePath={captureInitialPath}
+          onClose={() => {
+            setCaptureImportOpen(false);
+            setCaptureInitialPath(null);
+          }}
+          onImported={handleCaptureImported}
+          onSystemLog={onSystemLog}
+        />
+      )}
+      {lanReceiveOpen && (
+        <LanReceiveModal
+          key={project.summary.projectDir}
+          onClose={() => setLanReceiveOpen(false)}
+          onReceived={(pkgPath) => {
+            setLanReceiveOpen(false);
+            setCaptureInitialPath(pkgPath);
+            setCaptureImportOpen(true);
+          }}
+          onSystemLog={onSystemLog}
+        />
+      )}
     </div>
   );
 };

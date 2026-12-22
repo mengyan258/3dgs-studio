@@ -45,6 +45,8 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tauri-plugin-updater = "2.14.1"
 # Capture package format v1, shared with the mobile writer.
 capture-format = { path = "../../../crates/capture-format" }
+# Optional one-time LAN transfer receiver (CAP-P3-06).
+capture-lan = { path = "../../../crates/capture-lan" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

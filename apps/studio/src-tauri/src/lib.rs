@@ -1,9 +1,13 @@
 mod app_logger;
 mod app_updates;
 mod asset_catalog;
+#[cfg(test)]
+mod cap_p1_04_tests;
+mod capture_commands;
 mod colmap_parser;
 mod env_detector;
 mod job_object;
+mod lan_commands;
 #[allow(dead_code)]
 mod large_scene;
 mod masks;
@@ -74,6 +78,8 @@ struct AppState {
     ls_queue: large_scene::queue_orchestrator::LsQueueManager,
     static_port: Arc<OnceCell<u16>>,
     scene_export: scene_commands::ExportJob,
+    capture_import: Arc<capture_commands::CaptureImportJob>,
+    lan_receiver: Arc<lan_commands::LanReceiverJob>,
 }
 
 #[tauri::command]
@@ -958,6 +964,8 @@ pub fn run() {
         ls_queue: large_scene::queue_orchestrator::LsQueueManager::default(),
         static_port: Arc::new(OnceCell::new()),
         scene_export: Default::default(),
+        capture_import: Arc::new(capture_commands::CaptureImportJob::default()),
+        lan_receiver: Arc::new(lan_commands::LanReceiverJob::default()),
     };
 
     let setup_guard = instance_guard.clone();
@@ -1062,6 +1070,13 @@ pub fn run() {
             get_model_initial_view_cmd,
             save_model_initial_view_cmd,
             import_assets_cmd,
+            capture_commands::plan_capture_import_cmd,
+            capture_commands::import_capture_package_cmd,
+            capture_commands::cancel_capture_import_cmd,
+            capture_commands::list_capture_sessions_cmd,
+            lan_commands::start_lan_receiver_cmd,
+            lan_commands::decide_lan_transfer_cmd,
+            lan_commands::stop_lan_receiver_cmd,
             list_batch_media_cmd,
             delete_project_items_cmd,
             update_media_status_cmd,
@@ -1167,6 +1182,8 @@ pub fn run() {
     app.run(move |app_handle, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            state.lan_receiver.stop_all();
+            state.capture_import.cancel_all();
             scene_commands::signal_cancel(&state.scene_export, None);
             #[cfg(feature = "brush-native")]
             state.ls_queue.trigger_stop_from_host(&state.training);
