@@ -1,0 +1,20 @@
+[package]
+name = "capture-lan"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional one-time paired LAN transfer protocol for 3DGS Capture packages"
+publish = false
+
+# Uses ring (already in Studio Cargo.lock) for AES-256-GCM authenticated
+# encryption and X25519 ephemeral key exchange. QR codes never carry permanent
+# credentials.
+[dependencies]
+capture-format = { path = "../capture-format" }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
