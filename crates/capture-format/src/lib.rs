@@ -7,8 +7,8 @@
 //! stay free of Tauri, SQLite, GPU and system-command dependencies.
 //!
 //! Reading never writes anything. [`read_package`] validates a stream and returns a
-//! [`Package`]; only [`Package::extract_to`] copies files, and only into a new,
-//! empty directory.
+//! [`Package`]; [`Package::extract_to`] copies the whole package and [`Extractor`]
+//! copies selected files, both only into places that do not hold them yet.
 
 #![forbid(unsafe_code)]
 
@@ -26,8 +26,8 @@ pub use jpeg::ImageInfo;
 pub use limits::{LimitKind, Limits};
 pub use manifest::{Frame, Manifest, Session, SCHEMA_VERSION};
 pub use read::{
-    read_directory, read_package, FileInfo, FileKind, Package, Stats, CHECKSUMS_PATH,
-    MANIFEST_PATH, SUPPORTED_FEATURES,
+    read_directory, read_package, read_package_observed, Extractor, FileInfo, FileKind, NoObserve,
+    Package, ReadObserver, Stats, CHECKSUMS_PATH, MANIFEST_PATH, SUPPORTED_FEATURES,
 };
 pub use write::{
     is_package_file_name, write_package, PayloadSource, WriteOptions, WriteReport,

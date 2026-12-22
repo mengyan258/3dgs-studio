@@ -231,6 +231,8 @@ pub enum Error {
         /// Path supplied by the caller.
         path: String,
     },
+    /// The observer asked to stop before the package was fully read.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -329,6 +331,7 @@ impl fmt::Display for Error {
             Error::PayloadMissing { path } => write!(f, "no payload was provided for `{path}`"),
             Error::NotADirectory { path } => write!(f, "`{path}` is not a directory"),
             Error::TargetNotEmpty { path } => write!(f, "target directory `{path}` is not empty"),
+            Error::Cancelled => write!(f, "reading the package was cancelled"),
         }
     }
 }

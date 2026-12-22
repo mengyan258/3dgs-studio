@@ -75,12 +75,42 @@ pub struct Package {
     pub stats: Stats,
 }
 
+/// Progress and cancellation for a long read.
+///
+/// Reading a large package decodes every image and can take a while. The
+/// observer is told about each regular file before it is read; returning `true`
+/// from [`ReadObserver::is_cancelled`] stops the read with [`Error::Cancelled`].
+/// Nothing has been written in either case.
+pub trait ReadObserver {
+    /// One file is about to be read. `done` counts the files before it.
+    fn progress(&mut self, done: usize, total: usize, path: &str) {
+        let _ = (done, total, path);
+    }
+    /// Whether the read should stop.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// An observer that never interrupts.
+pub struct NoObserve;
+impl ReadObserver for NoObserve {}
+
 /// Validates a capture package held by a seekable stream.
 ///
 /// Every limit is checked against the bytes actually read. An incompatible or
 /// damaged package is reported as [`Error`] before any file is written
 /// anywhere.
-pub fn read_package<R: Read + Seek>(mut src: R, limits: &Limits) -> Result<Package, Error> {
+pub fn read_package<R: Read + Seek>(src: R, limits: &Limits) -> Result<Package, Error> {
+    read_package_observed(src, limits, &mut NoObserve)
+}
+
+/// [`read_package`] with progress and cancellation.
+pub fn read_package_observed<R: Read + Seek, O: ReadObserver>(
+    mut src: R,
+    limits: &Limits,
+    observer: &mut O,
+) -> Result<Package, Error> {
     let package_bytes = stream_length(&mut src)?;
     if package_bytes > limits.max_package_bytes {
         return Err(exceeded(
@@ -114,7 +144,7 @@ pub fn read_package<R: Read + Seek>(mut src: R, limits: &Limits) -> Result<Packa
         Error::Archive("local headers disagree with the central directory".to_owned())
     })?;
     let mut source = ZipSource::collect(archive, package_bytes, limits, &entries)?;
-    verify(&mut source, limits)
+    verify(&mut source, limits, observer)
 }
 
 /// Validates a capture package that has already been unpacked into `root`.
@@ -123,7 +153,34 @@ pub fn read_package<R: Read + Seek>(mut src: R, limits: &Limits) -> Result<Packa
 /// files anywhere below `root` are refused.
 pub fn read_directory(root: &Path, limits: &Limits) -> Result<Package, Error> {
     let mut source = DirectorySource::collect(root, limits)?;
-    verify(&mut source, limits)
+    verify(&mut source, limits, &mut NoObserve)
+}
+
+/// Copies single validated files out of a package stream.
+///
+/// Built from a [`Package`] read from the same bytes. Each copy is hashed again
+/// and must match the digest found while the package was validated, so a file
+/// that changed in between is refused. Paths come from the validated manifest
+/// and nothing is overwritten.
+pub struct Extractor<'a, R: Read + Seek> {
+    package: &'a Package,
+    archive: ZipArchive<R>,
+}
+
+impl<'a, R: Read + Seek> Extractor<'a, R> {
+    /// Opens `src`, the stream a validated package was read from.
+    pub fn new(package: &'a Package, src: R) -> Result<Self, Error> {
+        let archive = ZipArchive::new(src).map_err(|err| Error::Archive(err.to_string()))?;
+        Ok(Self { package, archive })
+    }
+
+    /// Copies the validated file `path` to `dest`, which must not exist yet.
+    pub fn copy_to(&mut self, path: &str, dest: &Path) -> Result<(), Error> {
+        let info = self.package.file(path).ok_or_else(|| Error::MissingEntry {
+            path: path.to_owned(),
+        })?;
+        copy_entry(&mut self.archive, info, dest)
+    }
 }
 
 impl Package {
@@ -198,69 +255,78 @@ impl Package {
         }
         let mut archive = ZipArchive::new(src).map_err(|err| Error::Archive(err.to_string()))?;
         let mut written: Vec<PathBuf> = Vec::new();
-        let outcome = self.extract_inner(&mut archive, dest, &mut written);
-        if outcome.is_err() {
-            for path in written.drain(..).rev() {
-                let _ = fs::remove_file(path);
-            }
-        }
-        outcome
-    }
-
-    fn extract_inner<R: Read + Seek>(
-        &self,
-        archive: &mut ZipArchive<R>,
-        dest: &Path,
-        written: &mut Vec<PathBuf>,
-    ) -> Result<(), Error> {
         for info in &self.files {
             let mut target = dest.to_path_buf();
             for segment in info.path.split('/') {
                 target.push(segment);
             }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            written.push(target);
-            let mut entry = archive
-                .by_name(&info.path)
-                .map_err(|err| Error::Archive(format!("cannot open `{}`: {err}", info.path)))?;
-            let mut hasher = Sha256::new();
-            let mut buffer = vec![0u8; READ_BUFFER];
-            let mut count = 0u64;
-            loop {
-                let read = entry
-                    .read(&mut buffer)
-                    .map_err(|err| Error::Archive(format!("cannot read `{}`: {err}", info.path)))?;
-                if read == 0 {
-                    break;
+            if let Err(err) = copy_entry(&mut archive, info, &target) {
+                for path in written.drain(..).rev() {
+                    let _ = fs::remove_file(path);
                 }
-                hasher.update(&buffer[..read]);
-                out.write_all(&buffer[..read])?;
-                count += read as u64;
+                return Err(err);
             }
-            if count != info.size {
-                return Err(Error::SizeMismatch {
-                    path: info.path.clone(),
-                    declared: info.size,
-                    actual: count,
-                });
-            }
-            let actual = to_hex(&hasher.finalize());
-            if actual != info.sha256 {
-                return Err(Error::ChecksumMismatch {
-                    path: info.path.clone(),
-                    expected: info.sha256.clone(),
-                    actual,
-                });
-            }
+            written.push(target);
         }
         Ok(())
     }
+}
+
+/// Copies one validated entry to `target` and hashes the bytes on the way.
+/// `target` must not exist yet; nothing is ever overwritten and a failed copy
+/// leaves no file behind.
+fn copy_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    info: &FileInfo,
+    target: &Path,
+) -> Result<(), Error> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let copied = (|| {
+        let mut entry = archive
+            .by_name(&info.path)
+            .map_err(|err| Error::Archive(format!("cannot open `{}`: {err}", info.path)))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; READ_BUFFER];
+        let mut count = 0u64;
+        loop {
+            let read = entry
+                .read(&mut buffer)
+                .map_err(|err| Error::Archive(format!("cannot read `{}`: {err}", info.path)))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            out.write_all(&buffer[..read])?;
+            count += read as u64;
+        }
+        if count != info.size {
+            return Err(Error::SizeMismatch {
+                path: info.path.clone(),
+                declared: info.size,
+                actual: count,
+            });
+        }
+        let actual = to_hex(&hasher.finalize());
+        if actual != info.sha256 {
+            return Err(Error::ChecksumMismatch {
+                path: info.path.clone(),
+                expected: info.sha256.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    })();
+    if copied.is_err() {
+        drop(out);
+        let _ = fs::remove_file(target);
+    }
+    copied
 }
 
 /// Anything that can list files and hand out readers for them.
@@ -504,7 +570,11 @@ impl EntrySource for DirectorySource {
 
 /// Runs the format checks on any source. The source has already refused
 /// hostile entry names, links, encryption and compression.
-fn verify<S: EntrySource>(source: &mut S, limits: &Limits) -> Result<Package, Error> {
+fn verify<S: EntrySource>(
+    source: &mut S,
+    limits: &Limits,
+    observer: &mut impl ReadObserver,
+) -> Result<Package, Error> {
     let files: Vec<(String, u64)> = source.files().to_vec();
     let dirs: Vec<String> = source.dirs().to_vec();
     let size_of: HashMap<&str, u64> = files
@@ -560,10 +630,15 @@ fn verify<S: EntrySource>(source: &mut S, limits: &Limits) -> Result<Package, Er
 
     let mut infos: Vec<FileInfo> = Vec::with_capacity(files.len());
     let mut file_bytes = 0u64;
-    let order = std::iter::once((MANIFEST_PATH, FileKind::Manifest))
+    let order: Vec<(&str, FileKind)> = std::iter::once((MANIFEST_PATH, FileKind::Manifest))
         .chain(declared.iter().map(|path| (*path, FileKind::Image)))
-        .chain(std::iter::once((CHECKSUMS_PATH, FileKind::Checksums)));
-    for (path, kind) in order {
+        .chain(std::iter::once((CHECKSUMS_PATH, FileKind::Checksums)))
+        .collect();
+    for (done, (path, kind)) in order.iter().copied().enumerate() {
+        observer.progress(done, order.len(), path);
+        if observer.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let declared_size = size_of(path).expect("checked above");
         let (size, digest, data) =
             hash_entry(source, path, declared_size, kind == FileKind::Image)?;

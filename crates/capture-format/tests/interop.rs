@@ -5,11 +5,11 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 
 use capture_format::{
-    is_package_file_name, read_directory, read_package, write_package, Error, FileKind, Limits,
-    Manifest, Package, Stats, WriteOptions,
+    is_package_file_name, read_directory, read_package, read_package_observed, write_package,
+    Error, Extractor, FileKind, Limits, Manifest, Package, ReadObserver, Stats, WriteOptions,
 };
 use common::*;
 
@@ -345,4 +345,106 @@ fn c03_writer_takes_payloads_from_a_directory() {
     let package = read(cursor.get_ref());
     assert_eq!(package.manifest, manifest);
     assert_eq!(package.stats.image_count, 3);
+}
+
+#[test]
+fn c03_observer_sees_every_file_and_can_stop_the_read() {
+    let (manifest, images) = f2();
+    let bytes = write_bytes(&manifest, &images);
+
+    #[derive(Default)]
+    struct Seen {
+        paths: Vec<String>,
+        stop_before: Option<String>,
+    }
+    impl ReadObserver for Seen {
+        fn progress(&mut self, done: usize, total: usize, path: &str) {
+            assert_eq!(done, self.paths.len(), "one report per file, in read order");
+            assert_eq!(total, 5);
+            self.paths.push(path.to_owned());
+        }
+        fn is_cancelled(&self) -> bool {
+            self.paths.last() == self.stop_before.as_ref()
+        }
+    }
+
+    let mut seen = Seen::default();
+    read_package_observed(Cursor::new(&bytes), &Limits::default(), &mut seen)
+        .expect("valid package");
+    assert_eq!(
+        seen.paths,
+        [
+            "manifest.json",
+            "images/s01/000001.jpg",
+            "images/s01/000002.jpg",
+            "images/s02/000001.jpg",
+            "checksums.json",
+        ]
+    );
+
+    let mut stopped = Seen {
+        stop_before: Some("images/s02/000001.jpg".to_owned()),
+        ..Default::default()
+    };
+    let err = read_package_observed(Cursor::new(&bytes), &Limits::default(), &mut stopped)
+        .expect_err("cancelled");
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    assert_eq!(stopped.paths.len(), 4);
+}
+
+#[test]
+fn c03_extractor_copies_chosen_files_and_refuses_changed_bytes() {
+    let (manifest, images) = f2();
+    let bytes = write_bytes(&manifest, &images);
+    let package = read(&bytes);
+    let dir = TempDir::new("c03-extractor");
+    let picked = dir.path().join("picked");
+    let batch = picked.join("batch_001");
+    let one = package.frame_image("s01", "000001").expect("frame");
+
+    let mut extractor = Extractor::new(&package, Cursor::new(&bytes)).expect("open stream");
+    extractor
+        .copy_to(&one.path, &batch.join("000001.jpg"))
+        .expect("copy");
+    assert_eq!(relative_files(&picked), ["batch_001/000001.jpg"]);
+    let copied = fs::read(batch.join("000001.jpg")).expect("copied file");
+    assert_eq!(sha256_hex(&copied), one.sha256);
+
+    // An existing file is never replaced.
+    let err = extractor
+        .copy_to(&one.path, &batch.join("000001.jpg"))
+        .expect_err("exists");
+    assert!(
+        matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists),
+        "{err}"
+    );
+    assert_eq!(fs::read(batch.join("000001.jpg")).unwrap(), copied);
+
+    // Only validated package files can be copied.
+    let err = extractor
+        .copy_to("images/s01/999999.jpg", &batch.join("x.jpg"))
+        .expect_err("not part of the package");
+    assert!(matches!(err, Error::MissingEntry { .. }), "{err}");
+    assert!(!batch.join("x.jpg").exists());
+
+    // The stream holds other bytes than the ones that were validated.
+    let mut swapped = images.clone();
+    swapped.insert(
+        "images/s01/000002.jpg".to_owned(),
+        solid_jpeg(64, 48, [10, 200, 200]),
+    );
+    let mut extractor =
+        Extractor::new(&package, Cursor::new(write_bytes(&manifest, &swapped))).expect("open");
+    let two = package.frame_image("s01", "000002").expect("frame");
+    let target = batch.join("000002.jpg");
+    let err = extractor.copy_to(&two.path, &target).expect_err("changed");
+    assert!(
+        matches!(
+            err,
+            Error::SizeMismatch { .. } | Error::ChecksumMismatch { .. }
+        ),
+        "{err}"
+    );
+    assert!(!target.exists(), "a refused copy leaves no file behind");
+    assert_eq!(relative_files(&picked), ["batch_001/000001.jpg"]);
 }
