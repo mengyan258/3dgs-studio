@@ -271,12 +271,20 @@ pub fn delete_project_items(project: &Path, target: DeletionTarget) -> Result<()
                 }
                 _ => unreachable!(),
             };
+            let deleted_at = now_iso();
             for id in ids.into_iter().collect::<HashSet<_>>() {
                 let (path, mode): (String, String) = tx.query_row(
                     "SELECT m.file_path, b.import_mode FROM media_items m JOIN batches b ON b.id = m.batch_id WHERE m.id = ?1",
                     params![id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| error.to_string())?;
                 tx.execute("DELETE FROM media_items WHERE id = ?1", params![id])
                     .map_err(|error| error.to_string())?;
+                // Capture provenance stays as history, so importing the same
+                // package again cannot bring the photo back silently.
+                tx.execute(
+                    "UPDATE capture_frames SET deleted_at = ?2 WHERE media_id = ?1 AND deleted_at IS NULL",
+                    params![id, deleted_at],
+                )
+                .map_err(|error| error.to_string())?;
                 let remaining: i64 = tx
                     .query_row(
                         "SELECT COUNT(*) FROM media_items WHERE file_path = ?1",
@@ -310,6 +318,11 @@ pub fn delete_project_items(project: &Path, target: DeletionTarget) -> Result<()
                 }
                 tx.execute("DELETE FROM batches WHERE id = ?1", params![batch])
                     .map_err(|error| error.to_string())?;
+                tx.execute(
+                    "UPDATE capture_sessions SET deleted_at = ?2 WHERE batch_id = ?1 AND deleted_at IS NULL",
+                    params![batch, deleted_at],
+                )
+                .map_err(|error| error.to_string())?;
             }
         }
     }

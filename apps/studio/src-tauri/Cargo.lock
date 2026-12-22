@@ -1731,6 +1731,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-format"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zip",
+]
+
+[[package]]
 name = "cargo-platform"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5937,9 +5948,11 @@ dependencies = [
  "async_zip",
  "axum",
  "brush-engine",
+ "capture-format",
  "chrono",
  "flate2",
  "image",
+ "libc",
  "liblzma",
  "regex",
  "rusqlite",

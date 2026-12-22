@@ -1,5 +1,7 @@
 use super::*;
-use crate::project_store::{create_studio_project, CreateProjectRequest};
+use crate::project_store::{
+    create_studio_project, CreateProjectRequest, CURRENT_DB_SCHEMA_VERSION,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -59,7 +61,7 @@ fn ls_p1_01_db_migration_idempotent_and_version_allocator_shared() {
     let ver: i32 = conn1
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 4);
+    assert_eq!(ver, CURRENT_DB_SCHEMA_VERSION);
     drop(conn1);
     let conn2 = open_project_db(&proj).unwrap();
     let (v1, _, _, _) = allocate_next_training_version(&proj).unwrap();

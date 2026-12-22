@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const CURRENT_DB_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_DB_SCHEMA_VERSION: i32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -502,6 +502,55 @@ pub fn open_project_db(project_dir: &Path) -> Result<Connection, String> {
             "ALTER TABLE ls_block_states ADD COLUMN preview_enabled INTEGER NOT NULL DEFAULT 1",
             [],
         );
+    }
+
+    // Migration v5: capture package provenance. Ordinary batches have no rows
+    // here and keep working exactly as before.
+    if ver < 5 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS capture_imports (
+                import_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                package_id TEXT NOT NULL,
+                package_file_name TEXT NOT NULL,
+                package_bytes INTEGER NOT NULL,
+                package_created_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS capture_sessions (
+                import_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                session_digest TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                frame_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                deleted_at TEXT,
+                PRIMARY KEY (import_id, session_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_capture_sessions_source
+                ON capture_sessions(project_id, session_id);
+            CREATE INDEX IF NOT EXISTS idx_capture_sessions_batch ON capture_sessions(batch_id);
+            CREATE TABLE IF NOT EXISTS capture_frames (
+                media_id INTEGER PRIMARY KEY,
+                import_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                frame_id TEXT NOT NULL,
+                frame_index INTEGER NOT NULL,
+                t_us INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_capture_frames_frame
+                ON capture_frames(import_id, session_id, frame_id);",
+        )
+        .map_err(|e| format!("初始化 v5 采集包来源表失败: {e}"))?;
+    }
+
+    if ver < CURRENT_DB_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_DB_SCHEMA_VERSION)
             .map_err(|e| format!("更新数据库 schema 版本失败: {e}"))?;
     }
@@ -1090,6 +1139,7 @@ pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String
     }
     ensure_project_subdirs(&project_dir)?;
     deletion::recover_deletions(&project_dir)?;
+    capture::recover_capture_imports(&project_dir)?;
     let _ = ensure_legacy_colmap_registered(&project_dir);
     let conn = open_project_db(&project_dir)?;
 
@@ -2744,5 +2794,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+// Nothing calls the import until CAP-P1-03 registers its commands.
+#[allow(dead_code)]
+pub(crate) mod capture;
 mod deletion;
 pub use deletion::{delete_project_items, DeletionTarget};

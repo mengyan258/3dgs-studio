@@ -43,6 +43,8 @@ liblzma = "0.4"
 async_zip = { version = "0.0.18", default-features = false, features = ["tokio", "deflate"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tauri-plugin-updater = "2.14.1"
+# Capture package format v1, shared with the mobile writer.
+capture-format = { path = "../../../crates/capture-format" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -53,6 +55,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# statvfs for the free-space check before a capture package is copied into a project.
+libc = "0.2"
 
 # Brush's wgpu fork fixes WebGPU/native error scopes and subgroup support on wgpu 30.0.1.
 [patch.crates-io]
