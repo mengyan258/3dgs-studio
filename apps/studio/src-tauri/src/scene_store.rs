@@ -236,7 +236,9 @@ impl SceneStore {
     }
 
     pub fn relink_scene(&self, scene_id: &str, new_path: PathBuf) -> Result<OpenedScene, String> {
-        let path = fs::canonicalize(new_path).map_err(file_error)?;
+        let path = fs::canonicalize(new_path)
+            .map(|p| crate::env_detector::strip_windows_verbatim_prefix(&p))
+            .map_err(file_error)?;
         let bytes = read_document(&path)?;
         let document: SceneDocument = serde_json::from_slice(&bytes).map_err(|e| format!("无法读取场景文档：{e}"))?;
         document.validate()?;
@@ -257,7 +259,9 @@ impl SceneStore {
                     .optional().map_err(db_error)?.map(PathBuf::from).ok_or("找不到此场景，请选择场景文件")?
             }
         };
-        let path = fs::canonicalize(path).map_err(file_error)?;
+        let path = fs::canonicalize(path)
+            .map(|p| crate::env_detector::strip_windows_verbatim_prefix(&p))
+            .map_err(file_error)?;
         let bytes = read_document(&path)?;
         let document: SceneDocument = serde_json::from_slice(&bytes).map_err(|e| format!("无法读取场景文档：{e}"))?;
         document.validate()?;
@@ -278,7 +282,9 @@ impl SceneStore {
         if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("3dgscene")) {
             return Err("场景文件的扩展名必须是 .3dgscene".into());
         }
-        let parent = fs::canonicalize(parent_dir(path)?).map_err(file_error)?;
+        let parent = fs::canonicalize(parent_dir(path)?)
+            .map(|p| crate::env_detector::strip_windows_verbatim_prefix(&p))
+            .map_err(file_error)?;
         let path = parent.join(path.file_name().ok_or("无效的场景文件名")?);
         let mut temp = TempOutput::new(&parent)?;
         temp.file.write_all(&bytes).map_err(file_error)?;

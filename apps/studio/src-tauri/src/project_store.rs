@@ -209,14 +209,19 @@ fn read_project_uid(project_dir: &Path) -> Option<String> {
 
 fn register_project_in_index(project_dir: &Path, name: &str) {
     let canonical = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
-    let uid = read_project_uid(&canonical);
+    let clean = crate::env_detector::strip_windows_verbatim_prefix(&canonical);
+    let uid = read_project_uid(&clean);
     if let Ok(conn) = open_index_db() {
-        let dir_str = canonical.to_string_lossy().to_string();
+        let dir_str = clean.to_string_lossy().to_string();
+        let dir_key = dir_str.to_lowercase();
         if let Some(ref project_uid) = uid {
             if let Ok(mut stmt) = conn.prepare("SELECT project_dir FROM projects WHERE project_uid = ?1") {
                 if let Ok(rows) = stmt.query_map(params![project_uid], |row| row.get::<_, String>(0)) {
                     for old_dir in rows.flatten() {
-                        if old_dir != dir_str && !Path::new(&old_dir).is_dir() {
+                        let old_clean = crate::env_detector::strip_windows_verbatim_prefix(Path::new(&old_dir))
+                            .to_string_lossy()
+                            .to_lowercase();
+                        if old_dir != dir_str && (old_clean == dir_key || !Path::new(&old_dir).is_dir()) {
                             let _ = conn.execute("DELETE FROM projects WHERE project_dir = ?1", params![old_dir]);
                         }
                     }
@@ -990,9 +995,16 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
     let legacy_ok = has_colmap_result(&colmap_dir);
     let has_geometry = legacy_ok || completed_geo_count > 0;
 
+    let clean_dir = crate::env_detector::strip_windows_verbatim_prefix(project_dir);
+    let clean_latest_ply = latest_ply.map(|p| {
+        crate::env_detector::strip_windows_verbatim_prefix(Path::new(&p))
+            .to_string_lossy()
+            .to_string()
+    });
+
     StudioProjectSummary {
         name: meta.name,
-        project_dir: project_dir.to_string_lossy().to_string(),
+        project_dir: clean_dir.to_string_lossy().to_string(),
         project_type: meta.project_type,
         description: meta.description,
         created_at: meta.created_at.clone(),
@@ -1004,7 +1016,7 @@ pub fn inspect_project_summary(project_dir: &Path, updated_at_hint: Option<Strin
         active_geometry_run_id,
         active_mask_set_id,
         model_count,
-        latest_ply,
+        latest_ply: clean_latest_ply,
     }
 }
 
@@ -1021,8 +1033,9 @@ pub fn list_studio_projects() -> Vec<StudioProjectSummary> {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 for row in rows.flatten() {
-                    let p = PathBuf::from(&row.0);
-                    if p.is_dir() && seen.insert(row.0.to_lowercase()) {
+                    let p = crate::env_detector::strip_windows_verbatim_prefix(Path::new(&row.0));
+                    let key = p.to_string_lossy().to_lowercase();
+                    if p.is_dir() && seen.insert(key) {
                         out.push(inspect_project_summary(&p, Some(row.1)));
                     }
                 }
@@ -1070,7 +1083,8 @@ pub(crate) fn catalog_project_dirs() -> Vec<PathBuf> {
 }
 
 pub fn get_project_detail(project_dir_str: &str) -> Result<ProjectDetail, String> {
-    let project_dir = PathBuf::from(project_dir_str.trim());
+    let project_dir =
+        crate::env_detector::strip_windows_verbatim_prefix(Path::new(project_dir_str.trim()));
     if !project_dir.is_dir() {
         return Err(format!("项目目录不存在: {}", project_dir.display()));
     }

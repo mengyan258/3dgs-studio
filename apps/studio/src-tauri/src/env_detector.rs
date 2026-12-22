@@ -867,6 +867,24 @@ pub fn probe_ai_environment() -> AiEnvReport {
 /// (including the default `3DGS Studio` installation directory).
 pub fn validate_ascii_path(path: &str) -> Result<(), String> {
     let trimmed = path.trim();
+/// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`)
+/// produced by `std::fs::canonicalize()` so user-facing paths, SQLite records,
+/// and external tool arguments remain clean (`D:\...` / `\\server\share\...`).
+/// No-op on non-Windows platforms.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
