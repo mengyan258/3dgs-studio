@@ -59,7 +59,71 @@ export interface SessionQualitySummary {
   blurHintCount: number;
   duplicateHintCount: number;
   lowTextureCount: number;
+  corruptCount?: number;
   sharpnessThreshold: number;
+}
+
+export interface RecoveryReport {
+  recoveredFrames: number;
+  quarantinedFiles: number;
+  missingFrames: number;
+}
+
+export interface ExportEstimate {
+  projectId: string;
+  sessionIds: string[];
+  frameCount: number;
+  estimatedBytes: number;
+  recommendedFreeBytes: number;
+  exceedsLimits: boolean;
+  limitReason?: string | null;
+}
+
+export interface ExportProgress {
+  stage: "preparing" | "packing" | "verifying" | "delivering" | "completed";
+  current: number;
+  total: number;
+  packageBytes: number;
+  message: string;
+}
+
+export interface LanPairingOffer {
+  version: number;
+  sessionToken: string;
+  shortCode: string;
+  receiverName: string;
+  receiverHost?: string | null;
+  port: number;
+  expiresAtUnix: number;
+}
+
+export interface LanSendRequest {
+  projectId: string;
+  sessionIds: string[];
+  receiverHost: string;
+  receiverPort: number;
+  shortCode: string;
+  sessionToken: string;
+  receiverName?: string | null;
+  expiresAtUnix?: number | null;
+  senderName?: string | null;
+}
+
+export interface LanSendProgress {
+  stage: string;
+  bytesTransferred: number;
+  totalBytes: number;
+  resumedFromBytes: number;
+  message: string;
+}
+
+export interface LanSendResult {
+  status: "succeeded" | "cancelled" | "failed";
+  packageId?: string | null;
+  bytesSent: number;
+  duplicateSkipped: boolean;
+  resumeAvailable: boolean;
+  message: string;
 }
 
 export interface DeleteProjectImpact {

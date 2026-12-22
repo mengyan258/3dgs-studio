@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod exporter;
+pub mod lan;
 pub mod quality;
 pub mod store;
 

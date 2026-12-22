@@ -1,11 +1,19 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   CaptureFrameItem,
   CaptureProjectItem,
   CaptureSessionItem,
   DeleteProjectImpact,
   DeviceCapabilities,
+  ExportEstimate,
+  ExportProgress,
   ExportResult,
+  LanPairingOffer,
+  LanSendProgress,
+  LanSendRequest,
+  LanSendResult,
+  RecoveryReport,
   SessionQualitySummary,
 } from "../types";
 
@@ -29,16 +37,29 @@ export interface CapturePlatformBridge {
   ): Promise<ExportResult>;
   getAvailableSpaceBytes(): Promise<number | null>;
   // Real Rust backend hooks (used when running inside Tauri host).
+  openAppSettings?(): Promise<void>;
+  getLastRecoveryReport?(): Promise<RecoveryReport | null>;
   listProjects?(): Promise<CaptureProjectItem[]>;
   createProject?(name: string): Promise<CaptureProjectItem>;
+  renameProject?(projectId: string, name: string): Promise<void>;
   deleteProjectImpact?(projectId: string): Promise<DeleteProjectImpact>;
   deleteProject?(projectId: string): Promise<void>;
   createSession?(projectId: string, parentSessionId: string | null, kind: "capture" | "reshoot" | "reselection"): Promise<CaptureSessionItem>;
   setFrameSelected?(sessionId: string, frameId: string, selected: boolean): Promise<void>;
   branchReselection?(projectId: string, sourceSessionId: string, selectedFrameIds: string[]): Promise<CaptureSessionItem>;
   analyzeSessionQuality?(sessionId: string): Promise<SessionQualitySummary>;
+  estimateExport?(projectId: string, sessionIds: string[]): Promise<ExportEstimate>;
+  cancelExport?(): Promise<void>;
+  onExportProgress?(cb: (progress: ExportProgress) => void): Promise<() => void>;
   clearThumbnailCache?(): Promise<number>;
   thumbnail?(sessionId: string, frameId: string): Promise<ArrayBuffer>;
+  previewImage?(sessionId: string, frameId: string): Promise<ArrayBuffer>;
+  scanQrCode?(): Promise<string>;
+  parseLanQr?(raw: string): Promise<LanPairingOffer>;
+  sendLanPackage?(req: LanSendRequest): Promise<LanSendResult>;
+  cancelLanSend?(): Promise<void>;
+  clearLanCache?(): Promise<void>;
+  onLanSendProgress?(cb: (progress: LanSendProgress) => void): Promise<() => void>;
 }
 
 function isTauriRuntime(): boolean {
@@ -56,6 +77,15 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     isTauriBackend: true,
     thumbnail(sessionId, frameId) {
       return tauriInvoke<ArrayBuffer>("capture_thumbnail", { sessionId, frameId });
+    },
+    previewImage(sessionId, frameId) {
+      return tauriInvoke<ArrayBuffer>("capture_preview_image", { sessionId, frameId });
+    },
+    async openAppSettings() {
+      await invoke("capture_open_app_settings");
+    },
+    async getLastRecoveryReport() {
+      return invoke<RecoveryReport | null>("capture_last_recovery_report");
     },
     async getCapabilities() {
       return invoke<DeviceCapabilities>("capture_get_capabilities");
@@ -153,6 +183,18 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
       }>("capture_create_project", { name });
       return { ...p, sessions: [] };
     },
+    async renameProject(projectId, name) {
+      await invoke("capture_rename_project", { projectId, name });
+    },
+    async estimateExport(projectId, sessionIds) {
+      return invoke<ExportEstimate>("capture_estimate_export", { projectId, sessionIds });
+    },
+    async cancelExport() {
+      await invoke("capture_cancel_export");
+    },
+    async onExportProgress(cb) {
+      return listen<ExportProgress>("capture-export-progress", (ev) => cb(ev.payload));
+    },
     async deleteProjectImpact(projectId) {
       return invoke<DeleteProjectImpact>("capture_project_delete_impact", { projectId });
     },
@@ -197,6 +239,25 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async clearThumbnailCache() {
       const res = await invoke<{ freedBytes: number }>("capture_clear_thumbnail_cache");
       return res.freedBytes;
+    },
+    async scanQrCode() {
+      const res = await invoke<{ raw: string }>("capture_scan_qr");
+      return res.raw;
+    },
+    async parseLanQr(raw) {
+      return invoke<LanPairingOffer>("capture_lan_parse_qr", { raw });
+    },
+    async sendLanPackage(req) {
+      return invoke<LanSendResult>("capture_lan_send", req);
+    },
+    async cancelLanSend() {
+      await invoke("capture_lan_cancel_send");
+    },
+    async clearLanCache() {
+      await invoke("capture_lan_clear_cache");
+    },
+    async onLanSendProgress(cb) {
+      return listen<LanSendProgress>("capture-lan-send-progress", (ev) => cb(ev.payload));
     },
   };
 }

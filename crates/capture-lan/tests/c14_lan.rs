@@ -334,3 +334,90 @@ fn c14_tampered_frame_is_rejected() {
     assert_eq!(fs::read_dir(&recv_dir).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn c14_receiver_host_qr_roundtrip_and_observed_cancel_progress() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use capture_lan::{accept_one_transfer_observed, send_package_observed};
+
+    let dir = temp_dir("observed");
+    let pkg_path = dir.join("sample.gsCapture");
+    make_sample_package(&pkg_path, "pkg_lan_04");
+    let recv_dir = dir.join("recv");
+
+    let (listener, handle) = open_receiver("127.0.0.1:0", "Desktop-Obs", &recv_dir, 60).unwrap();
+    let offer_with_host = handle.offer.clone().with_receiver_host("192.168.1.42");
+    let qr = offer_with_host.to_qr_json().unwrap();
+    let parsed = PairingOffer::from_qr_json(&qr).unwrap();
+    assert_eq!(parsed.receiver_host.as_deref(), Some("192.168.1.42"));
+    assert_eq!(parsed.port, handle.offer.port);
+
+    // Pre-cancelled sender aborts before connecting.
+    let cancel = Arc::new(AtomicBool::new(true));
+    let cancel_err = send_package_observed(
+        &format!("127.0.0.1:{}", parsed.port),
+        &parsed,
+        &parsed.short_code,
+        "phone-obs",
+        "Phone Obs",
+        &pkg_path,
+        "pkg_lan_04",
+        "proj_lan_test",
+        "局域网测试",
+        None,
+        &cancel,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(cancel_err, LanError::Cancelled);
+
+    // Normal send emits connecting -> sending -> verifying -> completed.
+    cancel.store(false, Ordering::SeqCst);
+    let addr = format!("127.0.0.1:{}", parsed.port);
+    let p_tx = pkg_path.clone();
+    let code = parsed.short_code.clone();
+    let offer_tx = parsed.clone();
+    let tx = thread::spawn(move || {
+        let mut stages = Vec::new();
+        let res = send_package_observed(
+            &addr,
+            &offer_tx,
+            &code,
+            "phone-obs",
+            "Phone Obs",
+            &p_tx,
+            "pkg_lan_04",
+            "proj_lan_test",
+            "局域网测试",
+            None,
+            &cancel,
+            |ev| stages.push(ev.stage),
+        );
+        (res, stages)
+    });
+
+    let mut rx_stages = Vec::new();
+    let got = accept_one_transfer_observed(
+        &listener,
+        &handle,
+        &recv_dir,
+        &Limits::DEFAULT,
+        |_| Ok(()),
+        |ev| rx_stages.push(ev.stage),
+    )
+    .unwrap();
+    assert_eq!(got.verified_package.manifest.package_id, "pkg_lan_04");
+    assert!(rx_stages.contains(&"receiving".to_string()));
+    assert!(rx_stages.contains(&"verifying".to_string()));
+    assert!(rx_stages.contains(&"completed".to_string()));
+
+    let (tx_res, tx_stages) = tx.join().unwrap();
+    assert!(!tx_res.unwrap().1);
+    assert!(tx_stages.contains(&"connecting".to_string()));
+    assert!(tx_stages.contains(&"sending".to_string()));
+    assert!(tx_stages.contains(&"verifying".to_string()));
+    assert!(tx_stages.contains(&"completed".to_string()));
+
+    let _ = fs::remove_dir_all(&dir);
+}

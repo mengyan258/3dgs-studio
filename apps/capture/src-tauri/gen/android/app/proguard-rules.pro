@@ -1,21 +1,22 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# ProGuard / R8 keep rules for 3DGS Capture Release builds.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Tauri Android plugin reflection targets (commands, permission & activity callbacks).
+-keep class com.cxkf.capture.plugin.CapturePlugin {
+    public <init>(android.app.Activity);
+    public void *(app.tauri.plugin.Invoke);
+    public void *(app.tauri.plugin.Invoke, androidx.activity.result.ActivityResult);
+    public void load(android.webkit.WebView);
+}
+-keepattributes *Annotation*
+-keepclassmembers class * {
+    @app.tauri.annotation.Command *;
+    @app.tauri.annotation.PermissionCallback *;
+    @app.tauri.annotation.ActivityCallback *;
+    @app.tauri.annotation.TauriPlugin *;
+}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve ZXing QR code reader types used reflectively/directly.
+-keep class com.google.zxing.** { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep stack trace line numbers for crash diagnosis.
+-keepattributes SourceFile,LineNumberTable

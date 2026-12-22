@@ -93,11 +93,20 @@ pub struct PairingOffer {
     pub session_token: String,
     pub short_code: String,
     pub receiver_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_host: Option<String>,
     pub port: u16,
     pub expires_at_unix: u64,
 }
 
 impl PairingOffer {
+    pub fn with_receiver_host(mut self, host: impl Into<String>) -> Self {
+        let s = host.into();
+        let trimmed = s.trim().to_string();
+        self.receiver_host = if trimmed.is_empty() { None } else { Some(trimmed) };
+        self
+    }
+
     pub fn is_expired(&self, now_unix: u64) -> bool {
         now_unix >= self.expires_at_unix
     }
@@ -175,6 +184,15 @@ struct FinalReceipt {
     duplicate_skipped: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgress {
+    pub stage: String, // "connecting" | "sending" | "receiving" | "verifying" | "completed"
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub resumed_from_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReceivedPackage {
     pub path: PathBuf,
@@ -213,6 +231,15 @@ impl ReceiverHandle {
         if let Ok(mut st) = self.state.lock() {
             st.revoked = true;
         }
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+            || self.state.lock().map(|s| s.revoked).unwrap_or(true)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.offer.is_expired(now_unix())
     }
 }
 
@@ -407,6 +434,7 @@ fn generate_offer(receiver_name: &str, port: u16, ttl_secs: u64) -> Result<Pairi
         session_token: to_hex(&token_bytes),
         short_code: format!("{code_num:06}"),
         receiver_name: receiver_name.to_string(),
+        receiver_host: None,
         port,
         expires_at_unix: now_unix().saturating_add(ttl_secs),
     })
@@ -444,6 +472,30 @@ pub fn open_receiver(
     Ok((listener, handle))
 }
 
+fn accept_with_cancel(listener: &TcpListener, handle: &ReceiverHandle) -> Result<TcpStream, LanError> {
+    listener.set_nonblocking(true)?;
+    let res = loop {
+        if handle.offer.is_expired(now_unix()) {
+            break Err(LanError::Expired);
+        }
+        if handle.is_revoked() {
+            break Err(LanError::Revoked);
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                break Ok(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => break Err(LanError::Io(e.to_string())),
+        }
+    };
+    let _ = listener.set_nonblocking(false);
+    res
+}
+
 /// Accepts and processes one incoming transfer on `listener`.
 ///
 /// `confirm` is called with the authenticated proposal so the host can ask the
@@ -458,13 +510,30 @@ pub fn accept_one_transfer<F>(
 where
     F: FnOnce(&TransferProposal) -> Result<(), String>,
 {
+    accept_one_transfer_observed(listener, handle, receive_dir, limits, confirm, |_| {})
+}
+
+/// Like [`accept_one_transfer`], with live progress callbacks and responsive
+/// cancellation/expiry polling while waiting for incoming connections.
+pub fn accept_one_transfer_observed<F, P>(
+    listener: &TcpListener,
+    handle: &ReceiverHandle,
+    receive_dir: &Path,
+    limits: &Limits,
+    confirm: F,
+    mut on_progress: P,
+) -> Result<ReceivedPackage, LanError>
+where
+    F: FnOnce(&TransferProposal) -> Result<(), String>,
+    P: FnMut(TransferProgress),
+{
     if handle.offer.is_expired(now_unix()) {
         return Err(LanError::Expired);
     }
     if handle.cancelled.load(Ordering::SeqCst) {
         return Err(LanError::Revoked);
     }
-    let (mut stream, _) = listener.accept()?;
+    let mut stream = accept_with_cancel(listener, handle)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
@@ -664,6 +733,12 @@ where
         File::create(&part_path)?
     };
     let mut received = resume_offset;
+    on_progress(TransferProgress {
+        stage: "receiving".to_string(),
+        bytes_transferred: received,
+        total_bytes: proposal.total_bytes,
+        resumed_from_bytes: resume_offset,
+    });
 
     while received < proposal.total_bytes {
         if handle.cancelled.load(Ordering::SeqCst) {
@@ -682,10 +757,23 @@ where
                 p.received_bytes = received;
             }
         }
+        on_progress(TransferProgress {
+            stage: "receiving".to_string(),
+            bytes_transferred: received,
+            total_bytes: proposal.total_bytes,
+            resumed_from_bytes: resume_offset,
+        });
     }
     out.flush()?;
     out.sync_all()?;
     drop(out);
+
+    on_progress(TransferProgress {
+        stage: "verifying".to_string(),
+        bytes_transferred: received,
+        total_bytes: proposal.total_bytes,
+        resumed_from_bytes: resume_offset,
+    });
 
     // 5. Verify full SHA-256 and `capture-format` integrity before finalizing.
     let actual_sha = sha256_file(&part_path)?;
@@ -759,6 +847,13 @@ where
     )?;
     write_frame(&mut stream, &ct)?;
 
+    on_progress(TransferProgress {
+        stage: "completed".to_string(),
+        bytes_transferred: received,
+        total_bytes: proposal.total_bytes,
+        resumed_from_bytes: resume_offset,
+    });
+
     Ok(ReceivedPackage {
         path: final_path,
         proposal,
@@ -770,6 +865,7 @@ where
 /// Sends a `.gsCapture` package to a receiver matching `offer`.
 ///
 /// `max_bytes_this_attempt` allows tests to simulate an interruption mid-transfer.
+#[allow(clippy::too_many_arguments)]
 pub fn send_package(
     addr: &str,
     offer: &PairingOffer,
@@ -782,6 +878,45 @@ pub fn send_package(
     project_name: &str,
     max_bytes_this_attempt: Option<u64>,
 ) -> Result<(u64, bool), LanError> {
+    let cancel = AtomicBool::new(false);
+    send_package_observed(
+        addr,
+        offer,
+        short_code,
+        sender_id,
+        sender_name,
+        package_path,
+        package_id,
+        project_id,
+        project_name,
+        max_bytes_this_attempt,
+        &cancel,
+        |_| {},
+    )
+}
+
+/// Sends a `.gsCapture` package with cooperative cancellation and progress callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn send_package_observed<P>(
+    addr: &str,
+    offer: &PairingOffer,
+    short_code: &str,
+    sender_id: &str,
+    sender_name: &str,
+    package_path: &Path,
+    package_id: &str,
+    project_id: &str,
+    project_name: &str,
+    max_bytes_this_attempt: Option<u64>,
+    cancel: &AtomicBool,
+    mut on_progress: P,
+) -> Result<(u64, bool), LanError>
+where
+    P: FnMut(TransferProgress),
+{
+    if cancel.load(Ordering::SeqCst) {
+        return Err(LanError::Cancelled);
+    }
     if offer.is_expired(now_unix()) {
         return Err(LanError::Expired);
     }
@@ -791,6 +926,13 @@ pub fn send_package(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("{package_id}.gsCapture"));
+
+    on_progress(TransferProgress {
+        stage: "connecting".to_string(),
+        bytes_transferred: 0,
+        total_bytes,
+        resumed_from_bytes: 0,
+    });
 
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -887,7 +1029,17 @@ pub fn send_package(
         .unwrap_or(total_bytes);
     let mut buf = vec![0u8; CHUNK_SIZE];
 
+    on_progress(TransferProgress {
+        stage: "sending".to_string(),
+        bytes_transferred: sent,
+        total_bytes,
+        resumed_from_bytes: decision.resume_offset,
+    });
+
     while sent < limit_end {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(LanError::Cancelled);
+        }
         let want = (limit_end - sent).min(buf.len() as u64) as usize;
         let n = file.read(&mut buf[..want])?;
         if n == 0 {
@@ -896,17 +1048,36 @@ pub fn send_package(
         let ct = cipher.seal(b'C', &buf[..n])?;
         write_frame(&mut stream, &ct)?;
         sent += n as u64;
+        on_progress(TransferProgress {
+            stage: "sending".to_string(),
+            bytes_transferred: sent,
+            total_bytes,
+            resumed_from_bytes: decision.resume_offset,
+        });
     }
 
     if sent < total_bytes {
         return Err(LanError::Cancelled);
     }
 
+    on_progress(TransferProgress {
+        stage: "verifying".to_string(),
+        bytes_transferred: sent,
+        total_bytes,
+        resumed_from_bytes: decision.resume_offset,
+    });
+
     let rc_ct = read_frame(&mut stream, MAX_CONTROL_FRAME + 32)?;
     let rc_pt = cipher.open(b'S', &rc_ct)?;
     let receipt: FinalReceipt =
         serde_json::from_slice(&rc_pt).map_err(|e| LanError::Protocol(e.to_string()))?;
     if receipt.ok {
+        on_progress(TransferProgress {
+            stage: "completed".to_string(),
+            bytes_transferred: receipt.received_bytes,
+            total_bytes,
+            resumed_from_bytes: decision.resume_offset,
+        });
         Ok((receipt.received_bytes, receipt.duplicate_skipped))
     } else {
         Err(LanError::IntegrityMismatch(

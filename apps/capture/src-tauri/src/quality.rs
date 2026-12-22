@@ -21,6 +21,7 @@ pub struct SessionQualitySummary {
     pub blur_hint_count: usize,
     pub duplicate_hint_count: usize,
     pub low_texture_count: usize,
+    pub corrupt_count: usize,
     pub sharpness_threshold: f64,
 }
 
@@ -122,6 +123,7 @@ pub fn analyze_session_quality(
     let mut blur_hint_count = 0usize;
     let mut duplicate_hint_count = 0usize;
     let mut low_texture_count = 0usize;
+    let mut corrupt_count = 0usize;
 
     for (frame_id, info_opt) in computed {
         if let Some((_w, _h, sharp, dh)) = info_opt {
@@ -164,6 +166,16 @@ pub fn analyze_session_quality(
                 ],
             )
             .map_err(|e| format!("更新帧质检提示失败: {e}"))?;
+        } else {
+            corrupt_count += 1;
+            tx.execute(
+                "UPDATE frames
+                 SET blur_hint = 0, duplicate_hint = 0, sharpness_score = NULL,
+                     quality_note = '原片读取或解码损坏（建议排除或补拍）'
+                 WHERE session_id = ?1 AND frame_id = ?2",
+                params![session_id, frame_id],
+            )
+            .map_err(|e| format!("标记损坏帧提示失败: {e}"))?;
         }
     }
     tx.commit().map_err(|e| format!("提交质检结果失败: {e}"))?;
@@ -174,6 +186,7 @@ pub fn analyze_session_quality(
         blur_hint_count,
         duplicate_hint_count,
         low_texture_count,
+        corrupt_count,
         sharpness_threshold: blur_threshold,
     })
 }

@@ -1,16 +1,21 @@
 //! Android host. All filesystem paths and frame identities stay on the native side.
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{fs, path::PathBuf, sync::atomic::Ordering, sync::Mutex};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_capture::Camera;
 use uuid::Uuid;
 
-use crate::{commands::CaptureBackend, exporter};
+use crate::{
+    commands::CaptureBackend,
+    exporter,
+    lan::{self, LanSendRequest, LanSenderJob},
+};
 
 struct Host {
     backend: CaptureBackend,
+    lan_sender: LanSenderJob,
     cache: PathBuf,
     // Serialize store mutations across a shutter press or document delivery.
     writing: Mutex<()>,
@@ -49,9 +54,68 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
     match command.as_str() {
         "capture_get_capabilities" => return native("getCapabilities", json!({})),
         "capture_request_camera_permission" => return native("requestCameraPermission", json!({})),
+        "capture_open_app_settings" => return native("openAppSettings", json!({})),
         "capture_start_preview" => return native("startPreview", payload),
         "capture_stop_preview" => return native("stopPreview", json!({})),
+        "capture_scan_qr" => return native("scanQrCode", json!({})),
         "capture_available_space" => return native("availableSpace", json!({})),
+        "capture_lan_parse_qr" => {
+            #[derive(Deserialize)]
+            struct Req {
+                raw: String,
+            }
+            let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            return serde_json::to_value(lan::parse_pairing_json(&req.raw)?).map_err(|e| e.to_string());
+        }
+        // Cancel must never wait for `host.writing` held by an active export/send.
+        "capture_cancel_export" => {
+            host.backend.cancel_export();
+            return Ok(json!(true));
+        }
+        "capture_lan_cancel_send" => {
+            host.lan_sender.cancel();
+            return Ok(json!(true));
+        }
+        "capture_lan_clear_cache" => {
+            host.lan_sender.clear_cache();
+            return Ok(json!(true));
+        }
+        "capture_lan_send" => {
+            let req: LanSendRequest = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            let (prepared, sender_id) = {
+                let _guard = host.writing.lock().map_err(|_| "存储服务不可用")?;
+                let emit_app = app.clone();
+                let prepared = host.lan_sender.prepare_package(
+                    host.backend.store(),
+                    &capture_format::Limits::DEFAULT,
+                    &host.cache,
+                    &req.project_id,
+                    &req.session_ids,
+                    |p| {
+                        let _ = emit_app.emit("capture-lan-send-progress", p);
+                    },
+                )?;
+                let sender_id = lan::ensure_sender_id(host.backend.store())?;
+                (prepared, sender_id)
+            };
+            // Store lock is intentionally released before blocking network I/O so
+            // `capture_lan_cancel_send` and UI reads remain responsive.
+            let emit_app = app.clone();
+            let result = host.lan_sender.transmit_prepared(
+                &prepared,
+                &sender_id,
+                &req,
+                None,
+                |p| {
+                    let _ = emit_app.emit("capture-lan-send-progress", p);
+                },
+            );
+            return serde_json::to_value(result).map_err(|e| e.to_string());
+        }
+        "capture_last_recovery_report" => {
+            return serde_json::to_value(host.backend.last_recovery_report())
+                .map_err(|e| e.to_string());
+        }
         _ => {}
     }
 
@@ -78,13 +142,19 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
                 .find(|p| p.project_id == req.project_id)
                 .ok_or("项目不存在")?;
             let label = format!("{}.gsCapture", project.name.replace(['/', '\\'], "_"));
-            let mut result = exporter::export_with_delivery(
+            backend.reset_cancel_export();
+            let cancel_flag = backend.cancel_export_flag();
+            let emit_app = app.clone();
+            let mut result = exporter::export_with_progress_and_delivery(
                 backend.store(),
                 &req.project_id,
                 &req.session_ids,
                 &file.0,
                 &capture_format::Limits::default(),
-                &|| false,
+                &move || cancel_flag.load(Ordering::SeqCst),
+                &move |progress| {
+                    let _ = emit_app.emit("capture-export-progress", progress);
+                },
                 |_| {
                     native("exportPackage", json!({"fileName": name, "label": label}))?;
                     Ok(())
@@ -117,6 +187,24 @@ async fn capture_thumbnail(
 }
 
 #[tauri::command]
+async fn capture_preview_image(
+    app: AppHandle,
+    session_id: String,
+    frame_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<Host>();
+        let _guard = host.writing.lock().map_err(|_| "存储服务不可用")?;
+        host.backend
+            .store()
+            .preview_image(&session_id, &frame_id)
+            .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn capture_dispatch(
     app: AppHandle,
     command: String,
@@ -136,6 +224,7 @@ pub fn run() {
             backend.recover_store()?;
             app.manage(Host {
                 backend,
+                lan_sender: LanSenderJob::default(),
                 cache: app.path().app_cache_dir()?,
                 writing: Mutex::new(()),
             });
@@ -143,7 +232,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             capture_dispatch,
-            capture_thumbnail
+            capture_thumbnail,
+            capture_preview_image
         ])
         .run(tauri::generate_context!())
         .expect("3DGS Capture 启动失败");

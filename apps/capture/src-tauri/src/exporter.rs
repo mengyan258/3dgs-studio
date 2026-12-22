@@ -28,8 +28,19 @@ pub struct ExportEstimate {
     pub session_ids: Vec<String>,
     pub frame_count: usize,
     pub estimated_bytes: u64,
+    pub recommended_free_bytes: u64,
     pub exceeds_limits: bool,
     pub limit_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProgress {
+    pub stage: String, // "preparing" | "packing" | "verifying" | "delivering" | "completed"
+    pub current: usize,
+    pub total: usize,
+    pub package_bytes: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,19 +55,38 @@ pub struct ExportOutcome {
     pub frame_count: usize,
 }
 
-struct FramePathSource {
+struct FramePathSource<'a> {
     paths: BTreeMap<String, PathBuf>,
+    processed: usize,
+    total: usize,
+    is_cancelled: &'a dyn Fn() -> bool,
+    on_progress: &'a dyn Fn(ExportProgress),
 }
 
-impl PayloadSource for FramePathSource {
+impl PayloadSource for FramePathSource<'_> {
     fn open(&mut self, path: &str) -> io::Result<Box<dyn Read + '_>> {
+        if (self.is_cancelled)() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "EXPORT_CANCELLED",
+            ));
+        }
         let abs = self.paths.get(path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing payload `{path}`"))
         })?;
         // Strip trailing MPF / Ultra HDR gain-map containers after the primary
         // JPEG EOI marker so real smartphone photos always satisfy v1 format.
         let bytes = fs::read(abs)?;
-        Ok(Box::new(io::Cursor::new(upright_jpeg(bytes)?)))
+        let out = upright_jpeg(bytes)?;
+        self.processed += 1;
+        (self.on_progress)(ExportProgress {
+            stage: "packing".to_string(),
+            current: self.processed,
+            total: self.total,
+            package_bytes: 0,
+            message: format!("正在打包第 {} / {} 张照片…", self.processed, self.total),
+        });
+        Ok(Box::new(io::Cursor::new(out)))
     }
 }
 
@@ -156,11 +186,17 @@ pub fn estimate_export(
         (false, None)
     };
 
+    // Reserve headroom for the temporary package + optional delivery copy.
+    let recommended_free_bytes = estimated_bytes
+        .saturating_mul(2)
+        .saturating_add(32 * 1024 * 1024);
+
     Ok(ExportEstimate {
         project_id: project_id.to_string(),
         session_ids: session_ids.to_vec(),
         frame_count,
         estimated_bytes,
+        recommended_free_bytes,
         exceeds_limits,
         limit_reason,
     })
@@ -191,9 +227,40 @@ pub(crate) fn export_with_delivery(
     is_cancelled: &dyn Fn() -> bool,
     deliver: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<ExportOutcome, String> {
+    export_with_progress_and_delivery(
+        store,
+        project_id,
+        session_ids,
+        output_path,
+        limits,
+        is_cancelled,
+        &|_| {},
+        deliver,
+    )
+}
+
+/// Full export pipeline with stage/frame progress callbacks and cooperative cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_with_progress_and_delivery(
+    store: &CaptureStore,
+    project_id: &str,
+    session_ids: &[String],
+    output_path: &Path,
+    limits: &Limits,
+    is_cancelled: &dyn Fn() -> bool,
+    on_progress: &dyn Fn(ExportProgress),
+    deliver: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<ExportOutcome, String> {
     if session_ids.is_empty() {
         return Err("请至少选择一个会话".to_string());
     }
+    on_progress(ExportProgress {
+        stage: "preparing".to_string(),
+        current: 0,
+        total: 0,
+        package_bytes: 0,
+        message: "正在检查已选会话与照片…".to_string(),
+    });
     let project = store
         .list_projects()?
         .into_iter()
@@ -216,6 +283,9 @@ pub(crate) fn export_with_delivery(
         let mut manifest_frames = Vec::with_capacity(selected.len());
         let mut prev_t = 0u64;
         for f in selected {
+            if is_cancelled() {
+                return Err("EXPORT_CANCELLED: 导出已取消".to_string());
+            }
             let rel_zip = format!("images/{sid}/{}.jpg", f.frame_id);
             let t_us = f.t_us.max(prev_t);
             prev_t = t_us;
@@ -263,6 +333,10 @@ pub(crate) fn export_with_delivery(
     let tmp_path = output_path.with_extension(format!("gsCapture.{export_id}.tmp"));
     let mut source = FramePathSource {
         paths: source_paths,
+        processed: 0,
+        total: total_frames,
+        is_cancelled,
+        on_progress,
     };
 
     let write_res = (|| -> Result<(), String> {
@@ -274,7 +348,14 @@ pub(crate) fn export_with_delivery(
             limits,
             WriteOptions::default(),
         )
-        .map_err(|e| format!("写入采集包失败: {e}"))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("EXPORT_CANCELLED") || is_cancelled() {
+                "EXPORT_CANCELLED: 导出已取消".to_string()
+            } else {
+                format!("写入采集包失败: {msg}")
+            }
+        })?;
         tmp_file
             .sync_all()
             .map_err(|e| format!("刷盘临时导出包失败: {e}"))?;
@@ -282,6 +363,7 @@ pub(crate) fn export_with_delivery(
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        let is_cancel = err.contains("EXPORT_CANCELLED");
         let _ = store.record_export(
             &ExportRecord {
                 export_id,
@@ -294,7 +376,7 @@ pub(crate) fn export_with_delivery(
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default(),
-                status: "failed".to_string(),
+                status: if is_cancel { "cancelled" } else { "failed" }.to_string(),
                 error_message: Some(err.clone()),
                 created_at,
             },
@@ -307,6 +389,14 @@ pub(crate) fn export_with_delivery(
         let _ = fs::remove_file(&tmp_path);
         return Err("EXPORT_CANCELLED: 导出已取消".to_string());
     }
+
+    on_progress(ExportProgress {
+        stage: "verifying".to_string(),
+        current: total_frames,
+        total: total_frames,
+        package_bytes: fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0),
+        message: "正在回读校验采集包完整性…".to_string(),
+    });
 
     // Read-back verification before replacing target.
     let mut verify_file = File::open(&tmp_path).map_err(|e| {
@@ -335,7 +425,37 @@ pub(crate) fn export_with_delivery(
         format!("交付导出包失败: {e}")
     })?;
 
-    deliver(output_path)?;
+    on_progress(ExportProgress {
+        stage: "delivering".to_string(),
+        current: total_frames,
+        total: total_frames,
+        package_bytes,
+        message: "等待系统文件选择器保存目标位置…".to_string(),
+    });
+
+    if let Err(err) = deliver(output_path) {
+        let is_cancel = err.contains("EXPORT_CANCELLED");
+        let _ = store.record_export(
+            &ExportRecord {
+                export_id,
+                package_id,
+                project_id: project_id.to_string(),
+                session_ids_json: serde_json::to_string(session_ids).unwrap_or_default(),
+                package_bytes,
+                package_sha256,
+                target_label: output_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                status: if is_cancel { "cancelled" } else { "failed" }.to_string(),
+                error_message: Some(err.clone()),
+                created_at,
+            },
+            session_ids,
+        );
+        return Err(err);
+    }
+
     store.record_export(
         &ExportRecord {
             export_id: export_id.clone(),
@@ -356,6 +476,14 @@ pub(crate) fn export_with_delivery(
         session_ids,
     )?;
 
+    on_progress(ExportProgress {
+        stage: "completed".to_string(),
+        current: total_frames,
+        total: total_frames,
+        package_bytes,
+        message: "导出并校验完成。".to_string(),
+    });
+
     Ok(ExportOutcome {
         export_id,
         package_id,
@@ -365,4 +493,165 @@ pub(crate) fn export_with_delivery(
         session_count: session_ids.len(),
         frame_count: total_frames,
     })
+}
+
+/// Builds and read-back-verifies a `.gsCapture` v1 package at `output_path`
+/// without recording an offline export or locking sessions as `exported_at`.
+/// Used by the optional LAN sender so local sessions stay unaffected until the
+/// user explicitly imports or exports them.
+pub(crate) fn stage_package_v1(
+    store: &CaptureStore,
+    project_id: &str,
+    session_ids: &[String],
+    output_path: &Path,
+    limits: &Limits,
+    is_cancelled: &dyn Fn() -> bool,
+    on_progress: &dyn Fn(ExportProgress),
+) -> Result<(String, String, u64, String, usize), String> {
+    if session_ids.is_empty() {
+        return Err("请至少选择一个会话".to_string());
+    }
+    on_progress(ExportProgress {
+        stage: "preparing".to_string(),
+        current: 0,
+        total: 0,
+        package_bytes: 0,
+        message: "正在检查待发送会话与照片…".to_string(),
+    });
+    let project = store
+        .list_projects()?
+        .into_iter()
+        .find(|p| p.project_id == project_id)
+        .ok_or_else(|| "项目不存在".to_string())?;
+
+    let mut sessions = Vec::new();
+    let mut source_paths = BTreeMap::new();
+    let mut total_frames = 0usize;
+
+    for sid in session_ids {
+        let frames = store.list_frames(sid)?;
+        let selected: Vec<_> = frames
+            .into_iter()
+            .filter(|f| f.project_id == project_id && f.state == FrameState::Committed && f.selected)
+            .collect();
+        if selected.is_empty() {
+            return Err(format!("会话 {sid} 没有可发送的已选照片"));
+        }
+        let mut manifest_frames = Vec::with_capacity(selected.len());
+        let mut prev_t = 0u64;
+        for f in selected {
+            if is_cancelled() {
+                return Err("LAN_CANCELLED: 传输已取消".to_string());
+            }
+            let rel_zip = format!("images/{sid}/{}.jpg", f.frame_id);
+            let t_us = f.t_us.max(prev_t);
+            prev_t = t_us;
+            let abs = store.abs_path(&f.rel_path);
+            let focal_length_px = fs::read(&abs)
+                .ok()
+                .and_then(|bytes| extract_focal_length_px(&bytes));
+            source_paths.insert(rel_zip.clone(), abs);
+            manifest_frames.push(Frame {
+                frame_id: f.frame_id,
+                path: rel_zip,
+                t_us,
+                focal_length_px,
+            });
+            total_frames += 1;
+        }
+        sessions.push(Session {
+            session_id: sid.clone(),
+            frames: manifest_frames,
+        });
+    }
+
+    let package_id = format!("pkg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        package_id: package_id.clone(),
+        project_id: project.project_id.clone(),
+        project_name: project.name.clone(),
+        created_at,
+        required_features: vec![],
+        sessions,
+    };
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("无法创建发送暂存目录: {e}"))?;
+        }
+    }
+    let tmp_path = output_path.with_extension(format!("gsCapture.{package_id}.tmp"));
+    let mut source = FramePathSource {
+        paths: source_paths,
+        processed: 0,
+        total: total_frames,
+        is_cancelled,
+        on_progress,
+    };
+
+    let write_res = (|| -> Result<(), String> {
+        let mut tmp_file = File::create(&tmp_path).map_err(|e| format!("创建发送暂存包失败: {e}"))?;
+        write_package(
+            &mut tmp_file,
+            &manifest,
+            &mut source,
+            limits,
+            WriteOptions::default(),
+        )
+        .map_err(|e| {
+            if e.to_string().contains("EXPORT_CANCELLED") || is_cancelled() {
+                "LAN_CANCELLED: 传输已取消".to_string()
+            } else {
+                format!("打包采集包失败: {e}")
+            }
+        })?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("刷盘暂存包失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    on_progress(ExportProgress {
+        stage: "verifying".to_string(),
+        current: total_frames,
+        total: total_frames,
+        package_bytes: fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0),
+        message: "正在校验待发送采集包…".to_string(),
+    });
+    let mut verify_file = File::open(&tmp_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("回读暂存包失败: {e}")
+    })?;
+    if let Err(e) = read_package(&mut verify_file, limits) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("待发送包校验失败: {e}"));
+    }
+    drop(verify_file);
+
+    let package_bytes = fs::metadata(&tmp_path)
+        .map_err(|e| format!("读取暂存包大小失败: {e}"))?
+        .len();
+    let package_sha256 = sha256_file_hex(&tmp_path)?;
+
+    if output_path.exists() {
+        let _ = fs::remove_file(output_path);
+    }
+    fs::rename(&tmp_path, output_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("准备暂存包失败: {e}")
+    })?;
+
+    Ok((
+        package_id,
+        project.name,
+        package_bytes,
+        package_sha256,
+        total_frames,
+    ))
 }

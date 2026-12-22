@@ -263,3 +263,139 @@ fn c10_export_v1_roundtrip_cancel_and_reselection_branching() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn p2_rename_corrupt_quality_preview_and_lan_sender_resume() {
+    use capture_app_lib::lan::{ensure_sender_id, parse_pairing_json, LanSendRequest, LanSenderJob};
+    use capture_lan::{accept_one_transfer, open_receiver};
+    use std::thread;
+
+    let root = temp_dir("p2_extra");
+    let store = CaptureStore::open(root.join("data")).unwrap();
+    let p = store.create_project("原始名称").unwrap();
+    let original_id = p.project_id.clone();
+
+    // Project rename preserves stable project_id.
+    store.rename_project(&original_id, "重命名项目").unwrap();
+    let renamed = store.list_projects().unwrap();
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].project_id, original_id);
+    assert_eq!(renamed[0].name, "重命名项目");
+
+    let s = store.create_session(&original_id, None, "capture").unwrap();
+    let f1 = store
+        .save_frame(&original_id, &s.session_id, &make_sharp_jpeg(25), 0)
+        .unwrap();
+    let f2 = store
+        .save_frame(&original_id, &s.session_id, &make_sharp_jpeg(110), 400_000)
+        .unwrap();
+
+    // High-res lightbox preview decodes cleanly.
+    let preview = store.preview_image(&s.session_id, &f1.frame_id).unwrap();
+    assert!(image::load_from_memory(&preview).is_ok());
+
+    // Corrupt a committed file on disk after save; quality analysis flags it without crashing.
+    fs::write(store.abs_path(&f2.rel_path), b"corrupted-bytes").unwrap();
+    let summary = analyze_session_quality(&store, &s.session_id).unwrap();
+    assert_eq!(summary.analyzed_count, 2);
+    assert_eq!(summary.corrupt_count, 1);
+    let f2_after = store
+        .list_frames(&s.session_id)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.frame_id == f2.frame_id)
+        .unwrap();
+    assert!(f2_after.quality_note.as_deref().unwrap_or("").contains("损坏"));
+
+    // Exclude corrupt frame, then verify LAN sender prepare -> interrupt -> resume.
+    store.set_frame_selected(&s.session_id, &f2.frame_id, false).unwrap();
+    let sender_id = ensure_sender_id(&store).unwrap();
+    assert_eq!(ensure_sender_id(&store).unwrap(), sender_id);
+
+    let recv_dir = root.join("recv");
+    let (listener, handle) = open_receiver("127.0.0.1:0", "Desktop-P2", &recv_dir, 60).unwrap();
+    let qr_json = handle
+        .offer
+        .clone()
+        .with_receiver_host("127.0.0.1")
+        .to_qr_json()
+        .unwrap();
+    let parsed_offer = parse_pairing_json(&qr_json).unwrap();
+    assert_eq!(parsed_offer.receiver_host.as_deref(), Some("127.0.0.1"));
+
+    let job = LanSenderJob::default();
+    let staging_dir = root.join("staging");
+    let prepared = job
+        .prepare_package(
+            &store,
+            &Limits::DEFAULT,
+            &staging_dir,
+            &original_id,
+            std::slice::from_ref(&s.session_id),
+            |_| {},
+        )
+        .unwrap();
+    // Re-preparing identical selection reuses the exact same package_id for resume.
+    let prepared_again = job
+        .prepare_package(
+            &store,
+            &Limits::DEFAULT,
+            &staging_dir,
+            &original_id,
+            std::slice::from_ref(&s.session_id),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(prepared.package_id, prepared_again.package_id);
+
+    let req = LanSendRequest {
+        project_id: original_id.clone(),
+        session_ids: vec![s.session_id.clone()],
+        receiver_host: "127.0.0.1".to_string(),
+        receiver_port: parsed_offer.port,
+        short_code: parsed_offer.short_code.clone(),
+        session_token: parsed_offer.session_token.clone(),
+        receiver_name: Some(parsed_offer.receiver_name.clone()),
+        expires_at_unix: Some(parsed_offer.expires_at_unix),
+        sender_name: Some("Test Phone".to_string()),
+    };
+
+    // Attempt 1: interrupted after 512 bytes.
+    let job1 = job.clone();
+    let prep1 = prepared.clone();
+    let sid1 = sender_id.clone();
+    let req1 = req.clone();
+    let tx1 = thread::spawn(move || job1.transmit_prepared(&prep1, &sid1, &req1, Some(512), |_| {}));
+    assert!(accept_one_transfer(&listener, &handle, &recv_dir, &Limits::DEFAULT, |_| Ok(())).is_err());
+    let res1 = tx1.join().unwrap();
+    assert_eq!(res1.status, "cancelled");
+    assert!(res1.resume_available);
+    assert!(prepared.package_path.is_file());
+
+    // Attempt 2: resumes from 512 bytes to completion and clears staging file.
+    let job2 = job.clone();
+    let prep2 = prepared.clone();
+    let sid2 = sender_id.clone();
+    let req2 = req.clone();
+    let tx2 = thread::spawn(move || {
+        let mut resumed_from = 0u64;
+        let res = job2.transmit_prepared(&prep2, &sid2, &req2, None, |p| {
+            if p.resumed_from_bytes > 0 {
+                resumed_from = p.resumed_from_bytes;
+            }
+        });
+        (res, resumed_from)
+    });
+    let got = accept_one_transfer(&listener, &handle, &recv_dir, &Limits::DEFAULT, |_| Ok(())).unwrap();
+    assert_eq!(got.verified_package.manifest.package_id, prepared.package_id);
+    assert_eq!(got.verified_package.manifest.project_name, "重命名项目");
+    let (res2, resumed_from) = tx2.join().unwrap();
+    assert_eq!(res2.status, "succeeded");
+    assert!(!res2.resume_available);
+    assert_eq!(resumed_from, 512);
+    // LAN send never locks local session as exported_at.
+    assert!(store.list_sessions(&original_id).unwrap()[0].exported_at.is_none());
+    assert!(!prepared.package_path.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

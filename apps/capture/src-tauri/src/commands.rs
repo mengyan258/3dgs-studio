@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use capture_format::Limits;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ pub struct CaptureBackend {
     store: CaptureStore,
     limits: Limits,
     cancel_export: Arc<AtomicBool>,
+    last_recovery: Arc<Mutex<Option<RecoveryReport>>>,
 }
 
 impl CaptureBackend {
@@ -33,7 +34,20 @@ impl CaptureBackend {
             store,
             limits: Limits::DEFAULT,
             cancel_export: Arc::new(AtomicBool::new(false)),
+            last_recovery: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn cancel_export_flag(&self) -> Arc<AtomicBool> {
+        self.cancel_export.clone()
+    }
+
+    pub fn reset_cancel_export(&self) {
+        self.cancel_export.store(false, Ordering::SeqCst);
+    }
+
+    pub fn last_recovery_report(&self) -> Option<RecoveryReport> {
+        self.last_recovery.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn store(&self) -> &CaptureStore {
@@ -52,7 +66,11 @@ impl CaptureBackend {
     }
 
     pub fn recover_store(&self) -> Result<RecoveryReport, String> {
-        self.store.recover()
+        let report = self.store.recover()?;
+        if let Ok(mut g) = self.last_recovery.lock() {
+            *g = Some(report.clone());
+        }
+        Ok(report)
     }
 
     pub fn create_project(&self, name: &str) -> Result<CaptureProject, String> {
@@ -177,6 +195,7 @@ impl CaptureBackend {
         match command {
             "capture_get_capabilities" => to_val(serde_json::to_value(self.get_capabilities())),
             "capture_recover_store" => to_val(serde_json::to_value(self.recover_store()?)),
+            "capture_last_recovery_report" => to_val(serde_json::to_value(self.last_recovery_report())),
             "capture_list_projects" => to_val(serde_json::to_value(self.list_projects()?)),
             "capture_create_project" => {
                 #[derive(Deserialize)]

@@ -15,8 +15,8 @@ use crate::env_detector::ensure_app_paths;
 use crate::AppState;
 use capture_format::Limits;
 use capture_lan::{
-    accept_one_transfer, open_receiver, PairingOffer, ReceiverHandle, TransferProposal,
-    DEFAULT_TTL_SECS,
+    accept_one_transfer_observed, open_receiver, LanError, PairingOffer, ReceiverHandle,
+    TransferProposal, DEFAULT_TTL_SECS,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -25,6 +25,7 @@ use std::thread;
 use tauri::{AppHandle, Emitter, State};
 
 pub const LAN_PROPOSAL_EVENT: &str = "lan-transfer-proposal";
+pub const LAN_PROGRESS_EVENT: &str = "lan-transfer-progress";
 pub const LAN_COMPLETED_EVENT: &str = "lan-transfer-completed";
 pub const LAN_ERROR_EVENT: &str = "lan-transfer-error";
 
@@ -47,6 +48,16 @@ pub struct LanProposalEvent {
     pub package_id: String,
     pub file_name: String,
     pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanProgressEvent {
+    pub session_token: String,
+    pub stage: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub resumed_from_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +109,17 @@ impl LanReceiverJob {
         }
     }
 
+    fn install_decision_channel(&self, token: &str) -> Option<mpsc::Receiver<bool>> {
+        let mut guard = self.active.lock().ok()?;
+        let session = guard.as_mut()?;
+        if session.token != token {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel::<bool>();
+        session.decision_tx = Some(tx);
+        Some(rx)
+    }
+
     fn decide(&self, token: &str, accepted: bool) -> Result<(), String> {
         let mut guard = self.active.lock().map_err(|_| "局域网接收锁异常".to_string())?;
         let Some(session) = guard.as_mut() else {
@@ -114,18 +136,19 @@ impl LanReceiverJob {
     }
 }
 
-fn local_ip_hint() -> String {
+fn local_ip_hint() -> Option<String> {
     // Best-effort non-connecting UDP socket lookup to discover the preferred
     // LAN interface address without sending any packets.
-    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
-        return "本机局域网 IP".to_string();
-    };
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     if sock.connect("192.0.2.1:80").is_ok() {
         if let Ok(addr) = sock.local_addr() {
-            return addr.ip().to_string();
+            let ip = addr.ip().to_string();
+            if ip != "0.0.0.0" && !ip.is_empty() {
+                return Some(ip);
+            }
         }
     }
-    "本机局域网 IP".to_string()
+    None
 }
 
 fn inbox_dir() -> PathBuf {
@@ -151,14 +174,18 @@ pub fn start_lan_receiver_cmd(
 
     let (listener, handle) = open_receiver("0.0.0.0:0", &display_name, &receive_dir, ttl)
         .map_err(|e| format!("开启一次性局域网接收失败: {e}"))?;
+    let detected_ip = local_ip_hint();
+    let offer = match detected_ip.as_deref() {
+        Some(ip) => handle.offer.clone().with_receiver_host(ip),
+        None => handle.offer.clone(),
+    };
+    let host_hint = detected_ip.unwrap_or_else(|| "本机局域网 IP".to_string());
     let handle = Arc::new(handle);
-    let offer = handle.offer.clone();
     let qr_json = offer
         .to_qr_json()
         .map_err(|e| format!("生成配对载荷失败: {e}"))?;
     let token = offer.session_token.clone();
 
-    let (decision_tx, decision_rx) = mpsc::channel::<bool>();
     {
         let mut guard = state
             .lan_receiver
@@ -168,7 +195,7 @@ pub fn start_lan_receiver_cmd(
         *guard = Some(ActiveLanSession {
             token: token.clone(),
             handle: handle.clone(),
-            decision_tx: Some(decision_tx),
+            decision_tx: None,
         });
     }
 
@@ -179,55 +206,103 @@ pub fn start_lan_receiver_cmd(
     let worker_app = app.clone();
 
     thread::spawn(move || {
-        let confirm = |proposal: &TransferProposal| -> Result<(), String> {
-            let _ = worker_app.emit(
-                LAN_PROPOSAL_EVENT,
-                LanProposalEvent {
-                    session_token: worker_token.clone(),
-                    sender_name: proposal.sender_name.clone(),
-                    project_id: proposal.project_id.clone(),
-                    project_name: proposal.project_name.clone(),
-                    package_id: proposal.package_id.clone(),
-                    file_name: proposal.file_name.clone(),
-                    total_bytes: proposal.total_bytes,
+        // Stay alive across disconnects / wrong attempts so resume works with the
+        // same one-time offer until transfer succeeds, expires, or is revoked.
+        loop {
+            if worker_handle.is_revoked() || worker_handle.is_expired() {
+                break;
+            }
+            let job_for_confirm = job.clone();
+            let token_for_confirm = worker_token.clone();
+            let app_for_confirm = worker_app.clone();
+            let confirm = move |proposal: &TransferProposal| -> Result<(), String> {
+                let Some(decision_rx) = job_for_confirm.install_decision_channel(&token_for_confirm)
+                else {
+                    return Err("接收会话已关闭".to_string());
+                };
+                let _ = app_for_confirm.emit(
+                    LAN_PROPOSAL_EVENT,
+                    LanProposalEvent {
+                        session_token: token_for_confirm,
+                        sender_name: proposal.sender_name.clone(),
+                        project_id: proposal.project_id.clone(),
+                        project_name: proposal.project_name.clone(),
+                        package_id: proposal.package_id.clone(),
+                        file_name: proposal.file_name.clone(),
+                        total_bytes: proposal.total_bytes,
+                    },
+                );
+                match decision_rx.recv() {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("桌面端用户已拒绝接收".to_string()),
+                    Err(_) => Err("接收会话已关闭".to_string()),
+                }
+            };
+
+            let app_for_progress = worker_app.clone();
+            let token_for_progress = worker_token.clone();
+            let mut last_emit_bytes = 0u64;
+            let result = accept_one_transfer_observed(
+                &listener,
+                &worker_handle,
+                &worker_dir,
+                &Limits::DEFAULT,
+                confirm,
+                |progress| {
+                    let is_boundary = progress.stage != "receiving"
+                        || progress.bytes_transferred == progress.resumed_from_bytes
+                        || progress.bytes_transferred >= progress.total_bytes
+                        || progress.bytes_transferred.saturating_sub(last_emit_bytes) >= 128 * 1024;
+                    if is_boundary {
+                        last_emit_bytes = progress.bytes_transferred;
+                        let _ = app_for_progress.emit(
+                            LAN_PROGRESS_EVENT,
+                            LanProgressEvent {
+                                session_token: token_for_progress.clone(),
+                                stage: progress.stage,
+                                bytes_transferred: progress.bytes_transferred,
+                                total_bytes: progress.total_bytes,
+                                resumed_from_bytes: progress.resumed_from_bytes,
+                            },
+                        );
+                    }
                 },
             );
-            match decision_rx.recv() {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("桌面端用户已拒绝接收".to_string()),
-                Err(_) => Err("接收会话已关闭".to_string()),
-            }
-        };
-
-        let result = accept_one_transfer(
-            &listener,
-            &worker_handle,
-            &worker_dir,
-            &Limits::DEFAULT,
-            confirm,
-        );
-        match result {
-            Ok(received) => {
-                let _ = worker_app.emit(
-                    LAN_COMPLETED_EVENT,
-                    LanCompletedEvent {
-                        session_token: worker_token.clone(),
-                        package_path: received.path.to_string_lossy().to_string(),
-                        package_id: received.proposal.package_id,
-                        project_name: received.proposal.project_name,
-                        total_bytes: received.proposal.total_bytes,
-                        duplicate_skipped: received.duplicate_skipped,
-                    },
-                );
-            }
-            Err(err) => {
-                let _ = worker_app.emit(
-                    LAN_ERROR_EVENT,
-                    LanErrorEvent {
-                        session_token: worker_token.clone(),
-                        message: err.to_string(),
-                    },
-                );
+            match result {
+                Ok(received) => {
+                    let _ = worker_app.emit(
+                        LAN_COMPLETED_EVENT,
+                        LanCompletedEvent {
+                            session_token: worker_token.clone(),
+                            package_path: received.path.to_string_lossy().to_string(),
+                            package_id: received.proposal.package_id,
+                            project_name: received.proposal.project_name,
+                            total_bytes: received.proposal.total_bytes,
+                            duplicate_skipped: received.duplicate_skipped,
+                        },
+                    );
+                    break;
+                }
+                Err(LanError::Revoked) => break,
+                Err(err @ LanError::Expired) => {
+                    let _ = worker_app.emit(
+                        LAN_ERROR_EVENT,
+                        LanErrorEvent {
+                            session_token: worker_token.clone(),
+                            message: err.to_string(),
+                        },
+                    );
+                    break;
+                }
+                Err(err) => {
+                    let _ = worker_app.emit(
+                        LAN_ERROR_EVENT,
+                        LanErrorEvent {
+                            session_token: worker_token.clone(),
+                            message: format!("{err}（监听保持开启，可重试或断点续传）"),
+                        },
+                    );
+                }
             }
         }
         job.clear_if_token(&worker_token);
@@ -237,7 +312,7 @@ pub fn start_lan_receiver_cmd(
         offer,
         qr_json,
         receive_dir: receive_dir.to_string_lossy().to_string(),
-        host_hint: local_ip_hint(),
+        host_hint,
     })
 }
 

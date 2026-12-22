@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, CheckCircle2, LoaderCircle, Wifi, X } from "lucide-react";
+import QRCode from "qrcode";
+import { AlertTriangle, CheckCircle2, Copy, LoaderCircle, Wifi, X } from "lucide-react";
 import { formatBytes } from "../utils/splatViewerUtils";
 
 interface LanOffer {
@@ -9,6 +10,7 @@ interface LanOffer {
   sessionToken: string;
   shortCode: string;
   receiverName: string;
+  receiverHost?: string | null;
   port: number;
   expiresAtUnix: number;
 }
@@ -28,6 +30,14 @@ interface LanProposalEvent {
   packageId: string;
   fileName: string;
   totalBytes: number;
+}
+
+interface LanProgressEvent {
+  sessionToken: string;
+  stage: string;
+  bytesTransferred: number;
+  totalBytes: number;
+  resumedFromBytes: number;
 }
 
 interface LanCompletedEvent {
@@ -56,12 +66,55 @@ export const LanReceiveModal: React.FC<LanReceiveModalProps> = ({
   onSystemLog,
 }) => {
   const [info, setInfo] = useState<LanOfferInfo | null>(null);
+  const [qrSvg, setQrSvg] = useState<string>("");
+  const [remainingSecs, setRemainingSecs] = useState<number>(0);
+  const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [proposal, setProposal] = useState<LanProposalEvent | null>(null);
+  const [progress, setProgress] = useState<LanProgressEvent | null>(null);
   const [receiving, setReceiving] = useState(false);
   const [completed, setCompleted] = useState<LanCompletedEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(null);
+
+  const copyText = (text: string, label: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedLabel(label);
+      window.setTimeout(() => setCopiedLabel(null), 1600);
+    });
+  };
+
+  useEffect(() => {
+    if (!info) {
+      setQrSvg("");
+      setRemainingSecs(0);
+      return;
+    }
+    let cancelled = false;
+    void QRCode.toString(info.qrJson, {
+      type: "svg",
+      errorCorrectionLevel: "M",
+      margin: 2,
+      width: 196,
+      color: { dark: "#0f172a", light: "#ffffff" },
+    })
+      .then((svg) => {
+        if (!cancelled) setQrSvg(svg);
+      })
+      .catch(() => {
+        if (!cancelled) setQrSvg("");
+      });
+    const tick = () => {
+      const left = Math.max(0, info.offer.expiresAtUnix - Math.floor(Date.now() / 1000));
+      setRemainingSecs(left);
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [info]);
 
   const stopReceiver = async () => {
     try {
@@ -82,27 +135,35 @@ export const LanReceiveModal: React.FC<LanReceiveModalProps> = ({
         setProposal(ev.payload);
         setError(null);
       });
-      const u2 = await listen<LanCompletedEvent>("lan-transfer-completed", (ev) => {
+      const u2 = await listen<LanProgressEvent>("lan-transfer-progress", (ev) => {
+        if (disposed || ev.payload.sessionToken !== tokenRef.current) return;
+        setReceiving(true);
+        setProgress(ev.payload);
+      });
+      const u3 = await listen<LanCompletedEvent>("lan-transfer-completed", (ev) => {
         if (disposed || ev.payload.sessionToken !== tokenRef.current) return;
         setReceiving(false);
         setProposal(null);
+        setProgress(null);
         setCompleted(ev.payload);
         onSystemLog(
           `[LAN] 已接收采集包 ${ev.payload.packageId}（项目「${ev.payload.projectName}」），未自动入库或训练。`
         );
       });
-      const u3 = await listen<LanErrorEvent>("lan-transfer-error", (ev) => {
+      const u4 = await listen<LanErrorEvent>("lan-transfer-error", (ev) => {
         if (disposed || ev.payload.sessionToken !== tokenRef.current) return;
         setReceiving(false);
         setProposal(null);
+        setProgress(null);
         setError(ev.payload.message);
       });
       if (disposed) {
         u1();
         u2();
         u3();
+        u4();
       } else {
-        unlisteners = [u1, u2, u3];
+        unlisteners = [u1, u2, u3, u4];
       }
     };
     void bind();
@@ -186,22 +247,96 @@ export const LanReceiveModal: React.FC<LanReceiveModalProps> = ({
 
         {info && !completed && (
           <div className="capture-plan-panel">
-            <div className="capture-plan-grid">
-              <div>
-                <span className="muted">6 位一次性短码</span>
-                <strong style={{ fontSize: 20, letterSpacing: 4 }}>{info.offer.shortCode}</strong>
-              </div>
-              <div>
-                <span className="muted">监听地址</span>
-                <strong className="mono">
-                  {info.hostHint}:{info.offer.port}
-                </strong>
+            <div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
+              {qrSvg && (
+                <div
+                  style={{
+                    background: "#ffffff",
+                    padding: 8,
+                    borderRadius: 10,
+                    lineHeight: 0,
+                    flexShrink: 0,
+                  }}
+                  aria-label="一次性配对二维码"
+                  dangerouslySetInnerHTML={{ __html: qrSvg }}
+                />
+              )}
+              <div style={{ flex: 1, minWidth: 180, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div>
+                  <span className="muted" style={{ display: "block", fontSize: 12 }}>6 位一次性短码</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <strong style={{ fontSize: 22, letterSpacing: 4 }}>{info.offer.shortCode}</strong>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="复制短码"
+                      onClick={() => copyText(info.offer.shortCode, "短码")}
+                    >
+                      <Copy size={13} />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <span className="muted" style={{ display: "block", fontSize: 12 }}>监听地址（IP:端口）</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <strong className="mono">
+                      {info.hostHint}:{info.offer.port}
+                    </strong>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="复制地址"
+                      onClick={() => copyText(`${info.hostHint}:${info.offer.port}`, "地址")}
+                    >
+                      <Copy size={13} />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <span className="muted" style={{ display: "block", fontSize: 12 }}>
+                    会话令牌（手动配对需填写）· 剩余 {remainingSecs}s
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <code style={{ fontSize: 11, wordBreak: "break-all" }}>{info.offer.sessionToken}</code>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="复制令牌"
+                      onClick={() => copyText(info.offer.sessionToken, "令牌")}
+                    >
+                      <Copy size={13} />
+                    </button>
+                  </div>
+                </div>
+                {copiedLabel && (
+                  <small style={{ color: "#4ade80" }}>已复制{copiedLabel}</small>
+                )}
               </div>
             </div>
-            <div className="field">
-              <label>配对载荷（不含永久凭据，供扫码或手动粘贴）</label>
-              <textarea readOnly rows={3} value={info.qrJson} className="mono" style={{ fontSize: 11 }} />
-            </div>
+            <details style={{ marginTop: 8 }}>
+              <summary className="muted" style={{ fontSize: 12, cursor: "pointer" }}>
+                查看/复制原始配对载荷 JSON（备用手动粘贴）
+              </summary>
+              <div className="field" style={{ marginTop: 6 }}>
+                <textarea readOnly rows={3} value={info.qrJson} className="mono" style={{ fontSize: 11 }} />
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  style={{ marginTop: 4 }}
+                  onClick={() => copyText(info.qrJson, "配对 JSON")}
+                >
+                  <Copy size={13} /> 复制配对 JSON
+                </button>
+              </div>
+            </details>
+            {remainingSecs === 0 && (
+              <div className="capture-import-alert error" style={{ marginTop: 8 }}>
+                <AlertTriangle size={14} /> 配对码已过期，请重新开启一次性接收。
+                <button className="secondary-btn" onClick={() => void handleStart()}>
+                  重新生成
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -225,8 +360,38 @@ export const LanReceiveModal: React.FC<LanReceiveModalProps> = ({
         {receiving && (
           <div className="asset-import-status" role="status">
             <strong style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <LoaderCircle size={14} className="loading-spin" /> 正在通过 AES-256-GCM 认证接收并校验完整性…
+              <LoaderCircle size={14} className="loading-spin" />{" "}
+              {progress?.stage === "verifying"
+                ? "正在校验 SHA-256 与采集包结构…"
+                : "正在通过 AES-256-GCM 认证接收…"}
             </strong>
+            {progress && progress.totalBytes > 0 && (
+              <div style={{ marginTop: 6 }}>
+                <div
+                  style={{
+                    height: 8,
+                    borderRadius: 999,
+                    background: "rgba(255,255,255,0.1)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.round((progress.bytesTransferred / progress.totalBytes) * 100))}%`,
+                      height: "100%",
+                      background: "#38bdf8",
+                      transition: "width 120ms ease",
+                    }}
+                  />
+                </div>
+                <small className="muted">
+                  {formatBytes(progress.bytesTransferred)} / {formatBytes(progress.totalBytes)}
+                  {progress.resumedFromBytes > 0
+                    ? `（自 ${formatBytes(progress.resumedFromBytes)} 处断点续传）`
+                    : ""}
+                </small>
+              </div>
+            )}
           </div>
         )}
 

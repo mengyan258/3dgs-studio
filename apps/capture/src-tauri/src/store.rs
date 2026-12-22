@@ -401,6 +401,27 @@ impl CaptureStore {
     /// 3. Verify image decodes cleanly and record SHA-256 + dimensions.
     /// 4. Rename `.tmp` to `<frameId>.jpg`.
     /// 5. Commit row as `committed` in a transaction.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .map_err(|e| format!("写入元数据失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读取元数据失败: {e}"))
+    }
+
     pub fn save_frame(
         &self,
         project_id: &str,
@@ -411,7 +432,7 @@ impl CaptureStore {
         let mut conn = self.conn()?;
         let next_idx: i64 = conn
             .query_row(
-                "SELECT COALESCE(COUNT(*), 0) + 1 FROM frames WHERE session_id = ?1",
+                "SELECT COALESCE(MAX(CAST(frame_id AS INTEGER)), 0) + 1 FROM frames WHERE session_id = ?1",
                 params![session_id],
                 |r| r.get(0),
             )
@@ -444,11 +465,17 @@ impl CaptureStore {
         })();
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp_path);
+            let is_no_space = matches!(e.raw_os_error(), Some(28) | Some(112));
+            let label = if is_no_space {
+                format!("NO_SPACE: 存储空间不足，写入失败: {e}")
+            } else {
+                format!("写入帧文件失败: {e}")
+            };
             let _ = conn.execute(
                 "UPDATE frames SET state = 'quarantined', quality_note = ?1 WHERE session_id = ?2 AND frame_id = ?3",
-                params![format!("写入失败: {e}"), session_id, frame_id],
+                params![label, session_id, frame_id],
             );
-            return Err(format!("写入帧文件失败: {e}"));
+            return Err(label);
         }
 
         // Step 3: verify decodable JPEG and compute digest.
@@ -730,6 +757,40 @@ impl CaptureStore {
             let _ = fs::rename(tmp, target);
         }
         Ok(bytes)
+    }
+
+    /// Returns a bounded high-resolution preview JPEG (max 1600px longest side)
+    /// with EXIF orientation applied for the lightbox viewer, without modifying
+    /// the original file or loading huge uncompressed bitmaps into the WebView.
+    pub fn preview_image(&self, session_id: &str, frame_id: &str) -> Result<Vec<u8>, String> {
+        use image::ImageDecoder;
+        let rel: String = self
+            .conn()?
+            .query_row(
+                "SELECT rel_path FROM frames
+                 WHERE session_id = ?1 AND frame_id = ?2 AND state = 'committed'",
+                params![session_id, frame_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("读取照片记录失败: {e}"))?;
+        let mut decoder = image::ImageReader::open(self.abs_path(&rel))
+            .map_err(|e| format!("读取原片失败: {e}"))?
+            .into_decoder()
+            .map_err(|e| format!("解码原片失败: {e}"))?;
+        let orientation = decoder
+            .orientation()
+            .map_err(|e| format!("读取图像方向失败: {e}"))?;
+        let mut img = image::DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("解码原片像素失败: {e}"))?;
+        if img.width().max(img.height()) > 1600 {
+            img = img.thumbnail(1600, 1600);
+        }
+        img.apply_orientation(orientation);
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
+            .encode_image(&img)
+            .map_err(|e| format!("编码预览失败: {e}"))?;
+        Ok(out)
     }
 
     /// Clears only rebuildable thumbnail cache; never touches original images.
