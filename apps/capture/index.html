@@ -2,11 +2,85 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1012" />
+    <style>
+      #capture-boot {
+        position: fixed; inset: 0; background: #0b1012; color: #f1f6f6;
+        display: grid; place-content: center; justify-items: center; gap: 16px;
+        padding: 24px; font: 15px/1.6 system-ui, sans-serif; text-align: center;
+      }
+      #capture-boot strong { font-size: 23px; color: #80f4ce; }
+      #capture-boot button {
+        color: #08251c; background: #80f4ce; border: none; border-radius: 14px;
+        padding: 12px 22px; font: inherit;
+      }
+    </style>
     <title>3DGS Capture · 离线采集</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="capture-boot" role="status">
+        <strong>Capture</strong>
+        <span>正在启动…</span>
+        <button type="button" hidden>重新加载</button>
+      </div>
+    </div>
+    <script>
+      // A failed module dependency (including /@vite/client) prevents main.tsx
+      // from running. Keep recovery independent of the module graph.
+      (() => {
+        const boot = document.getElementById("capture-boot");
+        const status = boot.querySelector("span");
+        const retry = boot.querySelector("button");
+        const dev = !!document.querySelector('script[src="/@vite/client"]');
+        const key = "capture.boot.retries";
+        let timer;
+        function offerRetry() {
+          if (!boot.isConnected) return;
+          status.textContent = dev
+            ? "页面未能启动，请检查电脑上的开发服务和 USB 调试连接。"
+            : "页面未能启动，请重新加载。";
+          retry.hidden = false;
+        }
+        function reset() {
+          if (dev) {
+            try { sessionStorage.removeItem(key); } catch {}
+          }
+        }
+        retry.onclick = () => { reset(); location.reload(); };
+        function failed(event) {
+          if (!boot.isConnected || !(event.target instanceof HTMLScriptElement)) return;
+          window.removeEventListener("error", failed, true);
+          clearTimeout(timer);
+          if (dev) {
+            // Reload the document to clear the WebView's failed module map.
+            try {
+              const attempt = Number(sessionStorage.getItem(key)) + 1;
+              if (attempt <= 2) {
+                sessionStorage.setItem(key, String(attempt));
+                status.textContent = "正在重新连接开发服务（" + attempt + "/2）…";
+                timer = setTimeout(() => {
+                  if (boot.isConnected) location.reload();
+                }, attempt * 1000);
+                return;
+              }
+            } catch { /* No persistent retry counter: allow manual retry only. */ }
+          }
+          offerRetry();
+        }
+        window.addEventListener("error", failed, true);
+        timer = setTimeout(offerRetry, 12000);
+        const mounted = new MutationObserver(() => {
+          if (boot.isConnected) return;
+          mounted.disconnect();
+          clearTimeout(timer);
+          window.removeEventListener("error", failed, true);
+          reset();
+        });
+        mounted.observe(boot.parentNode, { childList: true });
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

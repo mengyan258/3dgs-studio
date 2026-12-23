@@ -24,6 +24,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraX")
     implementation("androidx.camera:camera-lifecycle:$cameraX")
     implementation("androidx.camera:camera-view:$cameraX")
+    // Optional spatial capture. The Android app still runs without the AR service.
+    implementation("com.google.ar:core:1.53.0")
     // Pure-Java QR decoder (no Google Play Services, no native .so).
     implementation("com.google.zxing:core:3.5.3")
 }

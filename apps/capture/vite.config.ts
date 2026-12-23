@@ -4,7 +4,21 @@ import react from "@vitejs/plugin-react";
 const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: "capture-warmup",
+      apply: "serve",
+      configureServer(server) {
+        // Prepare the dev modules before the first WebView request over USB.
+        server.httpServer?.once("listening", () => {
+          for (const url of ["/@vite/client", "/@react-refresh", "/src/main.tsx"]) {
+            void server.environments.client.warmupRequest(url);
+          }
+        });
+      },
+    },
+  ],
   build: {
     target: "es2022",
   },

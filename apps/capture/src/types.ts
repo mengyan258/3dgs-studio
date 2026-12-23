@@ -5,6 +5,32 @@ export interface CapabilityItem {
   reason?: string | null;
 }
 
+export interface LensInfo {
+  cameraId: string;
+  facing: string;
+  hardwareLevel: string;
+  focalLengthsMm: number[];
+  sensorWidthMm?: number | null;
+  sensorHeightMm?: number | null;
+  activeArrayWidth?: number | null;
+  activeArrayHeight?: number | null;
+  aeLockAvailable: boolean;
+  awbLockAvailable: boolean;
+  depthOutputSupported: boolean;
+  isLogicalMultiCamera: boolean;
+}
+
+export interface CameraHardwareProfile {
+  lenses: LensInfo[];
+  hasAccelerometer: boolean;
+  hasGyroscope: boolean;
+  hasRotationVector: boolean;
+  arcoreClassPresent: boolean;
+  arcoreAvailability?: string | null;
+  arcoreDepthStatus: string;
+  previewAnalysisSupported: boolean;
+}
+
 export interface DeviceCapabilities {
   platform: string;
   tier: "photoOnly" | "videoCapable" | "spatialVerified" | "unsupported";
@@ -17,6 +43,7 @@ export interface DeviceCapabilities {
   depth: CapabilityItem;
   fileExport: CapabilityItem;
   hardwareVerified: boolean;
+  hardwareProfile?: CameraHardwareProfile | null;
   isSimulator?: boolean;
 }
 
@@ -142,4 +169,92 @@ export interface ExportResult {
   estimatedBytes: number;
   targetLabel?: string;
   message: string;
+}
+
+export type SceneKind = "object" | "indoor" | "corridor" | "large_scene";
+
+export interface LiveGuidance {
+  kind: "blocked" | "stabilize" | "recoverOverlap" | "moveForParallax" | "readyForCapture" | "needFirstFrame";
+  headline: string;
+  reason: string;
+  autoTriggerShutter: boolean;
+  autoDegraded: boolean;
+  autoDegradedReason?: string | null;
+  recommendedFps: number;
+}
+
+export type RouteItemStatus =
+  | "pending"
+  | "walked"
+  | "captured_pending_verify"
+  | "verified_by_studio"
+  | "weak"
+  | "out_of_scope"
+  | "unreachable";
+
+export interface RouteStep {
+  stepId: string;
+  label: string;
+  actionHint: string;
+  priority: number;
+  isConnection: boolean;
+  connectedZones: string[];
+  status: RouteItemStatus;
+  referenceFrameIds: string[];
+  skipReason?: string | null;
+  notes?: string | null;
+}
+
+export interface CaptureRoutePlan {
+  planId: string;
+  projectId: string;
+  sceneKind: SceneKind;
+  title: string;
+  expectedViewNote?: string | null;
+  paused: boolean;
+  steps: RouteStep[];
+  updatedAt: string;
+}
+
+export interface NextViewpointSuggestion {
+  stepId?: string | null;
+  label: string;
+  actionHint: string;
+  reason: string;
+  isConnectionPriority: boolean;
+  referenceFrameIds: string[];
+}
+
+export interface LeaveAreaChecklistItem {
+  id: string;
+  category: string;
+  title: string;
+  detail: string;
+  stepId?: string | null;
+  frameId?: string | null;
+  blocking: boolean;
+}
+
+export interface LeaveAreaChecklist {
+  projectId: string;
+  sceneKind: SceneKind;
+  walkedCount: number;
+  capturedPendingVerifyCount: number;
+  verifiedByStudioCount: number;
+  outOfScopeCount: number;
+  unreachableCount: number;
+  totalInScopeSteps: number;
+  items: LeaveAreaChecklistItem[];
+  coverageDisclaimer: string;
+}
+
+export interface FrameMetadataVerification {
+  valid: boolean;
+  focalPxEstimate?: number | null;
+  focalSource: string;
+  confidence: string;
+  lensChangedFromPrev: boolean;
+  timeMismatchMs?: number | null;
+  dimensionMismatch: boolean;
+  warnings: string[];
 }

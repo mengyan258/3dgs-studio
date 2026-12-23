@@ -429,6 +429,17 @@ impl CaptureStore {
         jpeg_bytes: &[u8],
         t_us: u64,
     ) -> Result<CaptureFrame, String> {
+        self.save_frame_decoded(project_id, session_id, jpeg_bytes, t_us)
+            .map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn save_frame_decoded(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        jpeg_bytes: &[u8],
+        t_us: u64,
+    ) -> Result<(CaptureFrame, image::DynamicImage), String> {
         let mut conn = self.conn()?;
         let next_idx: i64 = conn
             .query_row(
@@ -526,7 +537,7 @@ impl CaptureStore {
         .map_err(|e| format!("更新项目时间失败: {e}"))?;
         tx.commit().map_err(|e| format!("提交事务失败: {e}"))?;
 
-        Ok(CaptureFrame {
+        let frame = CaptureFrame {
             frame_id,
             session_id: session_id.to_string(),
             project_id: project_id.to_string(),
@@ -544,7 +555,8 @@ impl CaptureStore {
             dhash_hex: None,
             quality_note: None,
             created_at,
-        })
+        };
+        Ok((frame, img))
     }
 
     pub fn set_frame_selected(

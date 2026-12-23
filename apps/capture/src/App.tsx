@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   FolderOpen,
   GitBranch,
   ImageOff,
+  Images,
   Pencil,
   Plus,
   QrCode,
@@ -18,17 +19,21 @@ import {
   Settings,
   Share2,
   ShieldCheck,
-  Smartphone,
+  ScanLine,
   Trash2,
   Wifi,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { ScanCamera, scenes } from "./components/ScanCamera";
+import { ScenePreview } from "./components/ScenePreview";
 import { createCaptureBridge } from "./platform/captureBridge";
+import { RoutePlannerPanel, SCENE_OPTIONS } from "./components/RoutePlannerPanel";
 import {
   CaptureFrameItem,
   CaptureProjectItem,
+  CaptureRoutePlan,
   CaptureSessionItem,
   DeviceCapabilities,
   ExportEstimate,
@@ -37,10 +42,21 @@ import {
   LanPairingOffer,
   LanSendProgress,
   LanSendResult,
+  LeaveAreaChecklist,
+  LiveGuidance,
+  NextViewpointSuggestion,
   RecoveryReport,
+  SceneKind,
+  SessionQualitySummary,
 } from "./types";
 
-type Screen = "home" | "project" | "camera" | "export" | "settings" | "lan";
+function stamp(date: string) {
+  return new Date(date).toLocaleString("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+}
+
+type Screen = "library" | "home" | "project" | "camera" | "review" | "export" | "settings" | "lan";
 
 const STORAGE_KEY = "3dgs_capture_local_projects_v1";
 const LOW_STORAGE_WARN_BYTES = 256 * 1024 * 1024;
@@ -199,10 +215,74 @@ export const App: React.FC = () => {
   const [lanProgress, setLanProgress] = useState<LanSendProgress | null>(null);
   const [lanResult, setLanResult] = useState<LanSendResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [nextViewpoint, setNextViewpoint] = useState<NextViewpointSuggestion | null>(null);
+  const [sceneKind, setSceneKind] = useState<SceneKind>("object");
+  const [cameraPlan, setCameraPlan] = useState<CaptureRoutePlan | null>(null);
+  const [cameraScene, setCameraScene] = useState<SceneKind>("object");
+  const [previewMode, setPreviewMode] = useState<"ar" | "visual">("visual");
+  const [supportsAuto, setSupportsAuto] = useState(false);
+  const [autoSavedCount, setAutoSavedCount] = useState(0);
+  const [settingsFrom, setSettingsFrom] = useState<Screen>("home");
+  const [arEnabled, setArEnabled] = useState(() => localStorage.getItem("capture_ar") === "1");
+  const [visualOnly, setVisualOnly] = useState(true);
+  const [liveGuidance, setLiveGuidance] = useState<LiveGuidance | null>(null);
+  const [segmentStartCount, setSegmentStartCount] = useState(0);
+  const [reviewChecklist, setReviewChecklist] = useState<LeaveAreaChecklist | null>(null);
+  const [reviewQuality, setReviewQuality] = useState<SessionQualitySummary | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const capturePending = useRef(false);
+  const autoShutter = useRef<() => void>(() => {});
+  const [aeLocked, setAeLocked] = useState(false);
+  const [awbLocked, setAwbLocked] = useState(false);
+  const [autoCaptureEnabled, setAutoCaptureEnabled] = useState(false);
   const [noticeKind, setNoticeKind] = useState<"info" | "warn" | "error">("info");
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const finder = useRef<HTMLDivElement>(null);
+  const backBlocked = busy || exporting || lanSending;
+
+  const goBack = () => {
+    if (backBlocked || capturePending.current) return;
+    if (lightbox) {
+      setLightbox(null);
+      return;
+    }
+
+    setEditingName(null);
+    if (screen === "camera") {
+      // Guidance may still be waiting on a native frame until preview cleanup runs.
+      setAutoCaptureEnabled(false);
+      autoShutter.current = () => {};
+      setNotice(null);
+    }
+    switch (screen) {
+      case "camera":
+      case "review":
+      case "export":
+        setScreen("project");
+        break;
+      case "project":
+        setScreen("library");
+        break;
+      case "settings":
+        setScreen(settingsFrom);
+        break;
+      case "library":
+      case "lan":
+        setScreen("home");
+        break;
+    }
+  };
+
+  useLayoutEffect(() => {
+    const onAndroidBack = (event: Event) => {
+      if (screen === "home" && !lightbox && !backBlocked) return;
+      event.preventDefault();
+      goBack();
+    };
+    window.addEventListener("capture:back", onAndroidBack);
+    return () => window.removeEventListener("capture:back", onAndroidBack);
+  });
 
   const showNotice = (msg: string | null, kind: "info" | "warn" | "error" = "info") => {
     setNotice(msg);
@@ -223,7 +303,9 @@ export const App: React.FC = () => {
       } else {
         showNotice(msg, "error");
       }
-      if (screen === "camera") setScreen("project");
+      if (screen === "camera" && /NO_SPACE|PERMISSION_REVOKED|CAMERA_INTERRUPTED/.test(msg)) {
+        setScreen("project");
+      }
     } finally {
       setBusy(false);
     }
@@ -240,8 +322,12 @@ export const App: React.FC = () => {
         void bridge.stopPreview().catch(() => {});
         return;
       }
-      void bridge.startPreview(element.getBoundingClientRect()).then(() => {
-        if (token === generation) setReady(true);
+      void bridge.startPreview(element.getBoundingClientRect(), cameraScene, visualOnly).then((preview) => {
+        if (token === generation) {
+          setPreviewMode(preview.mode);
+          setSupportsAuto(preview.supportsAuto && Boolean(bridge.pollGuidance));
+          setReady(true);
+        }
       }).catch((err) => {
         if (token !== generation) return;
         const savedCount = activeSession?.frames.filter((f) => f.state === "committed").length ?? 0;
@@ -262,7 +348,7 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", refresh);
       void bridge.stopPreview().catch((err) => setNotice(String(err)));
     };
-  }, [bridge, screen]);
+  }, [bridge, screen, cameraScene, visualOnly]);
 
   useEffect(() => {
     if (!bridge.isTauriBackend) {
@@ -401,8 +487,11 @@ export const App: React.FC = () => {
     [activeProject, activeSessionId]
   );
 
+  const defaultName = scenes[sceneKind].title + " · " + stamp(new Date().toISOString());
+  const tabPage = screen === "home" || screen === "library" || screen === "lan";
+  const lastShot = activeSession?.frames.at(-1);
   const createProjectAndStart = async () => {
-    const label = newProjectName.trim() || `采集 ${projects.length + 1}`;
+    const label = newProjectName.trim() || defaultName;
     let project: CaptureProjectItem;
     if (bridge.createProject) {
       try {
@@ -424,8 +513,10 @@ export const App: React.FC = () => {
     setProjects((prev) => [project, ...prev]);
     setNewProjectName("");
     setActiveProjectId(project.projectId);
+    setActiveSessionId(null);
     setScreen("project");
-    setNotice("已在本地创建离线项目（无需登录或联网）。");
+    await bridge.getRoutePlan?.(project.projectId, sceneKind);
+    await startNewSession(project, "capture");
   };
 
   const isLowStorageWarn = freeBytes != null && freeBytes < LOW_STORAGE_WARN_BYTES;
@@ -459,10 +550,14 @@ export const App: React.FC = () => {
       )
     );
     setEditingName(null);
-    showNotice("项目名称已更新（来源 ID 保持不变）。");
+    showNotice("项目已重命名");
   };
 
-  const startNewSession = async (project: CaptureProjectItem, kind: "capture" | "reshoot") => {
+  const startNewSession = async (
+    project: CaptureProjectItem,
+    kind: "capture" | "reshoot",
+    resumeStep?: NextViewpointSuggestion
+  ) => {
     if (isLowStorageBlocked) {
       showNotice("剩余存储空间不足 64 MB，无法开始新拍摄。请先导出或清理缓存。", "error");
       return;
@@ -481,6 +576,9 @@ export const App: React.FC = () => {
       setNotice("相机权限被拒绝。你仍可查看、整理和导出已有本地项目。");
       return;
     }
+    const route = await bridge.getRoutePlan?.(project.projectId);
+    const next = resumeStep ?? (await bridge.getNextViewpoint?.(project.projectId)) ?? null;
+    await bridge.resetGuidance?.();
     let session: CaptureSessionItem;
     if (bridge.createSession) {
       try {
@@ -511,13 +609,25 @@ export const App: React.FC = () => {
       )
     );
     setActiveSessionId(session.sessionId);
+    setNextViewpoint(next);
+    setLiveGuidance(null);
+    setCameraPlan(route ?? null);
+    setCameraScene(route?.sceneKind ?? sceneKind);
+    setVisualOnly(!arEnabled || !updatedCaps.spatialTracking.available);
+    setSegmentStartCount(0);
+    setAutoSavedCount(0);
+    setAutoCaptureEnabled(Boolean(bridge.pollGuidance));
+    setSupportsAuto(false);
+    setAeLocked(false);
+    setAwbLocked(false);
     setNotice(null);
     setScreen("camera");
   };
 
-  const handleCaptureShot = async () => {
+  const handleCaptureShot = async (automatic: boolean) => {
     if (!activeProject || !activeSession) return;
     const shot = await bridge.capturePhoto(activeSession.sessionId, activeProject.projectId);
+    if (automatic) setAutoSavedCount((count) => count + 1);
     void bridge.getAvailableSpaceBytes().then(setFreeBytes).catch(() => setFreeBytes(null));
     setProjects((prev) =>
       prev.map((p) => {
@@ -550,6 +660,110 @@ export const App: React.FC = () => {
         };
       })
     );
+  };
+
+  const takeShot = async (automatic = false) => {
+    if (capturePending.current || busy || !ready || isLowStorageBlocked || document.hidden) return;
+    capturePending.current = true;
+    try {
+      setNotice(null);
+      await runAction(() => handleCaptureShot(automatic));
+    } finally {
+      capturePending.current = false;
+    }
+  };
+  autoShutter.current = () => {
+    if (autoCaptureEnabled && screen === "camera") void takeShot(true);
+  };
+
+  useEffect(() => {
+    const poll = bridge.pollGuidance;
+    if (screen !== "camera" || !ready || busy || !poll || !supportsAuto) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let elapsed: number | undefined;
+    let errors = 0;
+    const sample = async () => {
+      if (cancelled || document.hidden) return;
+      const start = performance.now();
+      let fps = 4;
+      try {
+        const advice = await poll({ lowStorage: isLowStorageBlocked, analysisElapsedMs: elapsed });
+        elapsed = performance.now() - start;
+        if (cancelled) return;
+        if (advice) {
+          errors = 0;
+          setLiveGuidance(advice);
+          if (advice.autoDegraded) setAutoCaptureEnabled(false);
+          else if (advice.autoTriggerShutter) autoShutter.current();
+          fps = advice.recommendedFps;
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setLiveGuidance(null);
+        if (String(error).includes("AR_PREVIEW_UNAVAILABLE")) {
+          setVisualOnly(true);
+          setAeLocked(false);
+          setAwbLocked(false);
+          return;
+        }
+        if (++errors >= 3) {
+          setSupportsAuto(false);
+          setAutoCaptureEnabled(false);
+          showNotice("实时分析中断，请使用手动快门", "warn");
+          return;
+        }
+        fps = 1;
+      }
+      if (!cancelled) timer = window.setTimeout(sample, 1000 / Math.max(1, fps));
+    };
+    void sample();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [bridge, busy, isLowStorageBlocked, ready, screen, supportsAuto]);
+
+  const markRouteSegment = async () => {
+    if (!activeProject || !activeSession || !nextViewpoint?.stepId || !bridge.updateRouteStep) return;
+    if (activeSession.frames.length <= segmentStartCount) return;
+    setCameraPlan(await bridge.updateRouteStep(activeProject.projectId, nextViewpoint.stepId, "captured_pending_verify", lastShot?.frameId));
+    setSegmentStartCount(activeSession.frames.length);
+    setNextViewpoint((await bridge.getNextViewpoint?.(activeProject.projectId)) ?? null);
+    if (screen === "review") {
+      setReviewChecklist((await bridge.getLeaveAreaChecklist?.(activeProject.projectId)) ?? null);
+    }
+  };
+
+  const finishCapture = async () => {
+    if (!activeProject || !activeSession || capturePending.current) return;
+    setNotice(null);
+    setScreen("review");
+    setReviewChecklist(null);
+    setReviewQuality(null);
+    setReviewLoading(true);
+    try {
+      // Run the quality check first so the checklist can include newly flagged photos.
+      if (activeSession.frames.length > 0) {
+        const quality = await bridge.analyzeSessionQuality?.(activeSession.sessionId);
+        setReviewQuality(quality ?? null);
+        if (quality && bridge.listProjects) setProjects(await bridge.listProjects());
+      }
+      setReviewChecklist((await bridge.getLeaveAreaChecklist?.(activeProject.projectId)) ?? null);
+    } catch (err) {
+      showNotice(`检查未完成：${String(err)}`, "warn");
+    } finally {
+      setReviewLoading(false);
+    }
+  };
+
+  const openProjectExport = (project: CaptureProjectItem) => {
+    setSelectedExportSessions(new Set(project.sessions.filter((s) =>
+      s.frames.some((f) => f.selected && f.state === "committed")
+    ).map((s) => s.sessionId)));
+    setExportResult(null);
+    setExportProgress(null);
+    setScreen("export");
   };
 
   const toggleFrameSelected = async (session: CaptureSessionItem, frameId: string) => {
@@ -935,55 +1149,33 @@ export const App: React.FC = () => {
     }
     setProjects((prev) => prev.filter((p) => p.projectId !== project.projectId));
     setActiveProjectId(null);
-    setScreen("home");
+    setScreen("library");
   };
 
   return (
-    <div className="cap-shell">
-      <header className="cap-header">
-        <div className="cap-header-left">
-          {screen !== "home" && (
-            <button
-              className="cap-icon-btn"
-              disabled={busy}
-              onClick={() => {
-                setScreen(
-                  activeProject && screen !== "project" && screen !== "settings" && screen !== "lan"
-                    ? "project"
-                    : "home"
-                );
-              }}
-              aria-label="返回"
-            >
-              <ArrowLeft size={18} />
-            </button>
-          )}
-          <h1>
-            <Smartphone size={18} /> 3DGS Capture
-          </h1>
+    <div className={screen === "camera" ? "cap-shell cap-camera-shell" : "cap-shell"}>
+      {screen !== "camera" && <header className="cap-header">
+        {tabPage ? <h1><ScanLine size={25}/>{screen === "home" ? "Capture" :
+          screen === "library" ? "本地项目" : "传输"}</h1> : <>
+          <button aria-label="返回" className="cap-icon-btn" disabled={backBlocked}
+            onClick={goBack}><ArrowLeft size={20}/></button>
+          <h1>{screen === "settings" ? "拍摄设置" : screen === "export" ? "导出采集包" :
+            screen === "review" ? "离场检查" : "项目详情"}</h1>
+        </>}
+        <div className="cap-header-actions">
+          {caps?.isSimulator && <small className="sim-badge">模拟</small>}
+          {tabPage && <button className="cap-icon-btn" disabled={busy || lanSending}
+            onClick={() => { setSettingsFrom(screen); setScreen("settings"); }}
+            aria-label="拍摄设置"><Settings size={20}/></button>}
         </div>
-        {screen !== "camera" && !busy && <div className="cap-header-actions">
-          <button className="cap-icon-btn" onClick={() => setScreen("lan")} title="局域网传输（可选）">
-            <Wifi size={18} />
-          </button>
-          <button className="cap-icon-btn" onClick={() => setScreen("settings")} title="设置与存储">
-            <Settings size={18} />
-          </button>
-        </div>}
-      </header>
-
-      {caps?.isSimulator && (
-        <div className="cap-banner warn">
-          <AlertTriangle size={14} /> 开发调试模拟设备：不代表真机相机能力。生产构建不会启用模拟。
-        </div>
-      )}
-      {recoveryReport && (
+      </header>}
+      {recoveryReport && screen !== "camera" && (
         <div className="cap-banner warn" onClick={() => setRecoveryReport(null)}>
           <AlertTriangle size={14} /> 上次异常中断已自动恢复：找回 {recoveryReport.recoveredFrames} 张完整帧，隔离{" "}
           {recoveryReport.quarantinedFiles} 个损坏/临时文件，缺失 {recoveryReport.missingFrames} 张（点击关闭提示）。
         </div>
       )}
-      {isLowStorageWarn && (
+      {isLowStorageWarn && screen !== "camera" && (
         <div className={`cap-banner ${isLowStorageBlocked ? "error" : "warn"}`}>
           <AlertTriangle size={14} />{" "}
           {isLowStorageBlocked
@@ -1005,65 +1197,66 @@ export const App: React.FC = () => {
           )}
         </div>
       )}
-      {notice && (
+      {notice && screen !== "camera" && (
         <div className={`cap-banner ${noticeKind}`} onClick={() => setNotice(null)}>
           {notice}
         </div>
       )}
 
-      <main className="cap-main">
-        {screen === "home" && (
-          <div className="cap-stack">
-            <section className="cap-card">
-              <h2>新建采集</h2>
-              <p className="cap-muted">
-                完全离线工作，无需账号、联网或扫码。可用空间：{freeBytes != null ? formatBytes(freeBytes) : "未知"}
-              </p>
-              <div className="cap-row">
-                <input
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="项目名称（可选）"
-                />
-                <button className="cap-primary" onClick={() => void createProjectAndStart()}>
-                  <Plus size={16} /> 新建
-                </button>
-              </div>
-            </section>
-
-            <section className="cap-card">
-              <h2>本地项目 ({projects.length})</h2>
-              {projects.length === 0 ? (
-                <p className="cap-muted">暂无本地项目。创建项目后即可分多次拍摄与导出。</p>
-              ) : (
-                <div className="cap-list">
-                  {projects.map((p) => {
-                    const frameTotal = p.sessions.reduce((sum, s) => sum + s.frames.length, 0);
-                    return (
-                      <button
-                        key={p.projectId}
-                        className="cap-list-item"
-                        onClick={() => {
-                          setActiveProjectId(p.projectId);
-                          setActiveSessionId(p.sessions[0]?.sessionId ?? null);
-                          setScreen("project");
-                        }}
-                      >
-                        <div>
-                          <strong>{p.name}</strong>
-                          <small>
-                            {p.sessions.length} 个会话 · {frameTotal} 张照片
-                          </small>
-                        </div>
-                        <FolderOpen size={16} />
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+      <main className="cap-main" key={screen}>
+        {screen === "home" && <div className="launch">
+          <div className="launch-art"><ScenePreview scene={sceneKind}/></div>
+          <div className="launch-details">
+            <h2>{scenes[sceneKind].name}</h2>
+            <p>{scenes[sceneKind].note}</p>
           </div>
-        )}
+          <div className="scene-select" role="group" aria-label="扫描场景">
+            {SCENE_OPTIONS.map(({ value, icon: Icon }) => (
+              <button key={value} aria-pressed={sceneKind === value} disabled={busy}
+                onClick={() => setSceneKind(value)}>
+                <Icon size={24} strokeWidth={1.7}/>{scenes[value].title}
+              </button>
+            ))}
+          </div>
+          <label className="scan-name"><Pencil size={15}/>
+            <input aria-label="项目名称" value={newProjectName} disabled={busy}
+              placeholder={defaultName} onChange={e => setNewProjectName(e.target.value)}/>
+          </label>
+          <button className="cap-primary scan-start" disabled={busy || !caps || isLowStorageBlocked}
+            onClick={() => void runAction(createProjectAndStart)}>
+            <ScanLine size={22}/> {busy ? "准备中…" : "开始扫描"}
+          </button>
+        </div>}
+
+        {screen === "library" && <div className="cap-stack">
+          <div className="cap-row-between">
+            <span className="cap-muted">{projects.length} 个项目{freeBytes != null && " · 可用 " + formatBytes(freeBytes)}</span>
+            <button className="cap-secondary" onClick={() => setScreen("home")}><Plus size={16}/>新建</button>
+          </div>
+          {projects.length === 0 ? <div className="library-empty">
+            <FolderOpen size={44} strokeWidth={1.3}/><h2>还没有扫描项目</h2>
+            <p className="cap-muted">每次拍摄都会保存在这台设备上</p>
+            <button className="cap-primary" onClick={() => setScreen("home")}>开始第一次扫描</button>
+          </div> : <div className="library-grid">
+            {projects.map(p => {
+              const valid = p.sessions.flatMap(s => s.frames.filter(f => f.state === "committed"));
+              const cover = valid[0];
+              return <button key={p.projectId} className="project-tile" onClick={() => {
+                setActiveProjectId(p.projectId);
+                setActiveSessionId(p.sessions[0]?.sessionId ?? null);
+                setNotice(null);
+                setScreen("project");
+              }}>
+                <div>{cover && bridge.thumbnail ?
+                  <Thumbnail sessionId={cover.sessionId} frameId={cover.frameId} load={bridge.thumbnail}/> :
+                  <ImageOff size={26} strokeWidth={1.4}/>}
+                  <span>{valid.length} 张</span>
+                </div>
+                <strong>{p.name}</strong><small>{stamp(p.updatedAt)} · {p.sessions.length} 次</small>
+              </button>;
+            })}
+          </div>}
+        </div>}
 
         {screen === "project" && activeProject && (
           <div className="cap-stack">
@@ -1103,7 +1296,7 @@ export const App: React.FC = () => {
                       </button>
                     </div>
                   )}
-                  <small className="cap-muted">ID: {activeProject.projectId}</small>
+                  <small className="cap-muted">{activeProject.sessions.length} 次拍摄</small>
                 </div>
                 <button
                   className="cap-danger-btn"
@@ -1113,13 +1306,13 @@ export const App: React.FC = () => {
                   <Trash2 size={15} />
                 </button>
               </div>
-              <div className="cap-row" style={{ marginTop: 12 }}>
+              <div className="cap-row project-actions" style={{ marginTop: 12 }}>
                 <button
                   className="cap-primary"
                   disabled={busy || isLowStorageBlocked}
                   onClick={() => void runAction(() => startNewSession(activeProject, "capture"))}
                 >
-                  <Camera size={16} /> 开始新会话
+                  <Camera size={16} /> 拍摄
                 </button>
                 <button
                   className="cap-secondary"
@@ -1131,21 +1324,19 @@ export const App: React.FC = () => {
                 <button
                   className="cap-secondary"
                   disabled={activeProject.sessions.length === 0}
-                  onClick={() => {
-                    setSelectedExportSessions(
-                      new Set(activeProject.sessions.filter((s) =>
-                        s.frames.some((f) => f.selected && f.state === "committed")
-                      ).map((s) => s.sessionId))
-                    );
-                    setExportResult(null);
-                    setExportProgress(null);
-                    setScreen("export");
-                  }}
+                  onClick={() => openProjectExport(activeProject)}
                 >
-                  <Share2 size={16} /> 导出包
+                  <Share2 size={16} /> 导出
                 </button>
               </div>
             </section>
+
+            {bridge.getRoutePlan && (
+              <details className="cap-card">
+                <summary>查看或调整拍摄路线</summary>
+                <RoutePlannerPanel bridge={bridge} projectId={activeProject.projectId} onNotice={setNotice} />
+              </details>
+            )}
 
             {activeProject.sessions.map((s) => {
               const validFrames = s.frames.filter((f) => f.state === "committed");
@@ -1156,7 +1347,7 @@ export const App: React.FC = () => {
                 <section key={s.sessionId} className="cap-card">
                   <div className="cap-row-between">
                     <strong>
-                      会话 {s.sessionId} ·{" "}
+                      {stamp(s.createdAt)} ·{" "}
                       {s.kind === "reshoot" ? "补拍" : s.kind === "reselection" ? "重选" : "拍摄"}
                     </strong>
                     <span className="cap-badge">
@@ -1166,7 +1357,7 @@ export const App: React.FC = () => {
                   </div>
                   {s.parentSessionId && (
                     <small className="cap-muted">
-                      源自 {s.parentSessionId}
+                      源自较早的拍摄
                       {s.kind === "reselection" ? " · 可能与旧导入批次存在重叠照片" : ""}
                     </small>
                   )}
@@ -1200,11 +1391,11 @@ export const App: React.FC = () => {
                   </div>
                   {s.exportedAt && (
                     <small className="cap-muted">
-                      已导出于 {s.exportedAt}（原会话只读；点击右上角标记可进入重选草稿并另存新会话）
+                      {stamp(s.exportedAt)} 已导出。重选后可另存，原片保留。
                     </small>
                   )}
                   <div className="cap-frame-grid">
-                    {s.frames.map((f) => {
+                    {s.frames.map((f, index) => {
                       const abnormal = f.state !== "committed";
                       const chosen = isFrameDraftSelected(s, f);
                       return (
@@ -1249,7 +1440,7 @@ export const App: React.FC = () => {
                                 </span>
                               </div>
                             )}
-                            <span>#{f.frameId}</span>
+                            <span>#{index + 1}</span>
                             {abnormal && (
                               <small className="danger-text">
                                 {f.state === "quarantined" ? "损坏已隔离" : f.state === "missing" ? "原件缺失" : "待恢复"}
@@ -1272,37 +1463,117 @@ export const App: React.FC = () => {
         )}
 
         {screen === "camera" && activeProject && activeSession && (
-          <div className="cap-camera-screen">
-            <div className="cap-viewfinder" ref={finder}>
-              <Camera size={40} />
-              <p>{caps?.isSimulator ? "调试模拟取景框" : "原生相机取景"}</p>
-            </div>
-            <small>
-                已保存 {activeSession.frames.length} 张 · 剩余{" "}
-                {freeBytes != null ? formatBytes(freeBytes) : "未知"}
-            </small>
-            <div className="cap-camera-controls">
-              <button className="cap-primary cap-shutter" disabled={!ready || busy || isLowStorageBlocked}
-                onClick={() => void runAction(handleCaptureShot)}>
-                {isLowStorageBlocked ? "空间不足" : busy ? "保存中…" : ready ? "拍照" : "正在启动…"}
+          <ScanCamera scene={cameraScene} finder={finder} simulator={!!caps?.isSimulator}
+            ar={previewMode === "ar"} ready={ready} busy={busy}
+            storageBlocked={isLowStorageBlocked} storageLow={isLowStorageWarn}
+            notice={notice} advice={liveGuidance} count={activeSession.frames.length}
+            plan={cameraPlan} step={nextViewpoint} canAdvance={activeSession.frames.length > segmentStartCount}
+            auto={autoCaptureEnabled && supportsAuto} locked={aeLocked && awbLocked}
+            thumbnail={lastShot && bridge.thumbnail &&
+              <Thumbnail load={bridge.thumbnail} sessionId={lastShot.sessionId} frameId={lastShot.frameId}/>}
+            onBack={goBack}
+            onAdvance={() => void runAction(markRouteSegment)}
+            onFinish={() => void finishCapture()} onShoot={() => void takeShot()}
+            onToggleAuto={bridge.setAutoCapture && supportsAuto ? () => void runAction(async () => {
+              setAutoCaptureEnabled(await bridge.setAutoCapture!(!autoCaptureEnabled));
+              setNotice(null);
+            }) : undefined}
+            onToggleLock={bridge.setCaptureLocks && previewMode !== "ar" ? () => void runAction(async () => {
+              const lock = !(aeLocked && awbLocked);
+              const result = await bridge.setCaptureLocks!(lock, lock);
+              setAeLocked(result.aeLocked);
+              setAwbLocked(result.awbLocked);
+            }) : undefined}/>
+        )}
+
+        {screen === "review" && activeProject && activeSession && (
+          <div className="cap-stack review">
+            <section className="review-summary">
+              <div className="review-total"><b>{activeSession.frames.filter(f => f.state === "committed").length}</b> 张已保存</div>
+              <p className="cap-muted">{activeProject.name}{autoSavedCount > 0 && " · 自动拍摄 " + autoSavedCount + " 张"}</p>
+              {bridge.thumbnail && activeSession.frames.length > 0 && <div className="review-strip">
+                {activeSession.frames.filter(f => f.state === "committed").slice(-6).map(f =>
+                  <button key={f.frameId} aria-label="查看照片" onClick={() => {
+                    setLightboxZoomed(false);
+                    setLightbox({ sessionId: activeSession.sessionId, frameId: f.frameId });
+                  }}>
+                    <Thumbnail load={bridge.thumbnail!} sessionId={activeSession.sessionId} frameId={f.frameId}/>
+                  </button>
+                )}
+              </div>}
+              {reviewLoading && <p role="status">正在检查照片和路线…</p>}
+              {reviewQuality && <div className="review-stats">
+                <span><b>{reviewQuality.blurHintCount}</b>可能模糊</span>
+                <span><b>{reviewQuality.duplicateHintCount}</b>近似重复</span>
+                <span><b>{reviewQuality.corruptCount ?? 0}</b>文件损坏</span>
+              </div>}
+              {nextViewpoint?.stepId && activeSession.frames.length > segmentStartCount && (
+                <button className="cap-secondary" disabled={reviewLoading || busy}
+                  onClick={() => void runAction(markRouteSegment)}>
+                  <Check size={16}/>确认拍完「{nextViewpoint.label}」
+                </button>
+              )}
+            </section>
+            <div className="cap-row review-actions">
+              <button className="cap-primary"
+                disabled={reviewLoading || busy || !activeProject.sessions.some(s => s.frames.some(f => f.selected && f.state === "committed"))}
+                onClick={() => openProjectExport(activeProject)}>
+                <Share2 size={16}/>导出
               </button>
-              <button
-                className="cap-secondary"
-                disabled={busy}
-                onClick={() => setScreen("project")}
-              >
-                停止并返回
+              <button className="cap-secondary" disabled={reviewLoading || busy || isLowStorageBlocked}
+                onClick={() => void runAction(() => startNewSession(activeProject, "reshoot"))}>
+                继续补拍
+              </button>
+              <button className="cap-secondary" disabled={reviewLoading || busy} onClick={() => setScreen("project")}>
+                查看原片
               </button>
             </div>
+            {reviewChecklist && (
+              <section className="cap-card">
+                <h2>拍摄路线 · {reviewChecklist.capturedPendingVerifyCount + reviewChecklist.verifiedByStudioCount} / {reviewChecklist.totalInScopeSteps} 段已拍</h2>
+                <p className="cap-muted">{reviewChecklist.coverageDisclaimer}</p>
+                {reviewChecklist.items.length ? (
+                  <ul className="cap-review-list">
+                    {reviewChecklist.items.map((item) => (
+                      <li key={item.id}>
+                        {item.category === "blurry_frame" && bridge.thumbnail && item.frameId && (
+                          <button className="blur-thumb" aria-label="查看模糊照片" onClick={() => {
+                            setLightboxZoomed(false);
+                            setLightbox({ sessionId: item.id.split(":")[1], frameId: item.frameId! });
+                          }}>
+                            <Thumbnail load={bridge.thumbnail} sessionId={item.id.split(":")[1]} frameId={item.frameId}/>
+                          </button>
+                        )}
+                        <strong>{item.category === "blurry_frame" ? "照片可能模糊" : item.title.replace("（未拍摄）", "（待确认已拍）")}</strong>
+                        <small>{item.detail}</small>
+                        {item.stepId && (
+                          <button className="cap-secondary" disabled={busy}
+                            onClick={() => void runAction(() => startNewSession(activeProject, "reshoot", {
+                              stepId: item.stepId,
+                              label: item.title,
+                              actionHint: item.detail,
+                              reason: item.detail,
+                              isConnectionPriority: item.blocking,
+                              referenceFrameIds: [],
+                            }))}>
+                            补拍这一段
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="cap-muted">当前没有列出的补拍项。</p>}
+              </section>
+            )}
           </div>
         )}
 
         {screen === "export" && activeProject && (
           <div className="cap-stack">
             <section className="cap-card">
-              <h2>导出 v1 采集包 (.gsCapture)</h2>
+              <h2>{activeProject.name}</h2>
               <p className="cap-muted">
-                导出仅包含已提交且入选的照片，自动剥离 MPF/Ultra HDR 尾段与敏感 EXIF，仅可选保留非敏感焦距先验，不自动清理本地原片。
+                将选中的照片打包为 .gscapture，移除敏感信息。本机原片会保留。
               </p>
               <div className="cap-list">
                 {activeProject.sessions.map((s) => {
@@ -1324,7 +1595,7 @@ export const App: React.FC = () => {
                         }
                       />
                       <span>
-                        {s.sessionId} · {exportableCount} 张有效已选
+                        {stamp(s.createdAt)} · {exportableCount} 张已选
                         {s.exportedAt ? "（已导出过）" : ""}
                       </span>
                     </label>
@@ -1365,7 +1636,7 @@ export const App: React.FC = () => {
                     ? "导出中…"
                     : exportResult && exportResult.status !== "succeeded"
                       ? "重试导出"
-                      : "导出所选会话"}
+                      : "导出照片"}
                 </button>
                 {exporting && bridge.cancelExport && (
                   <button
@@ -1444,9 +1715,9 @@ export const App: React.FC = () => {
           return (
             <div className="cap-stack">
               <section className="cap-card">
-                <h2>可选局域网发送（加密直传）</h2>
+                <h2>发送到 Studio</h2>
                 <p className="cap-muted">
-                  仅在用户主动发起时连接桌面端一次性接收端口。采用 X25519 + AES-256-GCM 认证加密；传输完成后仅存入桌面端隔离接收区，不会自动入库或训练。
+                  在同一局域网内扫描电脑上的配对码。照片加密传输，到电脑后再确认导入。
                 </p>
                 <div className="cap-row" style={{ marginTop: 8 }}>
                   <button
@@ -1463,16 +1734,20 @@ export const App: React.FC = () => {
                       setLanResult(null);
                       setLanProgress(null);
                       if (bridge.clearLanCache) void bridge.clearLanCache();
-                      setScreen(activeProject ? "project" : "home");
+                      if (lanProject) {
+                        setActiveProjectId(lanProject.projectId);
+                        setActiveSessionId(lanProject.sessions[0]?.sessionId ?? null);
+                        openProjectExport(lanProject);
+                      } else setScreen("library");
                     }}
                   >
-                    改用离线文件导出
+                    离线导出
                   </button>
                 </div>
               </section>
 
               <section className="cap-card">
-                <h2>1. 选择待发送项目与会话</h2>
+                <h2>选择照片</h2>
                 {projects.length === 0 ? (
                   <p className="cap-muted">暂无本地项目，请先新建并拍摄照片。</p>
                 ) : (
@@ -1501,7 +1776,7 @@ export const App: React.FC = () => {
                           padding: "10px 12px",
                           borderRadius: 8,
                           border: "1px solid var(--border)",
-                          background: "#0b1120",
+                          background: "var(--bg)",
                           color: "var(--text)",
                         }}
                       >
@@ -1535,7 +1810,7 @@ export const App: React.FC = () => {
                                 }
                               />
                               <span>
-                                {s.sessionId} · {validCount} 张有效已选
+                                {stamp(s.createdAt)} · {validCount} 张已选
                               </span>
                             </label>
                           );
@@ -1550,7 +1825,7 @@ export const App: React.FC = () => {
               </section>
 
               <section className="cap-card">
-                <h2>2. 配对信息（扫码自动填入或手动输入）</h2>
+                <h2>配对信息</h2>
                 {lanReceiverName && (
                   <div className="cap-banner ok" style={{ margin: "0 0 10px" }}>
                     <CheckCircle2 size={14} /> 已配对接收端：{lanReceiverName}（{lanHost || "待填 IP"}:{lanPort}）
@@ -1692,23 +1967,50 @@ export const App: React.FC = () => {
         {screen === "settings" && (
           <div className="cap-stack">
             <section className="cap-card">
-              <h2>设备能力报告</h2>
+              <h2>相机</h2>
+              {caps?.spatialTracking.available && <label className="cap-check-row">
+                <input type="checkbox" checked={arEnabled} onChange={e => {
+                  localStorage.setItem("capture_ar", e.target.checked ? "1" : "0");
+                  setArEnabled(e.target.checked);
+                }}/>
+                <span>使用 AR 空间引导<small className="cap-muted">需切换相机模式，照片分辨率可能变化</small></span>
+              </label>}
+              <p className="cap-muted">默认使用标准相机。支持实时分析时可自动拍摄，随时可按快门。</p>
+              <details><summary>设备详情</summary>
               {caps ? (
                 <ul className="cap-cap-list">
                   <li>平台：{caps.platform}（级别：{caps.tier}）</li>
                   <li>后端模式：{bridge.isTauriBackend ? "Tauri Rust 存储" : "浏览器前端模式"}</li>
                   <li>相机权限：{caps.cameraPermission}</li>
                   <li>基础拍照：{caps.photoCapture.available ? "可用" : caps.photoCapture.reason}</li>
-                  <li>AR 追踪：{caps.spatialTracking.available ? "可用" : caps.spatialTracking.reason}</li>
+                  <li>内参元数据：{caps.cameraIntrinsics.available ? "可读取" : caps.cameraIntrinsics.reason}</li>
+                  <li>惯性传感器 (IMU)：{caps.imu.available ? "可用" : caps.imu.reason}</li>
+                  {caps.spatialTracking.available && <li>空间追踪可用</li>}
                   <li>深度：{caps.depth.available ? "可用" : caps.depth.reason}</li>
+                  {caps.hardwareProfile && (
+                    <>
+                      <li>检测到镜头数：{caps.hardwareProfile.lenses.length} 个</li>
+
+                    </>
+                  )}
                   <li>真机验证：{caps.hardwareVerified ? "已验证" : "未在真机验证"}</li>
                 </ul>
               ) : (
                 <p className="cap-muted">正在检测…</p>
               )}
+              </details>
+              {bridge.requestArService && ["SUPPORTED_NOT_INSTALLED", "SUPPORTED_APK_TOO_OLD"]
+                .includes(caps?.hardwareProfile?.arcoreAvailability ?? "") && (
+                <button className="cap-secondary" disabled={busy} onClick={() => void runAction(async () => {
+                  const status = await bridge.requestArService!();
+                  if (status === "INSTALLED") setCaps(await bridge.getCapabilities());
+                })}>
+                  安装或更新 AR 服务
+                </button>
+              )}
             </section>
             <section className="cap-card">
-              <h2>存储与备份提示</h2>
+              <h2>本机存储 {freeBytes != null && " · 可用 " + formatBytes(freeBytes)}</h2>
               <p className="cap-muted">
                 卸载应用前请先导出所有重要项目为 .gsCapture 文件。清理缩略图缓存不会删除原始照片。
               </p>
@@ -1719,6 +2021,13 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+      {tabPage && <nav aria-label="主导航" className="cap-nav">
+        {([["home", "扫描", ScanLine], ["library", "项目", Images], ["lan", "传输", Wifi]] as const)
+          .map(([page, name, Icon]) => <button key={page} disabled={busy || lanSending}
+            aria-current={screen === page ? "page" : undefined}
+            onClick={() => { setNotice(null); setScreen(page); }}><Icon size={21}/>{name}</button>)}
+      </nav>}
+
 
       {lightbox && activeProject && (() => {
         const session = activeProject.sessions.find((s) => s.sessionId === lightbox.sessionId);
@@ -1737,7 +2046,7 @@ export const App: React.FC = () => {
           <div className="cap-lightbox" role="dialog" aria-modal="true" aria-label="照片放大查看">
             <div className="cap-lightbox-head">
               <strong>
-                {session.sessionId} · #{frame.frameId} ({index + 1}/{session.frames.length})
+                {stamp(session.createdAt)} · {index + 1}/{session.frames.length}
               </strong>
               <div style={{ display: "flex", gap: 6 }}>
                 <button

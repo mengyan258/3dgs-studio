@@ -3,17 +3,24 @@ import { listen } from "@tauri-apps/api/event";
 import {
   CaptureFrameItem,
   CaptureProjectItem,
+  CaptureRoutePlan,
   CaptureSessionItem,
   DeleteProjectImpact,
   DeviceCapabilities,
   ExportEstimate,
   ExportProgress,
   ExportResult,
+  FrameMetadataVerification,
   LanPairingOffer,
   LanSendProgress,
   LanSendRequest,
   LanSendResult,
+  LeaveAreaChecklist,
+  LiveGuidance,
+  NextViewpointSuggestion,
   RecoveryReport,
+  RouteItemStatus,
+  SceneKind,
   SessionQualitySummary,
 } from "../types";
 
@@ -25,9 +32,19 @@ export interface CapturePlatformBridge {
   readonly isTauriBackend: boolean;
   getCapabilities(): Promise<DeviceCapabilities>;
   requestCameraPermission(): Promise<DeviceCapabilities["cameraPermission"]>;
-  startPreview(bounds: DOMRect): Promise<void>;
+  startPreview(bounds: DOMRect, sceneKind: SceneKind, visualOnly: boolean): Promise<{
+    mode: "ar" | "visual";
+    supportsAuto: boolean;
+  }>;
   stopPreview(): Promise<void>;
-  capturePhoto(sessionId: string, projectId: string): Promise<{ frameId: string; width: number; height: number; byteLen: number; tUs: number }>;
+  capturePhoto(sessionId: string, projectId: string): Promise<{
+    frameId: string;
+    width: number;
+    height: number;
+    byteLen: number;
+    tUs: number;
+    metadataVerification?: FrameMetadataVerification;
+  }>;
   exportPackage(
     projectId: string,
     projectName: string,
@@ -60,6 +77,24 @@ export interface CapturePlatformBridge {
   cancelLanSend?(): Promise<void>;
   clearLanCache?(): Promise<void>;
   onLanSendProgress?(cb: (progress: LanSendProgress) => void): Promise<() => void>;
+  // CAP-P3-07/08/09/10 guidance, locks & route hooks
+  setCaptureLocks?(aeLocked: boolean, awbLocked: boolean): Promise<{ aeLocked: boolean; awbLocked: boolean }>;
+  resetGuidance?(): Promise<void>;
+  requestArService?(): Promise<string>;
+  setAutoCapture?(enabled: boolean): Promise<boolean>;
+  pollGuidance?(flags: { lowStorage: boolean; analysisElapsedMs?: number }): Promise<LiveGuidance | null>;
+  getRoutePlan?(projectId: string, sceneKind?: SceneKind, expectedViewNote?: string): Promise<CaptureRoutePlan>;
+  updateRouteStep?(
+    projectId: string,
+    stepId: string,
+    status: RouteItemStatus,
+    referenceFrameId?: string | null,
+    skipReason?: string | null,
+    notes?: string | null
+  ): Promise<CaptureRoutePlan>;
+  setRoutePaused?(projectId: string, paused: boolean): Promise<CaptureRoutePlan>;
+  getNextViewpoint?(projectId: string): Promise<NextViewpointSuggestion>;
+  getLeaveAreaChecklist?(projectId: string): Promise<LeaveAreaChecklist>;
 }
 
 function isTauriRuntime(): boolean {
@@ -93,12 +128,14 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async requestCameraPermission() {
       return invoke<DeviceCapabilities["cameraPermission"]>("capture_request_camera_permission");
     },
-    async startPreview(bounds) {
-      await invoke("capture_start_preview", {
+    async startPreview(bounds, sceneKind, visualOnly) {
+      return invoke<{ mode: "ar" | "visual"; supportsAuto: boolean }>("capture_start_preview", {
         top: bounds.top / window.innerHeight,
         left: bounds.left / window.innerWidth,
         width: bounds.width / window.innerWidth,
         height: bounds.height / window.innerHeight,
+        sceneKind,
+        visualOnly,
       });
     },
     async stopPreview() {
@@ -259,6 +296,50 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async onLanSendProgress(cb) {
       return listen<LanSendProgress>("capture-lan-send-progress", (ev) => cb(ev.payload));
     },
+    async setCaptureLocks(aeLocked, awbLocked) {
+      return invoke<{ aeLocked: boolean; awbLocked: boolean }>("capture_set_capture_locks", {
+        aeLocked,
+        awbLocked,
+      });
+    },
+    async resetGuidance() {
+      await invoke("capture_reset_guidance");
+    },
+    async requestArService() {
+      return invoke<string>("capture_request_ar_service");
+    },
+    async setAutoCapture(enabled) {
+      return invoke<boolean>("capture_set_auto_capture", { enabled });
+    },
+    async pollGuidance(flags) {
+      return invoke<LiveGuidance | null>("capture_poll_guidance", { flags });
+    },
+    async getRoutePlan(projectId, sceneKind, expectedViewNote) {
+      return invoke<CaptureRoutePlan>("capture_get_route_plan", {
+        projectId,
+        sceneKind: sceneKind ?? null,
+        expectedViewNote: expectedViewNote ?? null,
+      });
+    },
+    async updateRouteStep(projectId, stepId, status, referenceFrameId, skipReason, notes) {
+      return invoke<CaptureRoutePlan>("capture_update_route_step", {
+        projectId,
+        stepId,
+        status,
+        referenceFrameId: referenceFrameId ?? null,
+        skipReason: skipReason ?? null,
+        notes: notes ?? null,
+      });
+    },
+    async setRoutePaused(projectId, paused) {
+      return invoke<CaptureRoutePlan>("capture_set_route_paused", { projectId, paused });
+    },
+    async getNextViewpoint(projectId) {
+      return invoke<NextViewpointSuggestion>("capture_get_next_viewpoint", { projectId });
+    },
+    async getLeaveAreaChecklist(projectId) {
+      return invoke<LeaveAreaChecklist>("capture_get_leave_area_checklist", { projectId });
+    },
   };
 }
 
@@ -344,7 +425,7 @@ export function createDevSimulatorBridge(): CapturePlatformBridge {
       permission = "granted";
       return permission;
     },
-    async startPreview() {},
+    async startPreview() { return { mode: "visual", supportsAuto: false }; },
     async stopPreview() {},
     async capturePhoto() {
       seq += 1;

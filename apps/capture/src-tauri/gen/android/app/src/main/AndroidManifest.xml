@@ -11,6 +11,7 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.capture_app"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
+        <meta-data android:name="com.google.ar.core" android:value="optional" />
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"

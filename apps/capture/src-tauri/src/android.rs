@@ -56,7 +56,26 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
         "capture_request_camera_permission" => return native("requestCameraPermission", json!({})),
         "capture_open_app_settings" => return native("openAppSettings", json!({})),
         "capture_start_preview" => return native("startPreview", payload),
-        "capture_stop_preview" => return native("stopPreview", json!({})),
+        "capture_poll_guidance" => {
+            let mut sample = native("getPreviewSample", json!({}))?;
+            let Some(sample) = sample.as_object_mut().filter(|s| s.contains_key("luma")) else {
+                return Ok(Value::Null);
+            };
+            let mut flags = payload["flags"].as_object().cloned().unwrap_or_default();
+            for key in ["spatialTracking", "spatialDisplacementM"] {
+                if let Some(value) = sample.remove(key) {
+                    flags.insert(key.into(), value);
+                }
+            }
+            sample.insert("flags".into(), Value::Object(flags));
+            return host.backend.dispatch("capture_analyze_preview_frame", Value::Object(std::mem::take(sample)));
+        }
+        "capture_request_ar_service" => return native("requestArService", json!({})),
+        "capture_stop_preview" => {
+            host.backend.guidance_pause();
+            return native("stopPreview", json!({}));
+        }
+        "capture_set_capture_locks" => return native("setCaptureLocks", payload),
         "capture_scan_qr" => return native("scanQrCode", json!({})),
         "capture_available_space" => return native("availableSpace", json!({})),
         "capture_lan_parse_qr" => {
@@ -126,11 +145,49 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
             let req: Photo = serde_json::from_value(payload).map_err(|e| e.to_string())?;
             let name = format!("{}.jpg", Uuid::new_v4());
             let file = PendingFile(host.cache.join(&name));
-            let result = native("capturePhoto", json!({ "fileName": name }))?;
+            backend.guidance_manual_shutter();
+            let result = match native("capturePhoto", json!({ "fileName": name })) {
+                Ok(v) => v,
+                Err(e) => {
+                    backend.guidance_capture_failed(&e);
+                    return Err(e);
+                }
+            };
             let t_us = result["tUs"].as_u64().ok_or("相机未返回时间戳")?;
-            let jpeg = fs::read(&file.0).map_err(|e| format!("读取相机照片失败: {e}"))?;
-            let frame = backend.save_photo(&req.project_id, &req.session_id, &jpeg, t_us)?;
-            Ok(json!(frame))
+            let jpeg = match fs::read(&file.0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!("读取相机照片失败: {e}");
+                    backend.guidance_capture_failed(&msg);
+                    return Err(msg);
+                }
+            };
+            let frame = match backend.save_photo(&req.project_id, &req.session_id, &jpeg, t_us) {
+                Ok(f) => f,
+                Err(e) => {
+                    backend.guidance_capture_failed(&e);
+                    return Err(e);
+                }
+            };
+            if result["arCapture"] == true {
+                let _ = native("commitArCapture", json!({ "fileName": name }));
+            }
+            // CAP-P3-07: Verify native Camera2 metadata against saved JPEG without failing capture.
+            let meta = result
+                .get("metadata")
+                .and_then(|v| serde_json::from_value::<tauri_plugin_capture::FrameCaptureMetadata>(v.clone()).ok());
+            let exif_focal = capture_format::extract_focal_length_px(&jpeg);
+            let meta_verification = backend.verify_saved_frame_metadata(
+                meta.as_ref(),
+                frame.width,
+                frame.height,
+                exif_focal,
+            );
+            let mut val = json!(frame);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("metadataVerification".to_string(), json!(meta_verification));
+            }
+            Ok(val)
         }
         "capture_export_sessions_v1" => {
             let req: Export = serde_json::from_value(payload).map_err(|e| e.to_string())?;

@@ -11,10 +11,20 @@ use std::sync::{Arc, Mutex};
 use capture_format::Limits;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri_plugin_capture::{fallback_capabilities, DeviceCapabilities};
+use tauri_plugin_capture::{
+    fallback_capabilities, verify_frame_metadata, DeviceCapabilities, FrameCaptureMetadata,
+    FrameMetadataVerification,
+};
 
 use crate::exporter::{self, ExportEstimate, ExportOutcome};
+use crate::guidance::{
+    CaptureGuidanceEngine, GrayFrame, GuidanceAdvice, PreviewRuntimeFlags,
+};
 use crate::quality::{self, SessionQualitySummary};
+use crate::routes::{
+    self, CaptureRoutePlan, LeaveAreaChecklist, NextViewpointSuggestion, RouteItemStatus,
+    SceneKind,
+};
 use crate::store::{
     CaptureFrame, CaptureProject, CaptureSession, CaptureStore, DeleteProjectImpact, RecoveryReport,
 };
@@ -25,6 +35,8 @@ pub struct CaptureBackend {
     limits: Limits,
     cancel_export: Arc<AtomicBool>,
     last_recovery: Arc<Mutex<Option<RecoveryReport>>>,
+    guidance: Arc<Mutex<CaptureGuidanceEngine>>,
+    last_frame_meta: Arc<Mutex<Option<FrameCaptureMetadata>>>,
 }
 
 impl CaptureBackend {
@@ -35,6 +47,8 @@ impl CaptureBackend {
             limits: Limits::DEFAULT,
             cancel_export: Arc::new(AtomicBool::new(false)),
             last_recovery: Arc::new(Mutex::new(None)),
+            guidance: Arc::new(Mutex::new(CaptureGuidanceEngine::default())),
+            last_frame_meta: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -123,7 +137,9 @@ impl CaptureBackend {
         if session.closed_at.is_some() || session.exported_at.is_some() || session.kind == "reselection" {
             return Err("会话已关闭，请新建补拍会话".into());
         }
-        self.store.save_frame(&session.project_id, &session.session_id, jpeg, t_us)
+        let (frame, decoded) = self.store.save_frame_decoded(project_id, session_id, jpeg, t_us)?;
+        self.guidance_commit_image(&frame.frame_id, &decoded, jpeg, t_us);
+        Ok(frame)
     }
 
     pub fn set_frame_selected(
@@ -184,6 +200,146 @@ impl CaptureBackend {
 
     pub fn clear_thumbnail_cache(&self) -> Result<u64, String> {
         self.store.clear_thumbnail_cache()
+    }
+
+    // --- CAP-P3-07: Camera metadata verification ---
+    pub fn verify_saved_frame_metadata(
+        &self,
+        meta: Option<&FrameCaptureMetadata>,
+        actual_w: u32,
+        actual_h: u32,
+        exif_focal_px: Option<f64>,
+    ) -> FrameMetadataVerification {
+        let prev = self.last_frame_meta.lock().ok().and_then(|g| g.clone());
+        let report = verify_frame_metadata(meta, actual_w, actual_h, exif_focal_px, prev.as_ref());
+        if let (Some(m), Ok(mut g)) = (meta, self.last_frame_meta.lock()) {
+            *g = Some(m.clone());
+        }
+        report
+    }
+
+    // --- CAP-P3-08 & 09: Real-time guidance & auto-capture ---
+    fn reset_guidance(&self) {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.reset();
+            g.set_auto_enabled(true);
+        }
+    }
+
+    pub fn set_auto_capture(&self, enabled: bool) -> bool {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.set_auto_enabled(enabled);
+            g.is_auto_enabled()
+        } else {
+            false
+        }
+    }
+
+    pub fn guidance_pause(&self) {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.on_pause_or_background();
+        }
+    }
+
+    pub fn guidance_manual_shutter(&self) {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.on_manual_shutter();
+        }
+    }
+
+    fn guidance_commit_image(&self, frame_id: &str, img: &image::DynamicImage, jpeg: &[u8], t_us: u64) {
+        use image::{codecs::jpeg::JpegDecoder, GenericImageView, ImageDecoder};
+
+        let side = img.width().min(img.height());
+        let crop = img.view((img.width() - side) / 2, (img.height() - side) / 2, side, side);
+        let mut resized = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(
+            &*crop, 120, 120,
+        ));
+        if let Ok(mut decoder) = JpegDecoder::new(std::io::Cursor::new(jpeg)) {
+            if let Ok(orientation) = decoder.orientation() {
+                resized.apply_orientation(orientation);
+            }
+        }
+        let gray = resized.to_luma8();
+        let (w, h) = (gray.width() as usize, gray.height() as usize);
+        if let Ok(gf) = GrayFrame::new(w, h, gray.into_raw(), t_us) {
+            if let Ok(mut g) = self.guidance.lock() {
+                g.on_capture_committed(frame_id.to_string(), gf);
+            }
+        }
+    }
+
+    pub fn guidance_capture_failed(&self, reason: &str) {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.on_capture_failed(reason);
+        }
+    }
+
+    pub fn analyze_preview_frame(
+        &self,
+        width: usize,
+        height: usize,
+        luma: Vec<u8>,
+        t_us: u64,
+        flags: &PreviewRuntimeFlags,
+    ) -> Result<GuidanceAdvice, String> {
+        let frame = GrayFrame::new(width, height, luma, t_us)?;
+        let mut g = self.guidance.lock().map_err(|_| "引导引擎状态异常")?;
+        Ok(g.analyze_frame(frame, flags))
+    }
+
+    // --- CAP-P3-10: Capture routes & checklist ---
+    pub fn get_or_init_route_plan(
+        &self,
+        project_id: &str,
+        scene_kind: Option<SceneKind>,
+        expected_view_note: Option<String>,
+    ) -> Result<CaptureRoutePlan, String> {
+        if let Some(kind) = scene_kind {
+            let plan = routes::build_default_plan(project_id, kind, expected_view_note);
+            routes::save_plan(&self.store, &plan)?;
+            return Ok(plan);
+        }
+        match routes::load_plan(&self.store, project_id)? {
+            Some(existing) => Ok(existing),
+            None => {
+                let plan = routes::build_default_plan(project_id, SceneKind::Object, expected_view_note);
+                routes::save_plan(&self.store, &plan)?;
+                Ok(plan)
+            }
+        }
+    }
+
+    pub fn update_route_step(
+        &self,
+        project_id: &str,
+        step_id: &str,
+        status: RouteItemStatus,
+        reference_frame_id: Option<String>,
+        skip_reason: Option<String>,
+        notes: Option<String>,
+    ) -> Result<CaptureRoutePlan, String> {
+        let mut plan = self.get_or_init_route_plan(project_id, None, None)?;
+        routes::update_step(&mut plan, step_id, status, reference_frame_id, skip_reason, notes)?;
+        routes::save_plan(&self.store, &plan)?;
+        Ok(plan)
+    }
+
+    pub fn set_route_paused(&self, project_id: &str, paused: bool) -> Result<CaptureRoutePlan, String> {
+        let mut plan = self.get_or_init_route_plan(project_id, None, None)?;
+        plan.paused = paused;
+        routes::save_plan(&self.store, &plan)?;
+        Ok(plan)
+    }
+
+    pub fn get_next_viewpoint(&self, project_id: &str) -> Result<NextViewpointSuggestion, String> {
+        let plan = self.get_or_init_route_plan(project_id, None, None)?;
+        Ok(routes::select_next_viewpoint(&plan))
+    }
+
+    pub fn get_leave_area_checklist(&self, project_id: &str) -> Result<LeaveAreaChecklist, String> {
+        let plan = self.get_or_init_route_plan(project_id, None, None)?;
+        routes::build_leave_area_checklist(&self.store, &plan)
     }
 
     /// JSON command dispatcher matching the IPC contract invoked by
@@ -348,6 +504,115 @@ impl CaptureBackend {
                 to_val(serde_json::to_value(Resp {
                     freed_bytes: self.clear_thumbnail_cache()?,
                 }))
+            }
+            "capture_reset_guidance" => {
+                self.reset_guidance();
+                Ok(Value::Bool(true))
+            }
+            "capture_set_auto_capture" => {
+                #[derive(Deserialize)]
+                struct Req {
+                    enabled: bool,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                Ok(Value::Bool(self.set_auto_capture(req.enabled)))
+            }
+            "capture_guidance_pause" => {
+                self.guidance_pause();
+                Ok(Value::Bool(true))
+            }
+            "capture_analyze_preview_frame" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    width: usize,
+                    height: usize,
+                    luma: Vec<u8>,
+                    t_us: u64,
+                    #[serde(default)]
+                    flags: PreviewRuntimeFlags,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                to_val(serde_json::to_value(self.analyze_preview_frame(
+                    req.width,
+                    req.height,
+                    req.luma,
+                    req.t_us,
+                    &req.flags,
+                )?))
+            }
+            "capture_get_route_plan" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    project_id: String,
+                    #[serde(default)]
+                    scene_kind: Option<SceneKind>,
+                    #[serde(default)]
+                    expected_view_note: Option<String>,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                to_val(serde_json::to_value(self.get_or_init_route_plan(
+                    &req.project_id,
+                    req.scene_kind,
+                    req.expected_view_note,
+                )?))
+            }
+            "capture_update_route_step" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    project_id: String,
+                    step_id: String,
+                    status: RouteItemStatus,
+                    #[serde(default)]
+                    reference_frame_id: Option<String>,
+                    #[serde(default)]
+                    skip_reason: Option<String>,
+                    #[serde(default)]
+                    notes: Option<String>,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                to_val(serde_json::to_value(self.update_route_step(
+                    &req.project_id,
+                    &req.step_id,
+                    req.status,
+                    req.reference_frame_id,
+                    req.skip_reason,
+                    req.notes,
+                )?))
+            }
+            "capture_set_route_paused" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    project_id: String,
+                    paused: bool,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                to_val(serde_json::to_value(
+                    self.set_route_paused(&req.project_id, req.paused)?,
+                ))
+            }
+            "capture_get_next_viewpoint" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    project_id: String,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                to_val(serde_json::to_value(self.get_next_viewpoint(&req.project_id)?))
+            }
+            "capture_get_leave_area_checklist" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    project_id: String,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                to_val(serde_json::to_value(
+                    self.get_leave_area_checklist(&req.project_id)?,
+                ))
             }
             other => Err(format!("未知命令: {other}")),
         }

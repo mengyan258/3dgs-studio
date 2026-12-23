@@ -56,6 +56,14 @@ pnpm tauri dev
 pnpm dev
 ```
 
+### Capture 手机采集
+
+在 Android Capture 的「扫描」选择场景并开始拍摄。拍摄时可随时按手动快门。结束后点「完成」查看补拍建议并导出采集包。扫描页左上角与 Android 系统返回均回到当前项目详情。操作和 USB 联调见 [Capture 手机首版](docs/实现方案/CAP-离线采集与桌面训练/P2-离线手机首版.md)。
+
+### Capture 手机采集
+
+在 Android Capture 的「扫描」选择场景并开始拍摄。拍摄时可随时按手动快门。结束后点「完成」查看补拍建议并导出采集包。扫描页左上角与 Android 系统返回均回到当前项目详情。操作和 USB 联调见 [Capture 手机首版](docs/实现方案/CAP-离线采集与桌面训练/P2-离线手机首版.md)。
+
 ## 外部工具与 AI 环境
 
 外部可执行文件、可迁移 Python 运行时和权重统一放入 `apps/studio/src-tauri/tools/`，并按目标操作系统与 CPU 架构准备对应文件。

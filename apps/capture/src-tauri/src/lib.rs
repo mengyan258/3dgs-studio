@@ -3,8 +3,10 @@
 
 pub mod commands;
 pub mod exporter;
+pub mod guidance;
 pub mod lan;
 pub mod quality;
+pub mod routes;
 pub mod store;
 
 #[cfg(target_os = "android")]
