@@ -192,6 +192,176 @@ pub struct CaptureSessionInfo {
     pub imported_at: String,
 }
 
+/// Non-sensitive focal prior resolved from an imported capture package's
+/// archived `manifest.json` without reading external packages or original EXIF.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureFramePrior {
+    pub media_id: i64,
+    pub import_id: String,
+    pub project_id: String,
+    pub session_id: String,
+    pub frame_id: String,
+    pub focal_length_px: Option<f64>,
+    pub ref_width: u32,
+    pub ref_height: u32,
+    pub sha256: String,
+    pub source: String,
+    pub warning: Option<String>,
+}
+
+/// Looks up capture provenance & optional `focalLengthPx` priors for the given
+/// local `media_id`s directly from project-internal records (`capture_frames`,
+/// `capture_imports`, and archived `assets/captures/<importId>/manifest.json`).
+///
+/// Ordinary (non-capture) photos have no rows in `capture_frames` and are
+/// simply omitted from the returned map. Missing or unreadable archived
+/// manifests degrade cleanly to a warning entry without failing reconstruction.
+pub fn lookup_capture_priors_for_media(
+    project_dir: &Path,
+    conn: &Connection,
+    media_ids: &[i64],
+) -> std::collections::HashMap<i64, CaptureFramePrior> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut out: HashMap<i64, CaptureFramePrior> = HashMap::new();
+    if media_ids.is_empty() {
+        return out;
+    }
+    let id_set: HashSet<i64> = media_ids.iter().copied().collect();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT f.media_id, f.import_id, i.project_id, f.session_id, f.frame_id,
+                f.width, f.height, f.sha256
+         FROM capture_frames f
+         JOIN capture_imports i ON i.import_id = f.import_id
+         WHERE f.deleted_at IS NULL",
+    ) {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+
+    struct FrameRow {
+        media_id: i64,
+        import_id: String,
+        project_id: String,
+        session_id: String,
+        frame_id: String,
+        width: u32,
+        height: u32,
+        sha256: String,
+    }
+
+    let rows: Vec<FrameRow> = stmt
+        .query_map([], |r| {
+            Ok(FrameRow {
+                media_id: r.get(0)?,
+                import_id: r.get(1)?,
+                project_id: r.get(2)?,
+                session_id: r.get(3)?,
+                frame_id: r.get(4)?,
+                width: r.get::<_, i64>(5)?.max(0) as u32,
+                height: r.get::<_, i64>(6)?.max(0) as u32,
+                sha256: r.get(7)?,
+            })
+        })
+        .ok()
+        .map(|iter| {
+            iter.flatten()
+                .filter(|row| id_set.contains(&row.media_id))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut manifest_cache: HashMap<String, Result<capture_format::Manifest, String>> =
+        HashMap::new();
+
+    for row in rows {
+        let parsed = manifest_cache
+            .entry(row.import_id.clone())
+            .or_insert_with(|| {
+                if !is_internal_id(&row.import_id, "cap_") {
+                    return Err("归档导入 ID 无效".to_string());
+                }
+                let path = project_dir
+                    .join(CAPTURE_TARGET)
+                    .join(&row.import_id)
+                    .join("manifest.json");
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("无法读取归档 manifest.json（{}）: {e}", row.import_id))?;
+                let manifest: capture_format::Manifest = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("归档 manifest.json 解析失败（{}）: {e}", row.import_id))?;
+                if manifest.schema_version != capture_format::SCHEMA_VERSION {
+                    return Err(format!(
+                        "归档 manifest schemaVersion {} 不受支持",
+                        manifest.schema_version
+                    ));
+                }
+                Ok(manifest)
+            });
+
+        let (focal, source, warning) = match parsed {
+            Err(err) => (None, "capture_manifest_unreadable".to_string(), Some(err.clone())),
+            Ok(manifest) if manifest.project_id != row.project_id => (
+                None,
+                "capture_manifest_mismatch".to_string(),
+                Some(format!(
+                    "归档清单 projectId 与数据库记录不一致（{} != {}）",
+                    manifest.project_id, row.project_id
+                )),
+            ),
+            Ok(manifest) => {
+                let frame_opt = manifest
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == row.session_id)
+                    .and_then(|s| s.frames.iter().find(|f| f.frame_id == row.frame_id));
+                match frame_opt {
+                    None => (
+                        None,
+                        "capture_manifest_missing_frame".to_string(),
+                        Some(format!(
+                            "归档清单中未找到帧 {}/{}",
+                            row.session_id, row.frame_id
+                        )),
+                    ),
+                    Some(frame) => match frame.focal_length_px {
+                        Some(f) if f.is_finite() && f > 0.0 => (
+                            Some(f),
+                            "capture_manifest_focal_length_px".to_string(),
+                            None,
+                        ),
+                        Some(f) => (
+                            None,
+                            "capture_manifest_invalid_focal".to_string(),
+                            Some(format!("归档焦距值非法：{f}")),
+                        ),
+                        None => (None, "capture_manifest_missing_focal".to_string(), None),
+                    },
+                }
+            }
+        };
+
+        out.insert(
+            row.media_id,
+            CaptureFramePrior {
+                media_id: row.media_id,
+                import_id: row.import_id,
+                project_id: row.project_id,
+                session_id: row.session_id,
+                frame_id: row.frame_id,
+                focal_length_px: focal,
+                ref_width: row.width,
+                ref_height: row.height,
+                sha256: row.sha256,
+                source,
+                warning,
+            },
+        );
+    }
+
+    out
+}
+
 /// Live capture batches of a project, oldest first.
 pub fn capture_sessions_of(conn: &Connection) -> Result<Vec<CaptureSessionInfo>, String> {
     let mut stmt = conn
@@ -494,6 +664,9 @@ struct SourceFrame {
     height: u32,
     /// Project-relative, with `/` separators.
     file: String,
+    /// Optional non-sensitive focal length prior in pixels copied from manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focal_length_px: Option<f64>,
 }
 
 struct VerifyObserver<'a> {
@@ -1143,6 +1316,9 @@ fn source_record(
                                 width: image.width,
                                 height: image.height,
                                 file: format!("{IMAGE_TARGET}/{batch_id}/{}.jpg", frame.frame_id),
+                                focal_length_px: frame
+                                    .focal_length_px
+                                    .filter(|f| f.is_finite() && *f > 0.0),
                             }
                         })
                         .collect(),

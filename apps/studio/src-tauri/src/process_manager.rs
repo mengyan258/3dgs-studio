@@ -439,6 +439,7 @@ impl ProcessManager {
             camera_type: req.camera_type,
             matcher_type: req.matcher_type,
             use_gpu_colmap: Some(req.use_gpu_colmap),
+            use_capture_priors: Some(true),
             use_ba: None,
             max_frames: None,
             seed: None,

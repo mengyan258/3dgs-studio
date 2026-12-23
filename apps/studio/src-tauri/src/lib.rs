@@ -809,6 +809,35 @@ async fn get_geometry_registration_report(
         .await.map_err(|e| format!("读取注册状态任务异常: {e}"))?
 }
 
+#[tauri::command]
+async fn get_geometry_reshoot_plan(
+    project_dir: String,
+    run_id: String,
+) -> Result<reconstruction::reshoot::ReshootGuidanceReport, String> {
+    tokio::task::spawn_blocking(move || {
+        reconstruction::reshoot::load_reshoot_guidance_report(Path::new(&project_dir), &run_id)
+    })
+    .await
+    .map_err(|e| format!("生成补拍建议任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn compare_geometry_runs_cmd(
+    project_dir: String,
+    baseline_run_id: String,
+    candidate_run_id: String,
+) -> Result<reconstruction::reshoot::GeometryRunComparison, String> {
+    tokio::task::spawn_blocking(move || {
+        reconstruction::reshoot::compare_geometry_runs(
+            Path::new(&project_dir),
+            &baseline_run_id,
+            &candidate_run_id,
+        )
+    })
+    .await
+    .map_err(|e| format!("对比几何版本任务异常: {e}"))?
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProcessPlyResponse {
@@ -979,6 +1008,9 @@ pub fn run() {
                 app.path().app_local_data_dir().ok(),
                 app.path().resource_dir().ok(),
             );
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_zoom(1.0);
+            }
             if let Ok(mut guard) = setup_guard.lock() {
                 if let Some(ref mut g) = *guard {
                     g.start_listener(app.handle().clone());
@@ -1155,6 +1187,8 @@ pub fn run() {
             preview_geometry_alignment,
             save_geometry_alignment,
             get_geometry_registration_report,
+            get_geometry_reshoot_plan,
+            compare_geometry_runs_cmd,
             scene_commands::list_model_assets,
             scene_commands::import_model_asset,
             scene_commands::hide_model_asset,

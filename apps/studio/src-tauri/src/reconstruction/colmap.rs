@@ -17,7 +17,13 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use super::incremental::{prepare_incremental_run, IncrementalPlan};
+use super::priors::{
+    build_prior_plan, check_incremental_prior_compatibility, save_prior_plan,
+};
+use crate::project_store::capture::lookup_capture_priors_for_media;
+use crate::project_store::open_project_db;
 
+#[cfg(test)]
 fn share_camera_for_dimensions(mut dimensions: impl Iterator<Item = (u32, u32)>) -> bool {
     let Some(first) = dimensions.next() else {
         return false;
@@ -54,15 +60,18 @@ pub async fn execute_colmap_run(
 ) -> Result<Option<(String, PathBuf, GeometryQualityReport, ColmapSparseSnapshot)>, String> {
     let colmap = tool.executable.as_path();
     let use_gpu = req.use_gpu_colmap.unwrap_or(true);
+    let use_capture_priors = req.use_capture_priors.unwrap_or(true);
+    let camera_type = req.camera_type.as_deref().unwrap_or("perspective");
     let config_val = serde_json::json!({
         "engine": "colmap",
-        "cameraType": req.camera_type.as_deref().unwrap_or("perspective"),
+        "cameraType": camera_type,
         "matcherType": req.matcher_type.as_deref().unwrap_or("sequential"),
         "useGpuColmap": use_gpu,
         "effectiveUseGpuColmap": use_gpu,
+        "useCapturePriors": use_capture_priors,
         "colmapGpuCompatibility": gpu_decision,
         "selectedMediaIds": req.selected_media_ids,
-        "cameraSharing": "single_if_same_dimensions",
+        "cameraSharing": "capture_prior_groups_or_uniform_dimensions",
         "baseGeometryRunId": req.base_geometry_run_id,
     });
     let config_json = serde_json::to_string_pretty(&config_val).unwrap_or_default();
@@ -158,9 +167,79 @@ pub async fn execute_colmap_run(
         Some("fisheye") => "OPENCV_FISHEYE",
         _ => "OPENCV",
     };
-    let single_camera = incremental.is_none() &&
-        share_camera_for_dimensions(manifest.images.iter().map(|image| (image.width, image.height)));
-    if !single_camera && incremental.is_none() {
+
+    // CAP-P1-05: Resolve optional focal priors strictly from project-local
+    // capture provenance (`capture_frames` + archived `manifest.json`).
+    let media_ids: Vec<i64> = manifest.images.iter().map(|i| i.media_id).collect();
+    let capture_priors = open_project_db(project_dir)
+        .map(|conn| lookup_capture_priors_for_media(project_dir, &conn, &media_ids))
+        .unwrap_or_default();
+    let prior_plan = build_prior_plan(
+        &manifest,
+        &capture_priors,
+        camera_type,
+        use_capture_priors,
+        incremental.is_some(),
+    );
+    if let Err(err) = save_prior_plan(&run_dir, &prior_plan) {
+        write_run_log(&format!("[Studio] [{run_id}] 保存 prior-plan.json 警告：{err}"));
+    }
+    if let Some(base_id) = req.base_geometry_run_id.as_deref() {
+        if let Ok(base_run) = crate::project_store::get_recon_run(project_dir, base_id) {
+            let retained_ids: std::collections::HashSet<i64> = manifest
+                .images
+                .iter()
+                .filter(|img| !incremental.as_ref().is_some_and(|p| p.feature_names.contains(&img.dataset_file_name)))
+                .map(|img| img.media_id)
+                .collect();
+            if let Err(err) = check_incremental_prior_compatibility(
+                Path::new(&base_run.output_dir),
+                &prior_plan,
+                &retained_ids,
+            ) {
+                write_run_log(&format!("[Studio] [{run_id}] {err}"));
+                emit_stage_log(app, "colmap", format!("[Studio] [{run_id}] {err}"));
+                update_geometry_run_status(
+                    project_dir,
+                    &run_id,
+                    "failed",
+                    img_count,
+                    0,
+                    0,
+                    Some(&manifest.manifest_sha256),
+                    None,
+                    None,
+                );
+                return Err(err);
+            }
+        }
+    }
+    for warn in &prior_plan.warnings {
+        write_run_log(&format!("[Studio] [{run_id}] [Prior] {warn}"));
+        emit_stage_log(app, "colmap", format!("[Studio] [{run_id}] [Prior] {warn}"));
+    }
+    let prior_summary_msg = if prior_plan.applied_count > 0 || prior_plan.skipped_count > 0 {
+        format!(
+            "[Studio] [{run_id}] 焦距先验（{}）：应用 {} 张，跳过 {} 张，普通素材 {} 张，相机分组 {} 个。",
+            if prior_plan.enabled { "已开启" } else { "已关闭" },
+            prior_plan.applied_count,
+            prior_plan.skipped_count,
+            prior_plan.ordinary_count,
+            prior_plan.groups.len()
+        )
+    } else {
+        format!(
+            "[Studio] [{run_id}] 未检测到手机采集包焦距先验（普通素材 {} 张），沿用 COLMAP 默认内参估计。",
+            prior_plan.ordinary_count
+        )
+    };
+    write_run_log(&prior_summary_msg);
+    emit_stage_log(app, "colmap", prior_summary_msg);
+
+    let single_camera = incremental.is_none()
+        && prior_plan.groups.len() == 1
+        && prior_plan.groups[0].single_camera;
+    if !single_camera && incremental.is_none() && prior_plan.applied_count == 0 {
         emit_stage_log(
             app,
             "colmap",
@@ -168,10 +247,19 @@ pub async fn execute_colmap_run(
         );
     }
 
+    let extract_groups = if let Some(plan) = &incremental {
+        prior_plan.for_image_subset(&plan.feature_names)
+    } else {
+        prior_plan.groups.clone()
+    };
+
     emit_stage_log(
         app,
         "colmap",
-        format!("[Studio] [{run_id}] 1/3 特征提取 (需处理 {feature_count} / {img_count} 张图片, camera={camera_model})..."),
+        format!(
+            "[Studio] [{run_id}] 1/3 特征提取 (需处理 {feature_count} / {img_count} 张图片, camera={camera_model}, groups={})...",
+            extract_groups.len()
+        ),
     );
     emit_dual_progress(
         app,
@@ -187,45 +275,82 @@ pub async fn execute_colmap_run(
         0.0,
     );
 
-    let mut feat_args = vec![
-        "feature_extractor".to_string(),
-        "--database_path".to_string(),
-        db_path.to_string_lossy().to_string(),
-        "--image_path".to_string(),
-        images_dir.to_string_lossy().to_string(),
-        "--ImageReader.single_camera".to_string(),
-        if single_camera { "1" } else { "0" }.to_string(),
-        "--ImageReader.camera_model".to_string(),
-        camera_model.to_string(),
-    ];
-    if let Some(plan) = &incremental {
-        feat_args.extend(["--image_list_path".to_string(), plan.feature_list.to_string_lossy().to_string()]);
+    // Run `feature_extractor` per homogeneous camera/prior group so each group
+    // receives exact `single_camera` and `camera_params` without ever bleeding
+    // capture priors into ordinary or mixed-lens images.
+    let mut feature_result: Result<bool, String> = Ok(true);
+    let use_single_full_pass =
+        incremental.is_none() && extract_groups.len() == 1 && extract_groups[0].camera_params.is_none();
+    if feature_count > 0 {
+        let mut group_lists_to_clean: Vec<PathBuf> = Vec::new();
+        for (g_idx, group) in extract_groups.iter().enumerate() {
+            let mut feat_args = vec![
+                "feature_extractor".to_string(),
+                "--database_path".to_string(),
+                db_path.to_string_lossy().to_string(),
+                "--image_path".to_string(),
+                images_dir.to_string_lossy().to_string(),
+                "--ImageReader.single_camera".to_string(),
+                if group.single_camera { "1" } else { "0" }.to_string(),
+                "--ImageReader.camera_model".to_string(),
+                group.camera_model.clone(),
+            ];
+            if let Some(ref params_str) = group.camera_params {
+                feat_args.push("--ImageReader.camera_params".to_string());
+                feat_args.push(params_str.clone());
+                let g_msg = format!(
+                    "[Studio] [{run_id}] 相机组 {} ({} 张): {} single_camera={} params={}",
+                    group.group_id,
+                    group.image_names.len(),
+                    group.camera_model,
+                    if group.single_camera { 1 } else { 0 },
+                    params_str
+                );
+                write_run_log(&g_msg);
+                emit_stage_log(app, "colmap", g_msg);
+            }
+            if !use_single_full_pass {
+                let list_path = raw_dir.join(format!("feature-group-{g_idx}.txt"));
+                std::fs::write(&list_path, group.image_names.join("\n"))
+                    .map_err(|e| format!("保存相机组图像列表失败: {e}"))?;
+                feat_args.extend([
+                    "--image_list_path".to_string(),
+                    list_path.to_string_lossy().to_string(),
+                ]);
+                group_lists_to_clean.push(list_path);
+            }
+            if !use_gpu {
+                feat_args.push("--FeatureExtraction.use_gpu".to_string());
+                feat_args.push("0".to_string());
+            }
+            let feat_ctx = ColmapPhaseCtx {
+                project_id: project_id.clone(),
+                run_id: run_id.clone(),
+                phase: "feature_extraction".to_string(),
+                phase_label: "1/3 特征提取".to_string(),
+                total_images: feature_count,
+                start_time,
+                registered_count: registered_count.clone(),
+                log_file: colmap_log_file.clone(),
+            };
+            feature_result = run_step_command_with_colmap(
+                manager,
+                app,
+                "colmap",
+                colmap,
+                &feat_args,
+                cancel_rx,
+                Some(feat_ctx),
+            )
+            .await;
+            if !matches!(feature_result, Ok(true)) {
+                break;
+            }
+        }
+        for p in group_lists_to_clean {
+            let _ = std::fs::remove_file(p);
+        }
     }
-    if !use_gpu {
-        feat_args.push("--FeatureExtraction.use_gpu".to_string());
-        feat_args.push("0".to_string());
-    }
-    let feat_ctx = ColmapPhaseCtx {
-        project_id: project_id.clone(),
-        run_id: run_id.clone(),
-        phase: "feature_extraction".to_string(),
-        phase_label: "1/3 特征提取".to_string(),
-        total_images: feature_count,
-        start_time,
-        registered_count: registered_count.clone(),
-        log_file: colmap_log_file.clone(),
-    };
-
-    let feature_result = if feature_count == 0 { Ok(true) } else { run_step_command_with_colmap(
-        manager,
-        app,
-        "colmap",
-        colmap,
-        &feat_args,
-        cancel_rx,
-        Some(feat_ctx),
-    )
-    .await };
     match feature_result {
         Ok(true) => {}
         Ok(false) => {

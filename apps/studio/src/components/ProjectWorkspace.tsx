@@ -63,6 +63,7 @@ import { AssetReferenceImpact } from "../scene/types";
 import { HelpTip } from "./HelpTip";
 import { CaptureImportModal } from "./CaptureImportModal";
 import { LanReceiveModal } from "./LanReceiveModal";
+import { ReshootGuidancePanel } from "./ReshootGuidancePanel";
 import { LossChart } from "./LossChart";
 import { MaskWorkspace } from "./MaskWorkspace";
 import { VirtualizedMediaGrid } from "./VirtualizedMediaGrid";
@@ -216,6 +217,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [cameraType, setCameraType] = useState("perspective");
   const [matcherType, setMatcherType] = useState("sequential");
   const [useGpuColmap, setUseGpuColmap] = useState(true);
+  const [useCapturePriors, setUseCapturePriors] = useState(true);
   const [colmapMode, setColmapMode] = useState<"new" | "continue">("new");
   const [baseRunId, setBaseRunId] = useState("");
   const [startingGeometry, setStartingGeometry] = useState(false);
@@ -981,6 +983,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           cameraType,
           matcherType,
           useGpuColmap,
+          useCapturePriors,
         },
       });
     } catch (err) {
@@ -2007,6 +2010,14 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         {useGpuColmap && toolchain?.colmapGpu && !toolchain.colmapGpu.allowed && (
                           <small className="muted">{toolchain.colmapGpu.message}</small>
                         )}
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={useCapturePriors}
+                            onChange={(e) => setUseCapturePriors(e.target.checked)}
+                          />
+                          使用手机采集包焦距先验（仅对含 focalLengthPx 的采集帧生效）
+                        </label>
                         <button
                           className="primary-btn full-width"
                           disabled={
@@ -2342,6 +2353,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         <button className="mini-btn" onClick={() => { setGeoEngine("colmap"); setBaseRunId(inspectedRunId); setColmapMode("continue"); }}>基于此版本续建</button>
                       </div>
                     )}
+                    <ReshootGuidancePanel
+                      projectDir={project.summary.projectDir}
+                      completedRunIds={project.reconRuns
+                        .filter((r) => r.status === "completed")
+                        .map((r) => r.id)}
+                      activeRunId={inspectedRunId || project.activeGeometryRunId || null}
+                    />
                     {(() => {
                       const insp = project.reconRuns.find((r) => r.id === inspectedRunId);
                       if (!insp?.qualityJson) return null;

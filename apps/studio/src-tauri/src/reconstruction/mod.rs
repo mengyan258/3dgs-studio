@@ -6,6 +6,8 @@ pub mod ground_plane;
 pub mod vggt;
 pub mod registration;
 pub mod incremental;
+pub mod priors;
+pub mod reshoot;
 
 use crate::colmap_parser::{load_sparse_snapshot_from_dataset_dir, ColmapSparseSnapshot};
 use crate::env_detector::sha256_file;
@@ -32,6 +34,8 @@ pub struct GeometryRunRequest {
     pub camera_type: Option<String>,
     pub matcher_type: Option<String>,
     pub use_gpu_colmap: Option<bool>,
+    #[serde(default)]
+    pub use_capture_priors: Option<bool>,
     // VGGT options
     pub use_ba: Option<bool>,
     pub max_frames: Option<usize>,

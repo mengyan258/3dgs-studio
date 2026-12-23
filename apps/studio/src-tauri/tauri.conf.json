@@ -19,6 +19,7 @@
         "minHeight": 720,
         "resizable": true,
         "decorations": false,
+        "zoomHotkeysEnabled": false,
         "backgroundColor": "#0b0f17"
       }
     ],
