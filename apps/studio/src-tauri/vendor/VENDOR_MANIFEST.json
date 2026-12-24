@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-21",
+  "vendors": {
+    "brush": {
+      "path": "src-tauri/vendor/brush",
+      "forkRepo": "https://github.com/mengyan258/brush.git",
+      "forkTag": "v0.3.0-studio.1",
+      "forkCommit": "a9baa3f60507f8700abd74d1ec20e628a74694f5",
+      "forkSourceTree": "8cccb5242f3f539f166c171435c1fe0a8ff3b6ca",
+      "sourceTree": "42538c96d6a5aa58616e6a10796b12ea0fadb265",
+      "vendoring": "Embed native crates and omit browser training applications, assets and build entries from the fork snapshot",
+      "upstreamRepo": "https://github.com/ArthurBrussee/brush.git",
+      "upstreamReleaseTag": "v0.3.0",
+      "upstreamReleaseCommit": "3edecbb2fe79d3e2c87eeab85b15e0b1dd10d486",
+      "upstreamCommit": "d43bd1e6b232c4d85112bdf7ad1c317b3973915e",
+      "upstreamCommitDate": "2026-11-22 16:18:39 +0100",
+      "upstreamCommitSubject": "Bump Rust to 1.100, rerun, glam and CI actions (#566)",
+      "license": "Apache-2.0",
+      "localPatches": [
+        {
+          "path": "crates/brush-process/src/slot.rs, crates/brush-process/src/train_stream.rs",
+          "scope": "native-training",
+          "summary": "Publish completed steps and snapshots for host-controlled stops, checkpoints and final export"
+        },
+        {
+          "path": "crates/brush-serde/src/export.rs, crates/brush-process/src/train_stream.rs",
+          "scope": "native-export",
+          "summary": "Release stale tensors and separate GPU readback from CPU SH reordering and PLY encoding"
+        },
+        {
+          "path": "crates/brush-dataset/src/scene.rs, crates/brush-dataset/src/scene_loader.rs, crates/brush-loss/src/lib.rs, crates/brush-loss/tests/reference.rs, crates/brush-train/src/eval.rs, crates/brush-train/src/lod.rs, crates/brush-train/src/train.rs",
+          "scope": "masked-training",
+          "summary": "Normalize training and evaluation with alpha weights and isolate SSIM windows at mask boundaries"
+        },
+        {
+          "path": "crates/brush-process/src/train_stream.rs, crates/brush-train/src/train.rs",
+          "scope": "native-training",
+          "summary": "Continue the mean learning-rate schedule at start_iter when warm-starting from a PLY checkpoint; Adam and RNG state are not restored"
+        },
+        {
+          "path": "Cargo.toml, Cargo.lock",
+          "scope": "shared",
+          "summary": "Redirect tracel-ai/cubecl dependencies to vendored ../cubecl/crates/* and pin burn rev bb4d9ddd57e5c4905061d8fe3c25d84e9811613b for offline reproducibility"
+        },
+        {
+          "path": "crates/brush-rerun/Cargo.toml, crates/brush-rerun/build.rs, crates/brush-process/Cargo.toml",
+          "scope": "native-build",
+          "summary": "Gate rerun behind an explicit optional feature (default off) so native embeddings avoid re_protos/protoc-bin-vendored (Windows error 623) and unused rerun SDK overhead"
+        }
+      ]
+    },
+    "cubecl": {
+      "path": "src-tauri/vendor/cubecl",
+      "upstreamRepo": "https://github.com/tracel-ai/cubecl.git",
+      "upstreamCommit": "303a491e6901907e5310fb84fb67b42d287630fd",
+      "upstreamCommitDate": "2026-11-19 23:52:47 +0100",
+      "upstreamCommitSubject": "Metal: only available on a GPU with Metal 3",
+      "license": "MIT OR Apache-2.0",
+      "localPatches": [
+        {
+          "path": "crates/cubecl-runtime/src/tune/tuner.rs",
+          "scope": "wasm-and-defensive",
+          "summary": "Fallback to candidate 0 when all autotune candidates are unmeasured instead of panicking"
+        },
+        {
+          "path": "crates/cubecl-wgpu/src/compute/timings.rs",
+          "scope": "wasm-and-defensive",
+          "summary": "Treat equal start/end quantized timestamps (raw_end == raw_start) as 1ns span"
+        }
+      ]
+    }
+  }
+}

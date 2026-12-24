@@ -1,6 +1,8 @@
 name: Release
 
 on:
+  # Desktop releases only. Mobile apps ship from their own workflow with their own tag prefix,
+  # so they can never overwrite the desktop updater manifest.
   push:
     tags:
       - "v*"
@@ -50,13 +52,14 @@ jobs:
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const read = (file) => readFileSync(file, 'utf8');
-          const version = JSON.parse(read('src-tauri/tauri.conf.json')).version;
-          const cargoVersion = read('src-tauri/Cargo.toml').match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          const studio = 'apps/studio';
+          const version = JSON.parse(read(`${studio}/src-tauri/tauri.conf.json`)).version;
+          const cargoVersion = read(`${studio}/src-tauri/Cargo.toml`).match(/^version\s*=\s*"([^"]+)"/m)?.[1];
           if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
             throw new Error('A stable major.minor.patch application version is required');
           }
-          if (JSON.parse(read('package.json')).version !== version || cargoVersion !== version) {
-            throw new Error('Tauri, package.json and Cargo package versions must match');
+          if (JSON.parse(read(`${studio}/package.json`)).version !== version || cargoVersion !== version) {
+            throw new Error('Tauri, apps/studio/package.json and Cargo package versions must match');
           }
           if (process.env.EXPECTED_TAG && process.env.EXPECTED_TAG !== `v${version}`) {
             throw new Error(`Expected the release tag to be v${version}`);
@@ -112,12 +115,12 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: apps/studio/src-tauri -> target
           key: tests-${{ matrix.os }}
           cache-on-failure: true
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked -p nerfstudio-3dgs-studio -p brush-engine --lib
+        run: cargo test --manifest-path apps/studio/src-tauri/Cargo.toml --locked -p nerfstudio-3dgs-studio -p brush-engine --lib
 
   desktop-build:
     name: Build (${{ matrix.name }})
@@ -135,33 +138,33 @@ jobs:
             bundles: deb,appimage
             artifact-name: linux-x86_64
             artifact-path: |
-              src-tauri/target/release/bundle/deb/*.deb
-              src-tauri/target/release/bundle/deb/*.deb.sig
-              src-tauri/target/release/bundle/appimage/*.AppImage
-              src-tauri/target/release/bundle/appimage/*.AppImage.sig
+              apps/studio/src-tauri/target/release/bundle/deb/*.deb
+              apps/studio/src-tauri/target/release/bundle/deb/*.deb.sig
+              apps/studio/src-tauri/target/release/bundle/appimage/*.AppImage
+              apps/studio/src-tauri/target/release/bundle/appimage/*.AppImage.sig
           - name: Windows x64
             os: windows-latest
             bundles: nsis
             artifact-name: windows-x86_64
             artifact-path: |
-              src-tauri/target/release/bundle/nsis/*.exe
-              src-tauri/target/release/bundle/nsis/*.exe.sig
+              apps/studio/src-tauri/target/release/bundle/nsis/*.exe
+              apps/studio/src-tauri/target/release/bundle/nsis/*.exe.sig
           - name: macOS x64
             os: macos-15-intel
             bundles: app,dmg
             artifact-name: darwin-x86_64
             artifact-path: |
-              src-tauri/target/release/bundle/dmg/*.dmg
-              src-tauri/target/release/bundle/macos/*.app.tar.gz
-              src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+              apps/studio/src-tauri/target/release/bundle/dmg/*.dmg
+              apps/studio/src-tauri/target/release/bundle/macos/*.app.tar.gz
+              apps/studio/src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
           - name: macOS Apple Silicon
             os: macos-15
             bundles: app,dmg
             artifact-name: darwin-aarch64
             artifact-path: |
-              src-tauri/target/release/bundle/dmg/*.dmg
-              src-tauri/target/release/bundle/macos/*.app.tar.gz
-              src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+              apps/studio/src-tauri/target/release/bundle/dmg/*.dmg
+              apps/studio/src-tauri/target/release/bundle/macos/*.app.tar.gz
+              apps/studio/src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -205,7 +208,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: apps/studio/src-tauri -> target
           key: bundle-${{ matrix.os }}
           cache-on-failure: true
 
@@ -235,7 +238,11 @@ jobs:
           fi
           config=$(node -p 'JSON.stringify({ bundle: { createUpdaterArtifacts: true }, plugins: { updater: { pubkey: process.env.TAURI_UPDATER_PUBLIC_KEY.trim() } } })')
           printf '%s\n' "$config" > "$RUNNER_TEMP/studio-release-config.json"
-          pnpm tauri build --bundles "$BUNDLES" --config "$RUNNER_TEMP/studio-release-config.json"
+          configs=(--config "$RUNNER_TEMP/studio-release-config.json")
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            configs+=(--config src-tauri/tauri.windows-release.conf.json)
+          fi
+          pnpm tauri build --bundles "$BUNDLES" "${configs[@]}"
 
       - name: Upload bundle
         uses: actions/upload-artifact@v7
@@ -276,7 +283,7 @@ jobs:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          version=$(jq -er '.version' apps/studio/src-tauri/tauri.conf.json)
           printf '%s' "$TAURI_UPDATER_PUBLIC_KEY" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/studio-update.pub"
           mkdir release-assets
           manifest=$(jq -n --arg version "$version" '{version: $version, platforms: {}}')

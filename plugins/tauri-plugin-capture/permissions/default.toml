@@ -1,0 +1,4 @@
+[default]
+description = "Default permissions for the 3DGS Capture native camera plugin"
+# Only the Rust host may call native commands. No direct WebView access.
+permissions = []
