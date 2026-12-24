@@ -1,6 +1,6 @@
 [package]
 name = "nerfstudio-3dgs-studio"
-version = "0.2.1"
+version = "0.3.0"
 description = "Tauri 2 Desktop Studio for Brush 3D Gaussian Splatting"
 authors = ["3DGS Studio"]
 license = "MIT"
