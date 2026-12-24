@@ -281,9 +281,9 @@ impl CaptureBackend {
         }
     }
 
-    pub fn guidance_manual_shutter(&self) {
+    pub fn guidance_shutter_started(&self) {
         if let Ok(mut g) = self.guidance.lock() {
-            g.on_manual_shutter();
+            g.on_shutter_started();
         }
     }
 
@@ -316,8 +316,11 @@ impl CaptureBackend {
         if let Ok(gf) = GrayFrame::new(120, 120, luma, t_us) {
             let quality = self.guidance.lock().ok().and_then(|mut g| {
                 if g.session_id.as_deref() != Some(session_id) { return None; }
-                let quality = g.keyframe_quality(&gf);
-                g.on_capture_committed(frame_id.to_string(), gf);
+                let reference = g.take_shutter_sample(t_us).unwrap_or(gf);
+                let quality = g.keyframe_quality(&reference);
+                // Preserve the exact sampled pixels when available. Thumbnail filtering can
+                // otherwise make matching the same image fail on fine texture.
+                g.on_capture_committed(frame_id.to_string(), reference);
                 Some(quality)
             });
             if let Some(quality) = quality {
@@ -595,18 +598,6 @@ impl CaptureBackend {
                 self.reset_guidance(req.session_id);
                 Ok(Value::Bool(true))
             }
-            "capture_set_auto_capture" => {
-                #[derive(Deserialize)]
-                struct Req {
-                    enabled: bool,
-                }
-                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-                Ok(Value::Bool(self.set_auto_capture(req.enabled)))
-            }
-            "capture_guidance_pause" => {
-                self.guidance_pause();
-                Ok(Value::Bool(true))
-            }
             "capture_analyze_preview_frame" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -636,13 +627,31 @@ impl CaptureBackend {
                     scene_kind: Option<SceneKind>,
                     #[serde(default)]
                     expected_view_note: Option<String>,
+                    #[serde(default)]
+                    template: bool,
                 }
                 let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                if req.template {
+                    let kind = req.scene_kind.ok_or("请选择路线场景")?;
+                    let plan = routes::build_route_template(&req.project_id, kind, req.expected_view_note);
+                    routes::save_plan(&self.store, &plan)?;
+                    return to_val(serde_json::to_value(plan));
+                }
                 to_val(serde_json::to_value(self.get_or_init_route_plan(
                     &req.project_id,
                     req.scene_kind,
                     req.expected_view_note,
                 )?))
+            }
+            "capture_add_free_step" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req { project_id: String, label: String }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                let mut plan = self.get_or_init_route_plan(&req.project_id, None, None)?;
+                routes::add_free_step(&mut plan, &req.label)?;
+                routes::save_plan(&self.store, &plan)?;
+                Ok(Value::Null)
             }
             "capture_update_route_step" => {
                 #[derive(Deserialize)]

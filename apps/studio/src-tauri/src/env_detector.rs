@@ -80,6 +80,8 @@ pub struct AiEnvReport {
     pub sam2_checkpoint_path: Option<String>,
     pub sam2_checkpoint_exists: bool,
     pub vggt_ready: bool,
+    #[serde(default)]
+    pub mast3r_ready: bool,
     pub sam2_ready: bool,
     pub recommended_max_frames: usize,
     pub diagnostics: Vec<String>,
@@ -655,6 +657,20 @@ fn resolve_bundled_checkpoint(cache_dir: &Path, candidates: &[&str]) -> Option<S
     None
 }
 
+/// A separately provisioned, local-only research model. Do not download its
+/// sources, submodules or checkpoint when scanning the standard AI pack.
+pub fn mast3r_assets(cache: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let repo = resolve_tools_search_dirs().into_iter()
+        .map(|dir| dir.join("mast3r"))
+        .find(|dir| dir.join("mast3r/model.py").is_file()
+            && dir.join("dust3r/dust3r/model.py").is_file())?;
+    let model = cache.join("checkpoints/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth");
+    let digest = std::fs::read_to_string(model.with_extension("pth.sha256")).ok()?;
+    let hash = digest.split_whitespace().next()?;
+    (model.is_file() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| (repo, model, hash.to_ascii_lowercase()))
+}
+
 pub fn probe_ai_environment() -> AiEnvReport {
     let cfg = load_tools_config();
     let cache_dir = resolve_ai_cache_dir(&cfg);
@@ -718,6 +734,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
             sam2_checkpoint_path: bundled_sam2_ckpt,
             sam2_checkpoint_exists: false,
             vggt_ready: false,
+            mast3r_ready: false,
             sam2_ready: false,
             diagnostics,
         };
@@ -830,6 +847,13 @@ pub fn probe_ai_environment() -> AiEnvReport {
     }
 
     let vggt_ready = cfg!(windows) && cuda_available && vggt_available && pycolmap_version.is_some();
+    let mast3r_ready = cuda_available && mast3r_assets(&cache_dir).is_some_and(|(repo, _, _)| {
+        resolve_python_script("mast3r_adapter.py")
+            .and_then(|s| run_python_probe_json(&py_path, &s, &[
+                "--repo".into(), repo.to_string_lossy().into_owned(),
+            ]))
+            .is_some_and(|v| v["ready"] == true)
+    });
     let sam2_ready = cuda_available && sam2_available;
 
     AiEnvReport {
@@ -859,6 +883,7 @@ pub fn probe_ai_environment() -> AiEnvReport {
         sam2_checkpoint_path,
         sam2_checkpoint_exists,
         vggt_ready,
+        mast3r_ready,
         sam2_ready,
         diagnostics,
     }

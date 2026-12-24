@@ -12,6 +12,7 @@ export interface AlignmentDraft {
   basis: AlignmentBasis;
   manualEulerDeg: [number, number, number];
   pivot: [number, number, number];
+  gravityUp: [number, number, number] | null;
   planeNormal: [number, number, number] | null;
   planeFlip: boolean;
   selectedGroundId: string | null;
@@ -109,6 +110,8 @@ export const GeometryAlignmentPanel: React.FC<Props> = ({
       ? state?.cameraUpCandidate
       : draft.basis === "trajectory_plane"
       ? state?.trajectoryPlaneCandidate
+      : draft.basis === "explicit_gravity"
+      ? state?.gravityCandidate
       : null;
 
   return (
@@ -236,6 +239,29 @@ export const GeometryAlignmentPanel: React.FC<Props> = ({
                 );
               })}
             </div>
+
+            {state.gravityCandidate && (
+              state.gravityCandidate.available ? (
+                <button
+                  className={`mini-btn ${draft.basis === "explicit_gravity" ? "active-pill" : ""}`}
+                  aria-pressed={draft.basis === "explicit_gravity"}
+                  disabled={saving}
+                  title={state.gravityCandidate.note}
+                  onClick={() => {
+                    if (pickingPlane) onTogglePickPlane();
+                    onChangeDraft({
+                      basis: "explicit_gravity",
+                      gravityUp: state.gravityCandidate!.estimatedUp,
+                      manualEulerDeg: [0, 0, 0],
+                      showOriginal: false,
+                      selectedGroundId: null,
+                    });
+                  }}
+                >
+                  <Compass size={12} /> 按手机重力摆正
+                </button>
+              ) : <small style={{ color: "#94a3b8" }}>{state.gravityCandidate.note}</small>
+            )}
 
             {/* 3-point ground plane picking (GA-P1-02) */}
             <div

@@ -1,12 +1,15 @@
 import { useEffect, useState, type RefObject } from "react";
-import { ArrowLeft, ArrowRight, ChevronRight, Ellipsis, Pause, Play } from "lucide-react";
+import { ArrowLeft, ChevronRight, Ellipsis, Pause, Play } from "lucide-react";
 import type { CaptureRoutePlan, LiveGuidance, NextViewpointSuggestion, SceneKind } from "../types";
 import { ScenePreview } from "./ScenePreview";
+import { SpatialCoverage } from "./SpatialCoverage";
+import { DepthOverlay } from "./DepthOverlay";
 
 export const scenes = {
   object: { title: "物体", name: "环绕物体", note: "围着主体走一圈，再从高处和低处补拍", start: "让主体完整入镜，留一点背景", move: "围绕主体侧移，保持主体入镜" },
-  indoor: { title: "空间", name: "室内空间", note: "从入口沿墙移动，穿门时保留两侧画面", start: "对准门框和房间里的固定物", move: "沿墙侧移，保留上一张的墙角" },
-  large_scene: { title: "建筑", name: "建筑外景", note: "沿外墙横移，在转角处同时拍到两面墙", start: "让建筑轮廓和地面同时入镜", move: "沿立面横移，保留相邻窗框" },
+  indoor: { title: "空间", name: "室内空间", note: "从任意位置开始，绕过家具，换个角度拍到背面", start: "让近处家具和远处墙角同时入镜", move: "缓慢侧移，保留上一张画面里的细节" },
+  large_scene: { title: "室外", name: "室外空间", note: "选定近景和远景，沿途换角度补拍遮挡处", start: "让近处地标和远处建筑同时入镜", move: "侧移到另一侧，保持同一地标入镜" },
+  free: { title: "自由", name: "自由拍摄", note: "自己决定路线，自动保留清晰的新视角", start: "对准有纹理的区域，稳住手机", move: "缓慢移动，保留共同细节" },
   corridor: { title: "路线", name: "连续路线", note: "沿途斜向拍摄，转弯时保留同一处路标", start: "斜向取景，带上近处的路标", move: "向前错步移动，保留侧面参照" },
 };
 
@@ -63,6 +66,7 @@ interface CameraProps {
   onBack: () => void;
   onFinish: () => void;
   onAdvance: () => void;
+  onResetReference: () => void;
   onToggleScan: () => void;
 }
 
@@ -73,11 +77,28 @@ function instruction(p: CameraProps) {
   if (!p.ready) return "正在连接相机…";
   if (p.phase === "paused") return "扫描已暂停";
   if (p.phase === "ready") return scene.start;
-  if (p.advice?.kind === "moveForParallax") return "缓慢侧移，寻找新视角";
+  if (p.advice?.kind === "moveForParallax") {
+    const local = p.advice.localView;
+    if (local?.state === "lost") return "定位暂时中断，回到上一处清晰参照";
+    if (local?.suggestion) return local.suggestion;
+    if (local) return "保持镜头朝向，侧移一小步后停稳";
+    const { coverage, pitchDeg } = p.advice;
+    const perimeter = p.step?.stepId === "in_perimeter" || p.step?.stepId === "ls_facade";
+    if (perimeter && coverage?.length === 5 && pitchDeg != null && Math.abs(pitchDeg) <= 15
+        && coverage[2].toString(2).replace(/0/g, "").length >= 6) {
+      if (!(coverage[0] | coverage[1])) return "继续侧移，稍微抬起镜头拍到上沿";
+      if (!(coverage[3] | coverage[4])) return "继续侧移，稍微压低镜头拍到墙脚";
+    }
+    return scene.move;
+  }
+  if (p.advice?.kind === "needFirstFrame") {
+    if (p.advice.localView && !p.advice.autoTriggerShutter) return "稳住手机，拍下近景和远景";
+    return p.advice.headline;
+  }
   if (p.advice?.kind === "recoverOverlap") return "退回一点，找回上一视角";
   if (p.advice?.kind === "stabilize") return p.advice.headline;
   if (p.advice?.kind === "blocked" && !p.shutterBusy) return p.advice.headline;
-  if (p.advice?.kind === "readyForCapture") return "保持重叠，缓慢移动";
+  if (p.advice?.kind === "readyForCapture") return p.advice.autoTriggerShutter ? "正在保存新视角" : "保持当前视角，稍停片刻";
   if (!p.count && p.pendingCount > 0) return "首张正在校验";
   if (p.step?.stepId) return cues[p.step.stepId] ?? p.step.actionHint;
   return p.count ? scene.move : scene.start;
@@ -108,9 +129,35 @@ function ScanFeatures({ advice, ar }: { advice: LiveGuidance; ar: boolean }) {
   </svg>;
 }
 
+const bands = ["仰拍", "斜上", "平视", "斜下", "俯拍"];
+
+function DirectionPanel({ advice, compact }: { advice: LiveGuidance; compact: boolean }) {
+  const { pitchDeg: pitch, rollDeg: roll, headingDeg: heading, coverage } = advice;
+  if (pitch == null) return null;
+  const band = pitch > 45 ? 0 : pitch > 15 ? 1 : pitch >= -15 ? 2 : pitch >= -45 ? 3 : 4;
+  const sector = heading == null ? -1 : Math.round(heading / 15) % 24;
+  return <aside className="scan-directions" aria-label="手机姿态与已保存朝向">
+    <div className="scan-angle">
+      {roll != null && <i style={{ transform: `rotate(${roll}deg)` }} data-level={Math.abs(roll) < 3}/>}
+      {bands[band]} {Math.round(pitch)}°
+    </div>
+    {!compact && sector >= 0 && coverage?.length === 5 && <>
+      <small>已拍朝向 · 每格 15°</small>
+      {bands.map((label, row) => <div key={label} className="scan-band" data-active={row === band}>
+        {label}
+        <span>{Array.from({ length: 24 }, (_, i) => <i key={i}
+          data-state={row === band && sector === i ? "current" : (coverage[row] & (1 << i)) ? "saved" : "empty"}/>)}</span>
+      </div>)}
+    </>}
+  </aside>;
+}
+
 export function ScanCamera(p: CameraProps) {
   const [menu, setMenu] = useState(false);
-  const [showFeatures, setShowFeatures] = useState(true);
+  const [showFeatures, setShowFeatures] = useState<boolean | null>(null);
+  const [aiming, setAiming] = useState(false);
+  const features = showFeatures ?? (!p.ar && p.scene !== "free");
+  useEffect(() => { if (!p.ar || p.phase !== "scanning") setAiming(false); }, [p.ar, p.phase]);
   const [seconds, setSeconds] = useState(0);
   const [savedPulse, setSavedPulse] = useState(false);
   const blocked = p.busy || p.shutterBusy;
@@ -121,11 +168,16 @@ export function ScanCamera(p: CameraProps) {
   const warning = Boolean(p.notice || p.storageBlocked || p.storageLow || p.advice?.kind === "recoverOverlap");
   const tracking = scanning && p.ready && !p.storageBlocked && !menu;
   const advice = p.advice;
-  const move = tracking && advice?.kind === "moveForParallax";
-  const aligned = tracking && savedPulse;
-  const flow = advice?.horizontalFlowPx ?? 0;
-  const side = flow > 0.75 ? -1 : 1;
-  const gap = Math.max(50, 100 - Math.abs(flow) * 6);
+  const space = !p.ar && (p.scene === "indoor" || p.scene === "large_scene");
+  const spatial = space && features && tracking && !!advice?.localView;
+  const locks = advice?.captureLocks;
+  const lockedItems = locks && [
+    locks.ae && "曝光", locks.awb && "白平衡", locks.focus && "对焦",
+  ].filter(Boolean).join("、");
+  const target = p.scene === "object" || (aiming && p.ar);
+  const stepHint = p.step?.stepId && (p.step.stepId === "in_doorway_link"
+    ? !p.canAdvance ? "先从房间内拍清门框和附近家具" : "穿门时保留两侧，进入后回拍门框"
+    : cues[p.step.stepId] ?? p.step.actionHint);
   const time = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
 
   useEffect(() => {
@@ -148,21 +200,22 @@ export function ScanCamera(p: CameraProps) {
       {p.simulator && <ScenePreview scene={p.scene}/>}
     </div>
     <div className="scan-shade" aria-hidden="true"/>
-    {tracking && showFeatures && advice && <ScanFeatures advice={advice} ar={p.ar}/>}
-    {!menu && p.ready && p.phase !== "paused" && (
-      <div className={`scan-target${aligned ? " aligned" : ""}`} aria-hidden="true">
-        {move && <>
-          <i className="scan-path" style={{ width: gap, [side < 0 ? "right" : "left"]: "50%" }}/>
-          <i className="scan-destination" style={{ marginLeft: side * gap }}/>
-        </>}
-        <i className="scan-center">{move && <ArrowRight size={17} style={{ transform: side < 0 ? "rotate(180deg)" : undefined }}/>}</i>
+    {space && <DepthOverlay sweep={spatial ? advice.localView?.sweep : undefined} aspect={advice?.featureAspect}/>}
+    {space && tracking && features && advice?.localAvailable === false &&
+      <aside className="scan-local-map">仅图像引导 · 无定位</aside>}
+    {spatial && <SpatialCoverage view={advice.localView!} aspect={advice.featureAspect}/>}
+    {tracking && features && advice && !spatial && <ScanFeatures advice={advice} ar={p.ar}/>}
+    {tracking && advice && !aiming && <DirectionPanel advice={advice} compact={spatial || p.scene === "free" || (p.ar && p.scene === "object")}/>}
+    {!menu && p.ready && p.phase !== "paused" && target && (
+      <div className={`scan-target${savedPulse ? " aligned" : ""}`} aria-hidden="true">
+        <i className="scan-center"/>
       </div>
     )}
     <header className="scan-top">
       <button className="scan-icon" aria-label="返回项目" disabled={blocked} onClick={p.onBack}>
         <ArrowLeft size={21}/>
       </button>
-      <span className="scan-status">
+      <span className="scan-status" data-saved={savedPulse}>
         {scanning && <i/>}
         {p.phase === "ready" ? scenes[p.scene].name : `${time} · 已保存 ${p.count} 张`}
         {p.pendingCount > 0 && <small>校验中 {p.pendingCount}</small>}
@@ -173,12 +226,22 @@ export function ScanCamera(p: CameraProps) {
       </button>
     </header>
     <footer className="scan-bottom">
-      <div className="scan-cue" data-warning={warning} role="status">{instruction(p)}</div>
+      {tracking && advice && stepHint && !aiming && !p.notice && <div className="scan-step">{stepHint}</div>}
+      <div className="scan-cue" data-warning={warning} role="status">
+        {aiming && p.ar ? "用中心圆圈瞄准门框或固定转角" : instruction(p)}
+      </div>
       <div className="scan-actions">
+        {aiming && p.ar ? <div className="scan-primary">
+          <button className="scan-pill" onClick={() => setAiming(false)}>取消</button>
+          <button className="scan-pill scan-main-action" disabled={!p.ready || blocked} onClick={() => {
+            setAiming(false);
+            p.onMarkLink?.();
+          }}>标记此处</button>
+        </div> : <>
         {steps.length > 0 && <button className="scan-route"
           aria-label={p.canAdvance ? "本段完成，进入下一段" : `采集路线，已标记 ${done.length} 段，共 ${steps.length} 段`}
           onClick={() => p.canAdvance && !blocked ? p.onAdvance() : setMenu(true)}>
-          {steps.map((s, index) => <i key={s.stepId} data-state={done.includes(s) ? "done" : index === current ? "current" : "pending"}/>)}
+          {steps.length > 8 ? <span>{done.length} / {steps.length}</span> : steps.map((s, index) => <i key={s.stepId} data-state={done.includes(s) ? "done" : index === current ? "current" : "pending"}/>)}
           {p.canAdvance && current >= 0 && <ChevronRight size={14}/>}
         </button>}
         <div className="scan-primary">
@@ -189,6 +252,7 @@ export function ScanCamera(p: CameraProps) {
             {scanning ? "暂停" : p.phase === "paused" ? "继续" : "开始扫描"}
           </button>
         </div>
+        </>}
       </div>
     </footer>
     {menu && <>
@@ -199,11 +263,23 @@ export function ScanCamera(p: CameraProps) {
           setMenu(false);
           p.onAdvance();
         }}>本段完成，进入下一段 <ChevronRight size={16}/></button>}
-        <button aria-pressed={showFeatures} onClick={() => setShowFeatures((on) => !on)}>
-          特征点 <span>{showFeatures ? "开" : "关"}</span>
+        <button aria-pressed={features} onClick={() => setShowFeatures(!features)}>
+          {space ? "空间覆盖与轨迹" : "图像特征点"} <span>{features ? "开" : "关"}</span>
         </button>
-        {p.onToggleLock && <button disabled={!p.ready || blocked} onClick={p.onToggleLock}>{p.locked ? "解锁曝光和白平衡" : "锁定曝光和白平衡"}</button>}
-        {p.onMarkLink && <button disabled={!p.ready || blocked || (!p.ar && !p.count)} onClick={p.onMarkLink}>
+        {space && features && <small>白点为单视角，黄点为两个角度，绿点为至少三个角度，红圈提示可能的遮挡边缘。空白处仍需检查。轨迹仅供参考，暂停后重新定位。</small>}
+        {p.count > 0 && <button disabled={blocked || p.pendingCount > 0} onClick={() => {
+          setMenu(false);
+          p.onResetReference();
+        }}>重新建立参照</button>}
+        {p.onToggleLock && p.locked && lockedItems && <small>
+          已锁定{lockedItems}{locks?.fast && " · 快门目标 ≤ 1/125 秒"}
+        </small>}
+        {p.onToggleLock && <button disabled={!p.ready || blocked} onClick={p.onToggleLock}>{p.locked ? "恢复自动相机参数" : "锁定相机参数"}</button>}
+        {p.onMarkLink && <button disabled={!p.ready || blocked || (!p.ar && !p.count) || (p.ar && !scanning)} onClick={() => {
+          setMenu(false);
+          if (p.ar) setAiming(true);
+          else p.onMarkLink?.();
+        }}>
           {p.ar ? `标记空间锚点${p.linkAnchorCount ? `（${p.linkAnchorCount}）` : ""}` : p.hasPinnedLink ? "更新连接点" : "标记连接点"}
         </button>}
         {p.onToggleGhost && <button disabled={!p.ready || !p.count} aria-pressed={p.ghostEnabled} onClick={p.onToggleGhost}>参考残影 <span>{p.ghostEnabled ? "开" : "关"}</span></button>}

@@ -107,6 +107,7 @@ export const ColmapViewport: React.FC<Props> = ({
     basis: "identity",
     manualEulerDeg: [0, 0, 0],
     pivot: [0, 0, 0],
+    gravityUp: null,
     planeNormal: null,
     planeFlip: false,
     selectedGroundId: null,
@@ -177,6 +178,11 @@ export const ColmapViewport: React.FC<Props> = ({
         basis: st.activeRecord.basis,
         manualEulerDeg: [...st.activeRecord.manualEulerDeg] as [number, number, number],
         pivot: [...st.activeRecord.pivot] as [number, number, number],
+        // The saved auto-rotation maps the measured up vector to [0,-1,0].
+        // Recover it even if the original acquisition batch has been removed.
+        gravityUp: st.activeRecord.basis === "explicit_gravity"
+          ? st.activeRecord.autoRotation[1].map(v => -v) as Vec3
+          : null,
         planeNormal: null,
         planeFlip: false,
         selectedGroundId: null,
@@ -188,6 +194,7 @@ export const ColmapViewport: React.FC<Props> = ({
       basis: "identity",
       manualEulerDeg: [0, 0, 0],
       pivot: [...st.defaultPivot] as [number, number, number],
+      gravityUp: null,
       planeNormal: null,
       planeFlip: false,
       selectedGroundId: null,
@@ -239,6 +246,8 @@ export const ColmapViewport: React.FC<Props> = ({
     if (!alignState) return false;
     const baseline = draftFromState(alignState);
     if (baseline.basis !== alignDraft.basis) return true;
+    if (alignDraft.basis === "explicit_gravity" && baseline.gravityUp && alignDraft.gravityUp
+        && !isSameEuler(baseline.gravityUp, alignDraft.gravityUp)) return true;
     if (!isSameEuler(baseline.manualEulerDeg, alignDraft.manualEulerDeg)) return true;
     return false;
   }, [alignState, alignDraft, draftFromState]);
@@ -341,11 +350,14 @@ export const ColmapViewport: React.FC<Props> = ({
     if (!alignState) return IDENTITY_MAT3;
     if (alignDraft.basis === "camera_up") return alignState.cameraUpCandidate.autoRotation;
     if (alignDraft.basis === "trajectory_plane") return alignState.trajectoryPlaneCandidate.autoRotation;
+    if (alignDraft.basis === "explicit_gravity" && alignDraft.gravityUp) {
+      return rotationFromTo(alignDraft.gravityUp, [0, -1, 0]) ?? IDENTITY_MAT3;
+    }
     if (alignDraft.basis === "manual_plane" && alignDraft.planeNormal) {
       return rotationFromTo(alignDraft.planeNormal, [0, -1, 0]) ?? IDENTITY_MAT3;
     }
     return IDENTITY_MAT3;
-  }, [alignState, alignDraft.basis, alignDraft.planeNormal]);
+  }, [alignState, alignDraft.basis, alignDraft.planeNormal, alignDraft.gravityUp]);
 
   const handleChangeDraft = useCallback((patch: Partial<AlignmentDraft>) => {
     setAlignSavedBanner(null);
@@ -366,7 +378,7 @@ export const ColmapViewport: React.FC<Props> = ({
           basis: alignDraft.basis as AlignmentBasis,
           manualEulerDeg: alignDraft.manualEulerDeg,
           pivot: alignDraft.pivot,
-          gravityUp: null,
+          gravityUp: alignDraft.basis === "explicit_gravity" ? alignDraft.gravityUp : null,
           planeNormal: alignDraft.basis === "manual_plane" ? alignDraft.planeNormal : null,
         },
       });
@@ -1043,7 +1055,7 @@ export const ColmapViewport: React.FC<Props> = ({
       ? "warn"
       : "bad";
   const activeEngine = runningEngine || geometryProgress?.engine || snapshot?.engine || "colmap";
-  const isVggt = activeEngine === "vggt";
+  const isAi = activeEngine === "vggt" || activeEngine === "mast3r";
   const activeGeoProg = geometryProgress;
 
   return (
@@ -1064,7 +1076,7 @@ export const ColmapViewport: React.FC<Props> = ({
               <>
                 <CheckCircle2 size={14} className="q-icon-ok" />
                 <span>
-                  {snapshot.engine === "vggt" ? "VGGT AI 几何" : "COLMAP 稀疏重建"} · 质量检查 (相对尺度)
+                  {snapshot.engine === "mast3r" ? "MASt3R AI 几何" : snapshot.engine === "vggt" ? "VGGT AI 几何" : "COLMAP 稀疏重建"} · 质量检查 (相对尺度)
                 </span>
               </>
             ) : (
@@ -1077,7 +1089,7 @@ export const ColmapViewport: React.FC<Props> = ({
           <div className="quality-metrics-grid">
             <div className="q-metric">
               <span className="q-label">
-                {snapshot.engine === "vggt" ? "预测覆盖帧数" : "SfM 匹配注册率"}
+                {snapshot.engine === "vggt" || snapshot.engine === "mast3r" ? "预测覆盖帧数" : "SfM 匹配注册率"}
               </span>
               <strong className={`q-val q-${regLevel}`}>
                 {snapshot.registeredImages}/{snapshot.totalImages} ({regRate.toFixed(0)}%)
@@ -1207,10 +1219,13 @@ export const ColmapViewport: React.FC<Props> = ({
           !dismissedDoneBanner)) && (
         <div className={`colmap-phase-overlay ${!isRunning ? "phase-done-banner" : ""}`}>
           <div className="phase-steps" style={{ justifyContent: "space-between" }}>
-            {isVggt ? (
+            {isAi ? (
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                {["load_model", "infer", "ba", "export", "validate"].map((st, i) => {
-                  const labels = ["1. 加载模型", "2. 几何推理", "3. BA(可选)", "4. 导出", "5. 校验"];
+                {[
+                  ["load_model", "加载模型"], ["infer", "几何推理"],
+                  ...(activeEngine === "vggt" ? [["ba", "BA（可选）"]] : []),
+                  ["export", "导出"], ["validate", "校验"],
+                ].map(([st, label], i) => {
                   const done = !isRunning || activeGeoProg?.phase === "done";
                   const active = isRunning && activeGeoProg?.phase === st;
                   return (
@@ -1218,7 +1233,7 @@ export const ColmapViewport: React.FC<Props> = ({
                       key={st}
                       className={`phase-pill ${done ? "done" : active ? "active" : ""}`}
                     >
-                      {labels[i]}
+                      {i + 1}. {label}
                     </span>
                   );
                 })}
@@ -1276,12 +1291,12 @@ export const ColmapViewport: React.FC<Props> = ({
                 ? `几何重建已完成：${snapshot.registeredImages}/${snapshot.totalImages} 帧 · ${snapshot.pointCount.toLocaleString()} 点，可检查报告后进入训练或 Mask`
                 : activeGeoProg?.phaseLabel ?? progress?.phaseLabel ?? "准备中..."}
             </span>
-            {isRunning && !isVggt && progress && progress.total > 0 && (
+            {isRunning && !isAi && progress && progress.total > 0 && (
               <span>
                 {progress.processed} / {progress.total} ({progress.phasePercent.toFixed(0)}%)
               </span>
             )}
-            {isRunning && isVggt && activeGeoProg?.peakVramMb && (
+            {isRunning && isAi && activeGeoProg?.peakVramMb && (
               <span>显存峰值 {activeGeoProg.peakVramMb.toFixed(0)} MB</span>
             )}
             {(activeGeoProg || progress) && (
@@ -1316,7 +1331,7 @@ export const ColmapViewport: React.FC<Props> = ({
           <div>
             {hasColmap
               ? "正在加载已有几何重建点云与相机轨迹..."
-              : `选择 COLMAP 或 VGGT 并点击左侧运行重建后，将在此预览 ${keepImageCount} 帧相机轨迹与稀疏点云`}
+              : `在左侧选择引擎并运行重建后，将在此预览 ${keepImageCount} 帧相机轨迹与稀疏点云`}
           </div>
         </div>
       )}

@@ -26,7 +26,10 @@ use crate::large_scene::geometry_frame::{
     camera_center_world, project_world_point, quat_to_rot_matrix, run_projection_self_check,
     ProjectionFailure,
 };
-use crate::project_store::{get_recon_run, now_iso};
+use crate::project_store::capture::{lookup_capture_priors_for_media, CaptureFramePrior};
+use crate::project_store::{get_recon_run, now_iso, open_project_db};
+use crate::reconstruction::registration::load_input_manifest;
+use crate::reconstruction::priors::{exported_dimensions, rotate_to_exported};
 use crate::reconstruction::artifact::{resolve_sparse_model_files, sha256_bytes};
 use crate::reconstruction::resolve_dataset_dir_for_run;
 
@@ -155,6 +158,8 @@ pub struct GeometryAlignmentState {
     pub revision_history_count: usize,
     pub camera_up_candidate: AlignmentEstimateCandidate,
     pub trajectory_plane_candidate: AlignmentEstimateCandidate,
+    #[serde(default)]
+    pub gravity_candidate: Option<AlignmentEstimateCandidate>,
     pub recommended_basis: AlignmentBasis,
     pub divergence_deg: Option<f64>,
     pub global_warnings: Vec<String>,
@@ -590,6 +595,107 @@ fn collect_camera_ups_and_centers(model: &ColmapObservationModel) -> (Vec<Vec3>,
         }
     }
     (ups, centers)
+}
+
+/// The phone records down in the raw camera's right/down/forward axes. The
+/// exported JPEG and registered pose use physically rotated pixels.
+fn phone_world_up(
+    prior: &CaptureFramePrior,
+    hash: &str,
+    camera: &ColmapCamera,
+    qvec: [f64; 4],
+) -> Option<Vec3> {
+    let g = prior.geometry.as_ref().filter(|g| g.is_valid())?;
+    let m = g.metadata.as_ref()?;
+    if hash.is_empty() || hash != prior.sha256
+        || exported_dimensions(g) != (prior.ref_width, prior.ref_height)
+        || exported_dimensions(g) != (camera.width, camera.height)
+        || m.angular_speed_rad_s.is_some_and(|speed| speed > 0.8)
+    {
+        return None;
+    }
+    let [x, y, z] = m.gravity_camera?.map(f64::from);
+    let (x, y) = rotate_to_exported(x, y, g.rotation_degrees);
+    let world_from_camera = mat3_transpose(quat_to_rot_matrix(qvec).ok()?);
+    normalize3(mat3_mul_vec(world_from_camera, [-x, -y, -z]))
+}
+
+/// Use a coordinate-wise median to seed a tight angular consensus. A few bad
+/// timestamps or pose outliers must not flip a whole reconstructed room.
+fn gravity_consensus(ups: &[Vec3]) -> Option<AlignmentEstimateCandidate> {
+    let total = ups.len();
+    if total == 0 {
+        return None;
+    }
+    let median = std::array::from_fn(|i| {
+        let mut axis: Vec<f64> = ups.iter().map(|up| up[i]).collect();
+        axis.sort_by(f64::total_cmp);
+        median_sorted(&axis)
+    });
+    let seed = normalize3(median);
+    let threshold = 12.0_f64.to_radians().cos();
+    let mut count = 0;
+    let mut sum = [0.0; 3];
+    for &up in ups {
+        if seed.is_some_and(|s| dot3(s, up) >= threshold) {
+            sum = add3(sum, up);
+            count += 1;
+        }
+    }
+    let ratio = count as f64 / total as f64;
+    let direction = normalize3(sum).filter(|_| count >= 3 && ratio >= 0.7);
+    let available = direction.is_some();
+    let auto_rotation = match direction {
+        Some(up) => rotation_from_to(up, TARGET_DATA_UP).ok()?,
+        None => identity_mat3(),
+    };
+    Some(AlignmentEstimateCandidate {
+        basis: AlignmentBasis::ExplicitGravity,
+        available,
+        estimated_up: direction,
+        auto_rotation,
+        confidence: if !available {
+            AlignmentConfidence::Unavailable
+        } else if count >= 8 && ratio >= 0.9 {
+            AlignmentConfidence::High
+        } else {
+            AlignmentConfidence::Medium
+        },
+        support_ratio: ratio,
+        supported_cameras: count,
+        total_cameras: total,
+        divergence_from_other_deg: None,
+        note: if available {
+            format!("采用 {count}/{total} 张已注册照片的手机重力方向调平")
+        } else {
+            format!("手机重力方向一致的照片有 {count}/{total} 张，至少需要 3 张且占比达到 70%")
+        },
+        warnings: Vec::new(),
+    })
+}
+
+fn capture_gravity_candidate(
+    project_dir: &Path,
+    run_root: &Path,
+    model: &ColmapObservationModel,
+) -> Option<AlignmentEstimateCandidate> {
+    let manifest = load_input_manifest(run_root).ok()?;
+    let images: HashMap<_, _> = manifest.images.iter()
+        .map(|img| (img.dataset_file_name.as_str(), img)).collect();
+    let ids: Vec<_> = manifest.images.iter().map(|img| img.media_id).collect();
+    let conn = open_project_db(project_dir).ok()?;
+    let priors = lookup_capture_priors_for_media(project_dir, &conn, &ids);
+    let cameras: HashMap<_, _> = model.cameras.iter().map(|cam| (cam.camera_id, cam)).collect();
+    let mut seen = HashSet::new();
+    let ups: Vec<_> = model.images.iter().filter_map(|pose| {
+        let img = images.get(pose.name.as_str())?;
+        let prior = priors.get(&img.media_id)?;
+        let camera = cameras.get(&pose.camera_id)?;
+        let up = phone_world_up(prior, &img.sha256, camera, pose.qvec)?;
+        // A photo included in several batches still represents one measurement.
+        seen.insert(&img.sha256).then_some(up)
+    }).collect();
+    gravity_consensus(&ups)
 }
 
 /// Robust camera-up consensus with outlier down-weighting (iterative cosine-consistency trimming).
@@ -1587,6 +1693,7 @@ pub fn load_geometry_alignment_state(
                                 note: "不支持".to_string(),
                                 warnings: Vec::new(),
                             },
+                            gravity_candidate: None,
                             recommended_basis: AlignmentBasis::Identity,
                             divergence_deg: None,
                             global_warnings: Vec::new(),
@@ -1609,10 +1716,12 @@ pub fn load_geometry_alignment_state(
     let model = parse_colmap_model_dir(&sparse_dir, pref)?;
     let (default_pivot, cam_cand, traj_cand, recommended_basis, divergence_deg, mut global_warnings) =
         estimate_auto_alignment(&model);
+    let gravity_candidate = capture_gravity_candidate(project_dir, &run_root, &model);
+    let gravity_up = gravity_candidate.as_ref().and_then(|c| c.estimated_up);
     let ground_plane_report = Some(
         crate::reconstruction::ground_plane::detect_ground_plane_candidates(
             &model,
-            cam_cand.estimated_up.or(traj_cand.estimated_up),
+            gravity_up.or(cam_cand.estimated_up).or(traj_cand.estimated_up),
         ),
     );
 
@@ -1643,7 +1752,8 @@ pub fn load_geometry_alignment_state(
         revision_history_count: count_revision_history(&run_root),
         camera_up_candidate: cam_cand,
         trajectory_plane_candidate: traj_cand,
-        recommended_basis,
+        gravity_candidate,
+        recommended_basis: if gravity_up.is_some() { AlignmentBasis::ExplicitGravity } else { recommended_basis },
         divergence_deg,
         global_warnings,
         ground_plane_report,
@@ -1685,7 +1795,21 @@ pub fn save_geometry_alignment(
         _ => count_revision_history(&run_root) as u32,
     };
     let next_rev = prev_rev.saturating_add(1).max(1);
-    let record = build_alignment_record(run_id, next_rev, hashes, &model, params)?;
+    let mut record = build_alignment_record(run_id, next_rev, hashes, &model, params)?;
+    if params.basis == AlignmentBasis::ExplicitGravity {
+        // Keep the measured confidence rather than reporting the confidence
+        // of an exact user-supplied vector. Recompute from project-local data.
+        if let Some(candidate) = capture_gravity_candidate(project_dir, &run_root, &model) {
+            if candidate.estimated_up.zip(params.gravity_up)
+                .and_then(|(a, b)| angle_between_deg(a, b))
+                .is_some_and(|angle| angle < 0.001)
+            {
+                record.confidence = candidate.confidence;
+                record.support_ratio = candidate.support_ratio;
+                record.basis_note = candidate.note;
+            }
+        }
+    }
 
     let pretty = serde_json::to_string_pretty(&record)
         .map_err(|e| format!("序列化坐标校正记录失败: {e}"))?;
@@ -1753,6 +1877,59 @@ pub fn record_fingerprint(rec: &GeometryAlignmentRecord) -> String {
 mod tests {
     use super::*;
     use crate::large_scene::colmap_observations::{ColmapPoint2D, ColmapTrackEntry};
+
+    #[test]
+    fn phone_gravity_uses_raw_axes_and_registered_world_to_camera_pose() {
+        let mut prior = CaptureFramePrior {
+            media_id: 7,
+            import_id: "cap_01".to_string(),
+            project_id: "p".to_string(),
+            session_id: "s".to_string(),
+            frame_id: "f".to_string(),
+            focal_length_px: None,
+            geometry: Some(serde_json::from_value(serde_json::json!({
+                "timestampNs": 1, "width": 800, "height": 600, "rotationDegrees": 0,
+                "metadata": { "gravityCamera": [1, 0, 0] }
+            })).unwrap()),
+            ref_width: 800,
+            ref_height: 600,
+            sha256: "original".to_string(),
+            source: "capture".to_string(),
+            warning: None,
+        };
+        let mut camera = ColmapCamera {
+            camera_id: 2, width: 800, height: 600, model: ColmapCameraModel::Pinhole,
+            params: vec![500.0, 500.0, 400.0, 300.0],
+        };
+        let identity = [1.0, 0.0, 0.0, 0.0];
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let rotated = [s, 0.0, 0.0, -s];
+        assert!(phone_world_up(&prior, "changed", &camera, identity).is_none());
+        assert_eq!(phone_world_up(&prior, "original", &camera, identity), Some([-1.0, 0.0, 0.0]));
+        let up = phone_world_up(&prior, "original", &camera, rotated).unwrap();
+        assert!(norm3(sub3(up, TARGET_DATA_UP)) < 1e-9);
+        std::mem::swap(&mut camera.width, &mut camera.height);
+        assert!(phone_world_up(&prior, "original", &camera, identity).is_none());
+        prior.geometry.as_mut().unwrap().rotation_degrees = 90;
+        (prior.ref_width, prior.ref_height) = (600, 800);
+        assert_eq!(phone_world_up(&prior, "original", &camera, identity), Some(TARGET_DATA_UP));
+        prior.geometry.as_mut().unwrap().metadata.as_mut().unwrap().angular_speed_rad_s = Some(1.5);
+        assert!(phone_world_up(&prior, "original", &camera, identity).is_none());
+    }
+
+    #[test]
+    fn gravity_needs_consensus_and_ignores_outliers() {
+        let up = normalize3([1.0, -2.0, 0.5]).unwrap();
+        let bad = scale3(up, -1.0);
+        assert!(gravity_consensus(&[]).is_none());
+        assert!(!gravity_consensus(&[up, up]).unwrap().available);
+        assert!(!gravity_consensus(&[up, up, up, bad, bad]).unwrap().available);
+        let c = gravity_consensus(&[up, up, up, bad]).unwrap();
+        assert!(c.available);
+        assert_eq!(c.supported_cameras, 3);
+        assert_eq!(c.support_ratio, 0.75);
+        assert!(norm3(sub3(mat3_mul_vec(c.auto_rotation, up), TARGET_DATA_UP)) < 1e-9);
+    }
 
     fn make_ring_model(tilt_deg_x: f64, tilt_deg_z: f64, offset: Vec3, invert_up: bool) -> ColmapObservationModel {
         let rx = euler_xyz_fixed_deg_to_mat3([tilt_deg_x, 0.0, tilt_deg_z]).unwrap();

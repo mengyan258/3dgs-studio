@@ -192,7 +192,7 @@ pub struct CaptureSessionInfo {
     pub imported_at: String,
 }
 
-/// Non-sensitive focal prior resolved from an imported capture package's
+/// Camera geometry and focal prior resolved from an imported capture package's
 /// archived `manifest.json` without reading external packages or original EXIF.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -274,8 +274,13 @@ pub fn lookup_capture_priors_for_media(
         })
         .unwrap_or_default();
 
-    let mut manifest_cache: HashMap<String, Result<capture_format::Manifest, String>> =
-        HashMap::new();
+    // Reused by camera grouping and the alignment editor. Index once per
+    // archive, rather than scanning all frames for each registered image.
+    struct ArchivedFrames {
+        project_id: String,
+        sessions: HashMap<String, HashMap<String, capture_format::Frame>>,
+    }
+    let mut manifest_cache: HashMap<String, Result<ArchivedFrames, String>> = HashMap::new();
 
     for row in rows {
         let parsed = manifest_cache
@@ -298,7 +303,19 @@ pub fn lookup_capture_priors_for_media(
                         manifest.schema_version
                     ));
                 }
-                Ok(manifest)
+                let mut sessions = HashMap::new();
+                for session in manifest.sessions {
+                    let mut frames = HashMap::with_capacity(session.frames.len());
+                    for frame in session.frames {
+                        if frames.insert(frame.frame_id.clone(), frame).is_some() {
+                            return Err("归档清单中存在重复帧 ID".into());
+                        }
+                    }
+                    if sessions.insert(session.session_id, frames).is_some() {
+                        return Err("归档清单中存在重复会话 ID".into());
+                    }
+                }
+                Ok(ArchivedFrames { project_id: manifest.project_id, sessions })
             });
 
         let mut geometry = None;
@@ -313,11 +330,8 @@ pub fn lookup_capture_priors_for_media(
                 )),
             ),
             Ok(manifest) => {
-                let frame_opt = manifest
-                    .sessions
-                    .iter()
-                    .find(|s| s.session_id == row.session_id)
-                    .and_then(|s| s.frames.iter().find(|f| f.frame_id == row.frame_id));
+                let frame_opt = manifest.sessions.get(&row.session_id)
+                    .and_then(|frames| frames.get(&row.frame_id));
                 geometry = frame_opt.and_then(|f| f.geometry.as_ref()).filter(|g| g.is_valid()).cloned();
                 match frame_opt {
                     None => (
@@ -2025,7 +2039,11 @@ mod tests {
         data.insert(frame.path.clone(), jpeg(40, 24, [12, 34, 56]));
         frame.geometry = Some(serde_json::from_value(serde_json::json!({
             "timestampNs": 100, "width": 40, "height": 24, "rotationDegrees": 0,
-            "metadata": {"samples": {"accelCount": 1, "gyroCount": 0, "imuTruncated": false}}
+            "intrinsicsFxFyCxCy": [31, 32, 19, 12],
+            "metadata": {
+                "gravityCamera": [0, 1, 0],
+                "samples": {"accelCount": 1, "gyroCount": 0, "imuTruncated": false}
+            }
         })).unwrap());
         let path = frame.sensor_path("s01").unwrap();
         let mut bytes = vec![0; 20];
@@ -2035,6 +2053,17 @@ mod tests {
         let opts = CaptureImportOptions::default();
         import_capture_package(&project, &pkg, &opts, |_| {}).unwrap();
         assert_eq!(fs::read(project.join(CAPTURE_TARGET).join("cap_001/batch_001_000001.bin")).unwrap(), bytes);
+        let input = crate::project_store::materialize_keep_images_to_dir(
+            &project, "geo_001_colmap", &project.join("dataset/images"), None,
+        ).unwrap();
+        let media_id = input.images[0].media_id;
+        let priors = lookup_capture_priors_for_media(
+            &project, &open_project_db(&project).unwrap(), &[media_id],
+        );
+        let metadata = priors[&media_id].geometry.as_ref().unwrap().metadata.as_ref().unwrap();
+        assert_eq!(metadata.gravity_camera, Some([0.0, 1.0, 0.0]));
+        let plan = crate::reconstruction::priors::build_prior_plan(&input, &priors, "perspective", true, false);
+        assert_eq!(plan.groups[0].camera_params.as_deref(), Some("31.000,32.000,19.000,12.000,0,0,0,0"));
         data.get_mut(&path).unwrap()[0] += 1;
         let changed = package_file(&fixture.0, "b.gsCapture", &m, &data);
         assert!(import_capture_package(&project, &changed, &opts, |_| {}).unwrap_err().contains(ERR_CONFLICT));

@@ -456,6 +456,8 @@ pub fn validate_sparse_dataset(
         })?;
         if idx == 0 {
             cam_model_name = cam.model_name.clone();
+        } else if cam_model_name != cam.model_name {
+            cam_model_name = "MIXED".to_owned();
         }
         if cam.width == 0 || cam.height == 0 {
             return Err(format!("相机 {} 分辨率无效: {}x{}", img.name, cam.width, cam.height));

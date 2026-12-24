@@ -22,7 +22,42 @@ import java.nio.ByteOrder
 
 /** Keep the Android reference enum. Only the GYROSCOPE reference is an IMU extrinsic. */
 internal class LensCalibration(private val info: CameraCharacteristics) {
+    val rear = info.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+    val sensorOrientation = info.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+    val realtime = info.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+        CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
     val intrinsics = info.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+        ?.takeIf { k -> k.size == 5 && k.all { it.isFinite() } && k[0] > 0 && k[1] > 0 && k[2] > 0 && k[3] > 0 }
+    val canLockAe = info.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+    val canLockAwb = info.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+    val canFocus = (info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f
+    private val times = info.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+    private val sensitivity = info.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+    private val manual = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+
+    // Only shorten exposure when the metered brightness can be preserved without clipping ISO.
+    fun fastExposure(result: TotalCaptureResult?): Pair<Long, Int>? {
+        if (!manual || result == null || times == null || sensitivity == null) return null
+        val time = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: return null
+        val iso = result[CaptureResult.SENSOR_SENSITIVITY] ?: return null
+        val target = minOf(time, 8_000_000L)
+        if (!times.contains(target)) return null
+        val gain = kotlin.math.round(iso * (time.toDouble() / target)).toInt()
+        return if (sensitivity.contains(gain)) target to gain else null
+    }
+
+    fun estimate(focal: Float?): FloatArray? {
+        val mm = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val pixels = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return null
+        val active = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        val f = focal?.takeIf { it.isFinite() && it > 0 }
+            ?: info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.firstOrNull { it.isFinite() && it > 0 } ?: return null
+        if (mm.width <= 0 || mm.height <= 0 || pixels.width <= 0 || pixels.height <= 0) return null
+        return floatArrayOf(f * pixels.width / mm.width, f * pixels.height / mm.height,
+            active.exactCenterX(), active.exactCenterY(), 0f)
+    }
     fun attach(out: JSObject) {
         out.put("cameraRealtime", info.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
             CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
@@ -52,6 +87,12 @@ internal class ExposureResults : CameraCaptureSession.CaptureCallback() {
         recent[timestamp] = result
         if (recent.size > 64) recent.remove(recent.keys.first())
     }
+
+    @Synchronized
+    fun latest() = recent.values.lastOrNull()
+
+    @Synchronized
+    fun focalAt(timestamp: Long) = recent[timestamp]?.get(CaptureResult.LENS_FOCAL_LENGTH)
 
     @Synchronized
     fun attach(timestamp: Long, out: JSObject) {
@@ -141,6 +182,10 @@ internal class MotionRecorder(context: Context) : SensorEventListener {
     private data class Sample(val time: Long, val x: Float, val y: Float, val z: Float)
     private val accel = ArrayDeque<Sample>()
     private val gyro = ArrayDeque<Sample>()
+    private data class Reading(val time: Long, val values: FloatArray)
+    private val gravity = ArrayDeque<Reading>()
+    private val attitude = ArrayDeque<Reading>()
+    private var rotationType = Sensor.TYPE_GAME_ROTATION_VECTOR
     private var truncated = false
     private var active = false
 
@@ -152,10 +197,14 @@ internal class MotionRecorder(context: Context) : SensorEventListener {
             manager?.unregisterListener(this)
             accel.clear()
             gyro.clear()
+            gravity.clear()
+            attitude.clear()
             truncated = false
             return
         }
-        for (kind in listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE)) {
+        rotationType = if (manager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) != null)
+            Sensor.TYPE_GAME_ROTATION_VECTOR else Sensor.TYPE_ROTATION_VECTOR
+        for (kind in listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_GRAVITY, rotationType)) {
             runCatching { manager?.getDefaultSensor(kind)?.let { manager.registerListener(this, it, 10_000) } }
         }
     }
@@ -165,6 +214,20 @@ internal class MotionRecorder(context: Context) : SensorEventListener {
     @Synchronized
     override fun onSensorChanged(event: SensorEvent) {
         if (!active || event.values.size < 3 || event.timestamp <= 0) return
+        if (event.sensor.type == rotationType || event.sensor.type == Sensor.TYPE_GRAVITY) {
+            val isGravity = event.sensor.type == Sensor.TYPE_GRAVITY
+            val readings = if (isGravity) gravity else attitude
+            val values = if (isGravity) event.values.copyOf(3) else {
+                val q = FloatArray(4)
+                SensorManager.getQuaternionFromVector(q, event.values)
+                floatArrayOf(q[1], q[2], q[3], q[0])
+            }
+            if (values.all { it.isFinite() }) {
+                if (readings.size >= 192) readings.removeFirst()
+                readings.addLast(Reading(event.timestamp, values))
+            }
+            return
+        }
         val queue = if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) accel else gyro
         val (x, y, z) = event.values
         if (!x.isFinite() || !y.isFinite() || !z.isFinite() || event.timestamp <= (queue.lastOrNull()?.time ?: 0L)) return
@@ -173,6 +236,41 @@ internal class MotionRecorder(context: Context) : SensorEventListener {
             truncated = true
         }
         queue.addLast(Sample(event.timestamp, x, y, z))
+    }
+
+    // Sample in the sensor clock domain. Never reuse stale readings after a pause.
+    @Synchronized
+    fun describe(at: Long, sensorDegrees: Int, rotation: Int, metadata: JSObject, sample: JSObject) {
+        if (!active) return
+        val peak = gyro.asReversed().asSequence().takeWhile { it.time >= at - 80_000_000L }
+            .filter { it.time <= at + 15_000_000L }
+            .maxOfOrNull { kotlin.math.sqrt(it.x*it.x + it.y*it.y + it.z*it.z) }
+        if (peak != null) {
+            sample.put("angularSpeedRadS", peak)
+            metadata.put("angularSpeedRadS", peak)
+        }
+        fun recent(queue: ArrayDeque<Reading>) = queue.lastOrNull { it.time <= at }
+            ?.takeIf { at - it.time <= 100_000_000L }?.values
+        val q = recent(attitude)
+        val matrix = q?.let { FloatArray(9).also { SensorManager.getRotationMatrixFromVector(it, q) } }
+        if (q != null && matrix != null) {
+            metadata.putVector("rotationXyzw", q, 4)
+            val heading = Math.toDegrees(kotlin.math.atan2(-matrix[2].toDouble(), -matrix[5].toDouble()))
+            if (kotlin.math.hypot(matrix[2], matrix[5]) > 0.15f) sample.put("headingDeg", (heading + 360) % 360)
+        }
+        val g = recent(gravity) ?: matrix?.copyOfRange(6, 9) ?: return
+        val norm = kotlin.math.sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2])
+        if (norm < 0.5f || !norm.isFinite()) return
+        val angle = Math.toRadians(sensorDegrees.toDouble())
+        val c = kotlin.math.cos(angle).toFloat()
+        val s = kotlin.math.sin(angle).toFloat()
+        val down = floatArrayOf((-g[0]*c + g[1]*s) / norm, (g[0]*s + g[1]*c) / norm, g[2] / norm)
+        metadata.putVector("gravityCamera", down, 3)
+        sample.put("pitchDeg", -Math.toDegrees(kotlin.math.asin(down[2].toDouble().coerceIn(-1.0, 1.0))))
+        if (kotlin.math.abs(down[2]) < 0.99f) {
+            val roll = Math.toDegrees(kotlin.math.atan2(down[0].toDouble(), down[1].toDouble())) - rotation
+            sample.put("rollDeg", (roll + 540) % 360 - 180)
+        }
     }
 
     @Synchronized

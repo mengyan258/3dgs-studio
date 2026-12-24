@@ -222,7 +222,7 @@ export const App: React.FC = () => {
   const [previewMode, setPreviewMode] = useState<"ar" | "visual">("visual");
   const [supportsAuto, setSupportsAuto] = useState(false);
   const [settingsFrom, setSettingsFrom] = useState<Screen>("home");
-  const [imuEnabled, setImuEnabled] = useState(() => localStorage.getItem("capture_imu") === "1");
+  const [imuEnabled, setImuEnabled] = useState(() => localStorage.getItem("capture_imu") !== "0");
   const [depthEnabled, setDepthEnabled] = useState(() => localStorage.getItem("capture_depth") === "1");
   const [photosOnly, setPhotosOnly] = useState(false);
   const [arEnabled, setArEnabled] = useState(() => localStorage.getItem("capture_ar") === "1");
@@ -240,7 +240,7 @@ export const App: React.FC = () => {
   const keyframeJob = useRef<Promise<void> | null>(null);
   const scanPhaseRef = useRef<ScanPhase>("ready");
   const [scanPhase, setScanPhase] = useState<ScanPhase>("ready");
-  const collectKeyframe = useRef<() => Promise<void>>(async () => {});
+  const collectKeyframe = useRef<(candidateId: string) => Promise<void>>(async () => {});
   const collectionControl = useRef(Promise.resolve());
   const [aeLocked, setAeLocked] = useState(false);
   const [awbLocked, setAwbLocked] = useState(false);
@@ -376,13 +376,13 @@ export const App: React.FC = () => {
   // Lock space capture sessions to landscape; restore default orientation when leaving.
   useEffect(() => {
     if (!bridge.setScreenOrientation) return;
-    if (screen === "camera" && cameraScene !== "object") {
+    if (screen === "camera" && cameraScene !== "object" && cameraScene !== "free") {
       void bridge.setScreenOrientation("landscape").catch(() => {});
     } else {
       void bridge.setScreenOrientation("unspecified").catch(() => {});
     }
     return () => {
-      if (screen === "camera" && cameraScene !== "object") {
+      if (screen === "camera" && cameraScene !== "object" && cameraScene !== "free") {
         void bridge.setScreenOrientation?.("unspecified").catch(() => {});
       }
     };
@@ -419,7 +419,11 @@ export const App: React.FC = () => {
     if (bridge.listProjects) {
       void bridge
         .listProjects()
-        .then(setProjects)
+        .then((loaded) => setProjects((current) => {
+          // Loading older sessions can finish after the user starts a new scan.
+          const present = new Set(current.map(p => p.projectId));
+          return [...current, ...loaded.filter(p => !present.has(p.projectId))];
+        }))
         .catch((err) => showNotice(`读取本地项目失败：${String(err)}`, "error"));
     }
   }, [bridge]);
@@ -622,7 +626,7 @@ export const App: React.FC = () => {
         sessions: [],
       };
     }
-    setProjects((prev) => [project, ...prev]);
+    setProjects((prev) => [project, ...prev.filter(p => p.projectId !== project.projectId)]);
     setNewProjectName("");
     setActiveProjectId(project.projectId);
     setActiveSessionId(null);
@@ -744,9 +748,9 @@ export const App: React.FC = () => {
     setScreen("camera");
   };
 
-  const handleCaptureShot = async () => {
+  const handleCaptureShot = async (candidateId: string) => {
     if (!activeProject || !activeSession) return;
-    const shot = await bridge.takeKeyframe(activeSession.sessionId, activeProject.projectId, {
+    const shot = await bridge.takeKeyframe(activeSession.sessionId, activeProject.projectId, candidateId, {
       scene: cameraScene,
       stepId: nextViewpoint?.stepId,
       linkFrameId: pinnedLinkRef?.frameId,
@@ -790,10 +794,10 @@ export const App: React.FC = () => {
     );
   };
 
-  const takeShot = async () => {
+  const takeShot = async (candidateId: string) => {
     if (scanPhaseRef.current !== "scanning" || capturePending.current || busy || !ready || isLowStorageBlocked || document.hidden) return;
     capturePending.current = true;
-    const job = handleCaptureShot();
+    const job = handleCaptureShot(candidateId);
     keyframeJob.current = job;
     try {
       await job;
@@ -830,17 +834,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (screen !== "camera" || scanPhase !== "scanning" || !ready || isLowStorageBlocked) return;
     let cancelled = false;
-    let timer: number | undefined;
-    const collect = async () => {
-      if (cancelled) return;
-      await collectKeyframe.current();
-      if (!cancelled) timer = window.setTimeout(collect, 220);
-    };
+    const sessionId = activeSession?.sessionId;
+    if (!sessionId || !supportsAuto || !bridge.pollGuidance) {
+      changeScanPhase("paused");
+      showNotice("自动选帧暂不可用，请重新打开取景", "warn");
+      return;
+    }
     collectionControl.current = collectionControl.current
       .then(async () => {
-        if (!cancelled) await bridge.setKeyframeCollection?.(true, imuEnabled);
+        if (!cancelled) await bridge.setKeyframeCollection?.(true, imuEnabled, sessionId);
       })
-      .then(() => { if (!cancelled) void collect(); })
       .catch((error) => {
         if (cancelled) return;
         changeScanPhase("paused");
@@ -848,15 +851,16 @@ export const App: React.FC = () => {
       });
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
       collectionControl.current = collectionControl.current
         .then(() => bridge.setKeyframeCollection?.(false))
         .catch(() => {});
     };
-  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen, imuEnabled]);
+  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen, imuEnabled, supportsAuto, activeSession?.sessionId]);
 
   useEffect(() => {
     const poll = bridge.pollGuidance;
+    const sessionId = activeSession?.sessionId;
+    if (!sessionId || isLowStorageBlocked) return;
     if (screen !== "camera" || scanPhase !== "scanning" || !ready || !poll || !supportsAuto) return;
     let cancelled = false;
     let timer: number | undefined;
@@ -867,13 +871,25 @@ export const App: React.FC = () => {
       const start = performance.now();
       let fps = 4;
       try {
-        const advice = await poll({ lowStorage: isLowStorageBlocked, analysisElapsedMs: elapsed });
+        const advice = await poll(sessionId, { lowStorage: isLowStorageBlocked, analysisElapsedMs: elapsed });
         elapsed = performance.now() - start;
         if (cancelled || scanPhaseRef.current !== "scanning") return;
         if (advice) {
           errors = 0;
           setLiveGuidance(advice);
           fps = advice.recommendedFps;
+          if (advice.captureLocks) {
+            setAeLocked(advice.captureLocks.ae);
+            setAwbLocked(advice.captureLocks.awb);
+          }
+          if (advice.autoDegraded) {
+            changeScanPhase("paused");
+            showNotice(advice.autoDegradedReason ?? "请稍后继续扫描", "warn");
+            return;
+          }
+          if (advice.autoTriggerShutter && advice.candidateId) {
+            await collectKeyframe.current(advice.candidateId);
+          }
         }
       } catch (error) {
         if (cancelled) return;
@@ -885,20 +901,20 @@ export const App: React.FC = () => {
           return;
         }
         if (++errors >= 3) {
-          setSupportsAuto(false);
-          showNotice("画面引导暂时不可用，仍在采集视角", "warn");
+          changeScanPhase("paused");
+          showNotice("画面分析暂不可用，已暂停。请继续或重新打开取景", "warn");
           return;
         }
         fps = 1;
       }
       if (!cancelled) timer = window.setTimeout(sample, 1000 / Math.max(1, fps));
     };
-    void sample();
+    void collectionControl.current.then(sample);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen, supportsAuto]);
+  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen, supportsAuto, activeSession?.sessionId]);
 
   const markRouteSegment = async () => {
     if (!activeProject || !activeSession || !nextViewpoint?.stepId || !bridge.updateRouteStep) return;
@@ -1400,13 +1416,17 @@ export const App: React.FC = () => {
             <p>{scenes[sceneKind].note}</p>
           </div>
           <div className="scene-select" role="group" aria-label="扫描场景">
-            {SCENE_OPTIONS.map(({ value, icon: Icon }) => (
-              <button key={value} aria-pressed={sceneKind === value} disabled={busy}
+            {SCENE_OPTIONS.map(({ value, label, icon: Icon }) => (
+              <button key={value} aria-pressed={sceneKind === value || (sceneKind === "large_scene" && value === "indoor")} disabled={busy}
                 onClick={() => setSceneKind(value)}>
-                <Icon size={24} strokeWidth={1.7}/>{scenes[value].title}
+                <Icon size={24} strokeWidth={1.7}/>{label}
               </button>
             ))}
           </div>
+          {(sceneKind === "indoor" || sceneKind === "large_scene") && <div className="space-switch" role="group" aria-label="空间类型">
+            {(["indoor", "large_scene"] as const).map(kind => <button key={kind} disabled={busy}
+              aria-pressed={sceneKind === kind} onClick={() => setSceneKind(kind)}>{kind === "indoor" ? "室内" : "室外"}</button>)}
+          </div>}
           <label className="scan-name"><Pencil size={15}/>
             <input aria-label="项目名称" value={newProjectName} disabled={busy}
               placeholder={defaultName} onChange={e => setNewProjectName(e.target.value)}/>
@@ -1658,7 +1678,7 @@ export const App: React.FC = () => {
             storageBlocked={isLowStorageBlocked} storageLow={isLowStorageWarn}
             notice={notice} advice={liveGuidance} count={committedShotCount}
             plan={cameraPlan} step={nextViewpoint} canAdvance={committedShotCount > segmentStartCount}
-            phase={scanPhase} locked={aeLocked && awbLocked}
+            phase={scanPhase} locked={aeLocked || awbLocked || Boolean(liveGuidance?.captureLocks?.focus)}
             ghostEnabled={ghostEnabled}
             ghostSource={ghostSource}
             hasPinnedLink={Boolean(pinnedLinkRef)}
@@ -1670,7 +1690,7 @@ export const App: React.FC = () => {
               setGhostSource((s) => (s === "link" ? "last" : "link"));
               setGhostEnabled(true);
             } : undefined}
-            onMarkLink={previewMode === "ar" && cameraScene !== "object" && bridge.placeLinkAnchor ? () => {
+            onMarkLink={previewMode === "ar" && cameraScene !== "object" && cameraScene !== "free" && bridge.placeLinkAnchor ? () => {
               const nextIdx = linkAnchorCount + 1;
               void bridge.placeLinkAnchor!(`连接${nextIdx}`).then(() => {
                 setLinkAnchorCount(nextIdx);
@@ -1695,8 +1715,16 @@ export const App: React.FC = () => {
             onAdvance={() => void runAction(markRouteSegment)}
             onFinish={() => void finishCapture()}
             onToggleScan={toggleScan}
+            onResetReference={() => void runAction(async () => {
+              await keyframeJob.current;
+              await bridge.flushPendingFrames?.();
+              await bridge.resetGuidance?.(activeSession.sessionId);
+              setLiveGuidance(null);
+              changeScanPhase("paused");
+              showNotice("继续扫描后建立新参照，请注意补拍两段间的连接", "warn");
+            })}
             onToggleLock={bridge.setCaptureLocks && previewMode !== "ar" ? () => void runAction(async () => {
-              const lock = !(aeLocked && awbLocked);
+              const lock = !(aeLocked || awbLocked || liveGuidance?.captureLocks?.focus);
               const result = await bridge.setCaptureLocks!(lock, lock);
               setAeLocked(result.aeLocked);
               setAwbLocked(result.awbLocked);
@@ -1745,10 +1773,10 @@ export const App: React.FC = () => {
                 查看原片
               </button>
             </div>
-            {reviewChecklist && (
+            {reviewChecklist && (reviewChecklist.totalInScopeSteps > 0 || reviewChecklist.items.length > 0) && (
               <section className="cap-card">
-                <h2>拍摄路线 · {reviewChecklist.capturedPendingVerifyCount + reviewChecklist.verifiedByStudioCount} / {reviewChecklist.totalInScopeSteps} 段已拍</h2>
-                <p className="cap-muted">{reviewChecklist.coverageDisclaimer}</p>
+                <h2>{reviewChecklist.totalInScopeSteps ? `拍摄路线 · ${reviewChecklist.capturedPendingVerifyCount + reviewChecklist.verifiedByStudioCount} / ${reviewChecklist.totalInScopeSteps} 段已拍` : "照片检查"}</h2>
+                {reviewChecklist.totalInScopeSteps > 0 && <p className="cap-muted">{reviewChecklist.coverageDisclaimer}</p>}
                 {reviewChecklist.items.length ? (
                   <ul className="cap-review-list">
                     {reviewChecklist.items.map((item) => (
@@ -2233,7 +2261,7 @@ export const App: React.FC = () => {
                   setImuEnabled(ev.target.checked);
                   localStorage.setItem("capture_imu", ev.target.checked ? "1" : "0");
                 }}/>
-                <span>记录 IMU 运动数据<small>扫描期间记录可用的加速度计和陀螺仪读数，随关键帧保存。暂停时停止记录。</small></span>
+                <span>运动辅助与 IMU 记录<small>空间模式结合相机与姿态估计相对轨迹和覆盖点。缺少传感器或内参时保留图像质检。运动和重力数据随关键帧保存，暂停时停止记录。</small></span>
               </label>
               <label className="cap-check-row">
                 <input type="checkbox" disabled={!arEnabled} checked={arEnabled && depthEnabled} onChange={(ev) => {
@@ -2242,7 +2270,7 @@ export const App: React.FC = () => {
                 }}/>
                 <span>记录原始深度和置信度<small>需要 AR 空间引导和设备支持。会增加耗电与存储占用，深度缺失时仍可拍照。</small></span>
               </label>
-              <p className="cap-muted">默认使用标准相机。空间场景（室内 / 建筑 / 路线）拍摄时自动切换为横屏。</p>
+              <p className="cap-muted">默认使用标准相机。空间场景（室内 / 室外）拍摄时自动切换为横屏。</p>
               <details><summary>设备详情</summary>
               {caps ? (
                 <ul className="cap-cap-list">

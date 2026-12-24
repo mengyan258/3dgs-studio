@@ -174,7 +174,10 @@ svg { flex: none; vertical-align: middle; }
 .launch-details { text-align: center; margin: 12px 0 25px; }
 .launch-details h2 { font-size: 26px; font-weight: 650; letter-spacing: 1px; }
 .launch-details p { margin-top: 6px; font-size: 14px; color: var(--muted); }
-.scene-select { display: grid; grid-template-columns: repeat(4, 1fr); gap: 9px; }
+.scene-select { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+.space-switch { display: flex; align-self: center; background: #142925; border-radius: 24px; padding: 3px; margin-top: 10px; justify-self: center; }
+.space-switch button { border: none; color: var(--muted); background: transparent; border-radius: 22px; padding: 9px 30px; }
+.space-switch button[aria-pressed=true] { background: var(--accent); color: var(--ink); }
 .scene-select button {
   gap: 8px;
   min-height: 82px;
@@ -369,7 +372,7 @@ svg { flex: none; vertical-align: middle; }
 }
 
 
-/* The Android view is mounted above the WebView, in the exact finder bounds. */
+/* Android positions the camera under the transparent WebView in the finder bounds. */
 html.capture-preview, .cap-camera-shell { background: transparent; }
 .cap-camera-shell { max-width: none; padding: 0; overflow: hidden; }
 .cap-camera-shell .cap-main { padding: 0; overflow: hidden; }
@@ -396,6 +399,7 @@ html.capture-preview, .cap-camera-shell { background: transparent; }
   pointer-events: none;
 }
 .scan-features { pointer-events: none; fill: #9dfadb; stroke: #112725; stroke-width: .6; }
+.scan-depth { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none; }
 .scan-features i {
   position: absolute;
   width: 4px;
@@ -445,7 +449,7 @@ html.capture-preview, .cap-camera-shell { background: transparent; }
 .scan-route i[data-state="current"] { height: 8px; background: #f6fffd; }
 .scan-route i[data-state="done"] { background: var(--accent); }
 .scan-target { position: absolute; left: 50%; top: 50%; pointer-events: none; }
-.scan-center, .scan-destination {
+.scan-center {
   position: absolute;
   top: 0;
   left: 0;
@@ -458,10 +462,41 @@ html.capture-preview, .cap-camera-shell { background: transparent; }
   border: 2px solid #f3fffb;
   box-shadow: 0 0 0 3px #14282740;
 }
-.scan-center:has(svg) { background: #effff9; color: #14352c; }
-.scan-target.aligned .scan-center { color: var(--ink); background: var(--accent); border-color: var(--accent); }
-.scan-destination { width: 48px; height: 48px; border-color: #aaffdf; transition: margin-left .16s ease; }
-.scan-path { position: absolute; top: -1px; border-top: 1px dashed #f3fffb; }
+.scan-target.aligned .scan-center { background: var(--accent); border-color: var(--accent); }
+.scan-status[data-saved=true] { border-color: var(--accent); color: var(--accent); }
+.scan-step { justify-self: center; font-size: 12px; color: #fff; text-shadow: 0 1px 3px #000; }
+.scan-directions {
+  position: absolute; top: calc(var(--scan-top) + 56px); right: var(--scan-right);
+  padding: 9px 10px; border-radius: 12px; background: #0d1d20d9; color: #f7fffb;
+  font-size: 11px; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.scan-directions small { display: block; color: #bed2cd; margin-top: 4px; font-size: 10px; }
+.scan-local-map {
+  position: absolute; top: calc(var(--scan-top) + 56px); left: var(--scan-left);
+  padding: 8px; color: #fff; border-radius: 13px; pointer-events: none;
+  background: #0d1d20da; text-align: center; font-size: 11px;
+}
+.scan-local-map strong { font-weight: 550; }
+.scan-local-map svg { width: 100%; height: clamp(46px, 20vh, 96px); display: block; }
+.scan-key { display: grid; grid-template-columns: auto auto; gap: 4px 7px; font-size: 10px; }
+.scan-key span::before, .scan-key small::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: #ffd15e; margin-right: 4px; vertical-align: 1px;
+}
+.scan-key span + span::before { background: #46efb7; }
+.scan-key small { grid-column: 1 / -1; font-size: inherit; }
+.scan-key small::before { background: transparent; border: 1.5px solid #ff6556; vertical-align: 0; }
+@media (max-height: 315px) { .scan-key, .scan-local-map strong { display: none; } }
+.scan-angle, .scan-band { display: flex; align-items: center; gap: 6px; }
+.scan-angle { font-size: 12px; justify-content: center; }
+.scan-angle i { width: 22px; height: 2px; background: #ffcf80; }
+.scan-angle i[data-level=true], .scan-band i[data-state=saved] { background: var(--accent); }
+.scan-band { line-height: 15px; color: #cad9d6; }
+.scan-band[data-active=true] { color: var(--accent); }
+.scan-band span { display: flex; gap: 1px; }
+.scan-band i { height: 6px; width: 3px; background: #ffffff38; border-radius: 1px; }
+.scan-band i[data-state=current] { background: #ffcf80; transform: scaleY(1.6); }
+@media (max-height: 370px) { .scan-directions small, .scan-step { display: none; } }
 .scan-dismiss { position: absolute; inset: 0; z-index: 2; cursor: default; }
 .scan-menu {
   position: absolute;
@@ -517,7 +552,7 @@ html.capture-preview, .cap-camera-shell { background: transparent; }
 }
 @media (orientation: landscape) and (max-height: 560px) {
   .launch { max-width: none; display: grid; grid-template-columns: 40% 1fr; column-gap: 18px; }
-  .launch-art { grid-row: 1 / 5; }
+  .launch-art { grid-row: 1 / 6; }
 }
 @media (min-width: 580px) {
   .library-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }

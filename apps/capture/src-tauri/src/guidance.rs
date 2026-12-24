@@ -2,14 +2,16 @@
 //! analyzer and auto-capture shutter state machine.
 //!
 //! Works completely offline on Android/desktop without ARCore, IMU or network.
-//! Keeps originals, advances the reference only after saving, and lets the user
-//! take over with the manual shutter.
+//! Only a verified image advances the reference. Preview-only samples cannot fire the shutter.
 
 use serde::{Deserialize, Serialize};
+mod spatial;
+pub use spatial::{LocalCamera, LocalView};
 
 const GRID_DIM: usize = 4;
 const PATCH_RADIUS: isize = 3; // 7x7 patch
-const SEARCH_RADIUS: isize = 10;
+// Cover up to a fifth of the 120 px preview without confusing a turn with translation.
+const SEARCH_RADIUS: isize = 24;
 const MAX_POINTS_PER_CELL: usize = 3;
 const FB_CONSISTENCY_MAX_PX: f64 = 1.8;
 const MIN_ZNCC_SCORE: f64 = 0.65;
@@ -67,13 +69,14 @@ pub struct GuidanceMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GuidanceAdvice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_view: Option<LocalView>,
     pub kind: AdviceKind,
     pub confidence: ConfidenceLevel,
     pub headline: String,
     pub reason: String,
     pub reference_frame_id: Option<String>,
     pub feature_points: Vec<[f32; 2]>,
-    pub horizontal_flow_px: f64,
     pub uncertainty_notes: Vec<String>,
     pub metrics: GuidanceMetrics,
     pub auto_trigger_shutter: bool,
@@ -86,6 +89,8 @@ pub struct GuidanceAdvice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewRuntimeFlags {
+    #[serde(default)]
+    pub local_camera: Option<LocalCamera>,
     #[serde(default)]
     pub saving: bool,
     #[serde(default)]
@@ -101,6 +106,12 @@ pub struct PreviewRuntimeFlags {
     pub spatial_tracking: Option<bool>,
     #[serde(default)]
     pub spatial_displacement_m: Option<f64>,
+    #[serde(default)]
+    pub angular_speed_rad_s: Option<f64>,
+    #[serde(default)]
+    pub angle_delta_deg: Option<f64>,
+    #[serde(default)]
+    pub preview_only: bool,
 }
 
 fn default_true() -> bool {
@@ -110,6 +121,7 @@ fn default_true() -> bool {
 impl Default for PreviewRuntimeFlags {
     fn default() -> Self {
         Self {
+            local_camera: None,
             saving: false,
             backgrounded: false,
             low_storage: false,
@@ -117,6 +129,9 @@ impl Default for PreviewRuntimeFlags {
             analysis_elapsed_ms: None,
             spatial_tracking: None,
             spatial_displacement_m: None,
+            angular_speed_rad_s: None,
+            angle_delta_deg: None,
+            preview_only: false,
         }
     }
 }
@@ -171,6 +186,7 @@ pub struct GuidanceThresholds {
     pub max_motion_mad: f64,
     pub min_shared_ratio: f64,
     pub min_overlap_cells: usize,
+    pub min_translation_overlap: f64,
     pub min_parallax_disp_px: f64,
     pub min_parallax_residual_px: f64,
     pub required_stable_frames: usize,
@@ -187,6 +203,7 @@ impl Default for GuidanceThresholds {
             max_motion_mad: 14.0,
             min_shared_ratio: 0.25,
             min_overlap_cells: 3,
+            min_translation_overlap: 0.70,
             min_parallax_disp_px: 3.0,
             min_parallax_residual_px: 1.6,
             required_stable_frames: 3,
@@ -198,10 +215,11 @@ impl Default for GuidanceThresholds {
 
 /// Stateful real-time guidance & auto-capture controller (CAP-P3-08 / 09).
 pub struct CaptureGuidanceEngine {
+    local: spatial::LocalMap,
     pub(crate) session_id: Option<String>,
     pub thresholds: GuidanceThresholds,
     primary_ref: Option<ReferenceAnchor>,
-    secondary_refs: Vec<ReferenceAnchor>,
+    shutter_sample: Option<GrayFrame>,
     prev_preview: Option<GrayFrame>,
     // Auto-capture state
     auto_enabled: bool,
@@ -228,10 +246,11 @@ impl Default for CaptureGuidanceEngine {
 impl CaptureGuidanceEngine {
     pub fn new(thresholds: GuidanceThresholds) -> Self {
         Self {
+            local: spatial::LocalMap::default(),
             session_id: None,
             thresholds,
             primary_ref: None,
-            secondary_refs: Vec::new(),
+            shutter_sample: None,
             prev_preview: None,
             auto_enabled: false,
             auto_degraded: false,
@@ -250,8 +269,9 @@ impl CaptureGuidanceEngine {
     }
 
     pub fn reset(&mut self) {
+        self.local = spatial::LocalMap::default();
         self.primary_ref = None;
-        self.secondary_refs.clear();
+        self.shutter_sample = None;
         self.prev_preview = None;
         self.fast_motion_streak = 0;
         self.consecutive_ready = 0;
@@ -282,7 +302,13 @@ impl CaptureGuidanceEngine {
         self.auto_enabled && !self.auto_degraded
     }
 
-    pub fn on_manual_shutter(&mut self) {
+    pub fn take_shutter_sample(&mut self, t_us: u64) -> Option<GrayFrame> {
+        self.shutter_sample.take().filter(|f| f.t_us == t_us)
+    }
+
+    pub fn on_shutter_started(&mut self) {
+        self.local.reserve();
+        self.shutter_sample.clone_from(&self.prev_preview);
         self.consecutive_ready = 0;
         self.in_flight_capture = true;
     }
@@ -306,12 +332,14 @@ impl CaptureGuidanceEngine {
     }
 
     pub fn on_pause_or_background(&mut self) {
+        // Android may start a new yaw origin after unregistering the game rotation vector.
+        self.local = spatial::LocalMap::default();
         self.consecutive_ready = 0;
         self.prev_preview = None;
         self.fast_motion_streak = 0;
     }
 
-    /// Measure the actual encoded keyframe, never a nearby live preview.
+    /// Measure the selected buffer (or a decoded thumbnail on the import path).
     pub fn keyframe_quality(&self, frame: &GrayFrame) -> capture_format::FrameQuality {
         let (sharpness, highlight_ratio, shadow_ratio, _, _) = compute_frame_stats(frame);
         let mut quality = capture_format::FrameQuality {
@@ -333,37 +361,37 @@ impl CaptureGuidanceEngine {
     }
 
     /// Commits a verified saved frame as the new primary reference anchor.
-    /// Keeps up to 2 older anchors to help recover overlap.
     pub fn on_capture_committed(&mut self, frame_id: String, frame: GrayFrame) {
         self.consecutive_ready = 0;
         self.consecutive_save_failures = 0;
         self.last_commit_t_us = Some(frame.t_us);
-        let keypoints = extract_grid_keypoints(&frame);
+        let mut keypoints = extract_grid_keypoints(&frame);
+        self.local.commit(&frame, &mut keypoints);
         let new_ref = ReferenceAnchor {
             frame_id,
             frame,
             keypoints,
         };
-        if let Some(old) = self.primary_ref.replace(new_ref) {
-            self.secondary_refs.insert(0, old);
-            self.secondary_refs.truncate(2);
-        }
+        self.primary_ref = Some(new_ref);
     }
 
     /// Records a failed save; MUST NOT advance the reference anchor.
     pub fn on_capture_failed(&mut self, reason: &str) {
+        self.local.discard();
         self.in_flight_capture = false;
+        self.shutter_sample = None;
         self.on_verification_failed(reason);
     }
 
     pub fn on_verification_failed(&mut self, reason: &str) {
+        self.local.discard();
         self.consecutive_ready = 0;
         self.consecutive_save_failures += 1;
         if self.consecutive_save_failures >= 3 {
             self.auto_degraded = true;
             self.auto_enabled = false;
             self.auto_degraded_reason = Some(format!(
-                "连续保存失败 {} 次（{reason}），已退回手动拍摄",
+                "连续保存失败 {} 次（{reason}），已暂停扫描",
                 self.consecutive_save_failures
             ));
         }
@@ -376,6 +404,7 @@ impl CaptureGuidanceEngine {
         frame: GrayFrame,
         flags: &PreviewRuntimeFlags,
     ) -> GuidanceAdvice {
+        self.local.begin();
         // Thermal / backlog protection
         if let Some(ms) = flags.analysis_elapsed_ms {
             if ms > self.thresholds.max_latency_ms {
@@ -387,7 +416,7 @@ impl CaptureGuidanceEngine {
                     self.auto_degraded = true;
                     self.auto_enabled = false;
                     self.auto_degraded_reason = Some(
-                        "实时分析延迟过高，已降低频率并退回手动拍摄".to_string(),
+                        "实时分析延迟过高，请稍后继续扫描".to_string(),
                     );
                 }
             } else {
@@ -406,7 +435,6 @@ impl CaptureGuidanceEngine {
         let mut uncertainty = Vec::new();
         let ref_id = self.primary_ref.as_ref().map(|r| r.frame_id.clone());
         let feature_points = std::cell::RefCell::new(Vec::new());
-        let horizontal_flow = std::cell::Cell::new(0.0);
 
         let base_metrics = GuidanceMetrics {
             sharpness,
@@ -442,13 +470,13 @@ impl CaptureGuidanceEngine {
                            metrics: GuidanceMetrics,
                            trigger: bool| {
             GuidanceAdvice {
+                local_view: engine.local.view.clone(),
                 kind,
                 confidence,
                 headline: headline.to_string(),
                 reason: reason.to_string(),
                 reference_frame_id: ref_id.clone(),
                 feature_points: feature_points.borrow().clone(),
-                horizontal_flow_px: horizontal_flow.get(),
                 uncertainty_notes,
                 metrics,
                 auto_trigger_shutter: trigger,
@@ -498,6 +526,12 @@ impl CaptureGuidanceEngine {
 
         if is_low_tex {
             uncertainty.push("画面纹理稀疏，清晰度与特征匹配可信度有限".to_string());
+        }
+        if flags.angular_speed_rad_s.is_some_and(|v| v > 0.55) {
+            self.consecutive_ready = 0;
+            self.prev_preview = Some(frame);
+            return make_advice(self, AdviceKind::Stabilize, ConfidenceLevel::High,
+                "转动过快，稳住手机", "陀螺仪检测到快速转动，已跳过这一帧", uncertainty, base_metrics, false);
         }
         if is_moving {
             self.consecutive_ready = 0;
@@ -561,6 +595,7 @@ impl CaptureGuidanceEngine {
 
         // The first automatic photo becomes the reference after it is saved.
         let Some(ref_anchor) = self.primary_ref.as_ref() else {
+            self.local.start(&frame, flags);
             *feature_points.borrow_mut() = normalized_points(&frame, &extract_grid_keypoints(&frame));
             let eligible = self.is_auto_enabled() && !is_low_tex
                 && self.pending_commits == 0 && !self.queue_saturated;
@@ -569,7 +604,8 @@ impl CaptureGuidanceEngine {
             } else {
                 0
             };
-            let trigger = self.consecutive_ready >= self.thresholds.required_stable_frames && eligible;
+            let trigger = self.consecutive_ready >= self.thresholds.required_stable_frames
+                && eligible && !flags.preview_only;
             if trigger {
                 self.consecutive_ready = 0;
             }
@@ -578,7 +614,9 @@ impl CaptureGuidanceEngine {
                 self,
                 AdviceKind::NeedFirstFrame,
                 if is_low_tex { ConfidenceLevel::Low } else { ConfidenceLevel::High },
-                if trigger {
+                if is_low_tex {
+                    "带入边缘清晰的固定物体"
+                } else if trigger {
                     "正在拍摄第一张"
                 } else if self.is_auto_enabled() {
                     "对准主体，稳住拍摄第一张"
@@ -600,7 +638,7 @@ impl CaptureGuidanceEngine {
             TrackSummary::empty(ref_anchor.keypoints.len())
         };
         *feature_points.borrow_mut() = normalized_points(&frame, &track.points);
-        horizontal_flow.set(track.median_dx);
+        let rotation_only = self.local.observe(&ref_anchor.frame, &frame, &track, flags);
 
         let shared_ratio = if track.ref_count > 0 {
             track.matched_count as f64 / track.ref_count as f64
@@ -613,8 +651,11 @@ impl CaptureGuidanceEngine {
             MotionKind::Uncertain
         } else if shared_ratio < self.thresholds.min_shared_ratio
             || track.overlap_cells < self.thresholds.min_overlap_cells
+            || track.translation_overlap < self.thresholds.min_translation_overlap
         {
             MotionKind::InsufficientOverlap
+        } else if rotation_only {
+            MotionKind::PureRotationOrUniform
         } else if flags.spatial_displacement_m.is_some_and(|distance| distance < 0.05) {
             MotionKind::Stationary
         } else if flags.spatial_displacement_m.is_some_and(|distance| distance >= 0.08)
@@ -658,7 +699,7 @@ impl CaptureGuidanceEngine {
                     AdviceKind::Stabilize,
                     ConfidenceLevel::Low,
                     "证据不足，请带入更多固定纹理",
-                    "当前参照或画面特征太少，仅保留手动快门，不判定已移动",
+                    "参照特征不足，可在菜单重新建立参照",
                     uncertainty,
                     metrics,
                     false,
@@ -732,18 +773,29 @@ impl CaptureGuidanceEngine {
                 };
                 let cooldown_ok = last_t
                     .is_none_or(|prev| frame.t_us.saturating_sub(prev) >= self.thresholds.cooldown_us);
+                if is_low_tex {
+                    self.consecutive_ready = 0;
+                    return make_advice(self, AdviceKind::Stabilize, ConfidenceLevel::Low,
+                        "带入更多门框或固定边缘", "当前纹理不足，暂停选帧", uncertainty, metrics, false);
+                }
+                // A six-degree turn or 10% image motion can shorten the dwell, but
+                // neither substitutes for shared features and actual parallax.
+                let new_view = flags.angle_delta_deg.is_some_and(|angle| angle >= 6.0)
+                    || track.median_disp_px >= frame.width.min(frame.height) as f64 * 0.10;
+                let dwell = if new_view { 2 } else { self.thresholds.required_stable_frames };
                 let trigger = self.is_auto_enabled()
+                    && !flags.preview_only && self.pending_commits == 0
                     && !self.in_flight_capture
                     && !self.queue_saturated
                     && cooldown_ok
-                    && self.consecutive_ready >= self.thresholds.required_stable_frames;
+                    && self.consecutive_ready >= dwell;
                 if trigger {
                     self.consecutive_ready = 0;
                 }
                 make_advice(
                     self,
                     AdviceKind::ReadyForCapture,
-                    if is_low_tex { ConfidenceLevel::Medium } else { ConfidenceLevel::High },
+                    ConfidenceLevel::High,
                     if trigger {
                         "已自动触发拍摄，保持片刻"
                     } else {
@@ -902,37 +954,23 @@ fn corner_response(frame: &GrayFrame, x: usize, y: usize) -> f64 {
 }
 
 fn zncc(a: &GrayFrame, ax: usize, ay: usize, b: &GrayFrame, bx: usize, by: usize) -> f64 {
-    let r = PATCH_RADIUS;
-    let mut mean_a = 0.0;
-    let mut mean_b = 0.0;
-    let count = ((2 * r + 1) * (2 * r + 1)) as f64;
-    for dy in -r..=r {
-        for dx in -r..=r {
-            mean_a += a.get((ax as isize + dx) as usize, (ay as isize + dy) as usize);
-            mean_b += b.get((bx as isize + dx) as usize, (by as isize + dy) as usize);
+    let r = PATCH_RADIUS as usize;
+    let n = (2*r+1).pow(2) as i32;
+    let (mut sa, mut sb, mut aa, mut bb, mut ab) = (0, 0, 0, 0, 0);
+    for row in 0..=2*r {
+        let i = (ay-r+row)*a.width + ax-r;
+        let j = (by-r+row)*b.width + bx-r;
+        for (&x, &y) in a.luma[i..=i+2*r].iter().zip(&b.luma[j..=j+2*r]) {
+            let (x,y) = (i32::from(x), i32::from(y));
+            sa += x;
+            sb += y;
+            aa += x*x;
+            bb += y*y;
+            ab += x*y;
         }
     }
-    mean_a /= count;
-    mean_b /= count;
-
-    let mut num = 0.0;
-    let mut den_a = 0.0;
-    let mut den_b = 0.0;
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let da = a.get((ax as isize + dx) as usize, (ay as isize + dy) as usize) - mean_a;
-            let db = b.get((bx as isize + dx) as usize, (by as isize + dy) as usize) - mean_b;
-            num += da * db;
-            den_a += da * da;
-            den_b += db * db;
-        }
-    }
-    let denom = (den_a * den_b).sqrt();
-    if denom < 1e-6 {
-        -1.0
-    } else {
-        num / denom
-    }
+    let denom = (f64::from(aa*n-sa*sa) * f64::from(bb*n-sb*sb)).sqrt();
+    if denom == 0.0 { -1.0 } else { f64::from(ab*n-sa*sb) / denom }
 }
 
 fn match_best_patch(
@@ -954,6 +992,7 @@ fn match_best_patch(
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let score = zncc(src, sx, sy, dst, x, y);
+            if score == 1.0 && x == sx && y == sy { return Some((x, y, score)); }
             if score > best_score {
                 best_score = score;
                 best_pos = Some((x, y));
@@ -964,11 +1003,12 @@ fn match_best_patch(
 }
 
 struct TrackSummary {
+    origins: Vec<(usize, usize)>,
     points: Vec<(usize, usize)>,
-    median_dx: f64,
     ref_count: usize,
     matched_count: usize,
     overlap_cells: usize,
+    translation_overlap: f64,
     median_disp_px: f64,
     parallax_residual_px: f64,
 }
@@ -976,11 +1016,12 @@ struct TrackSummary {
 impl TrackSummary {
     fn empty(ref_count: usize) -> Self {
         Self {
+            origins: Vec::new(),
             points: Vec::new(),
-            median_dx: 0.0,
             ref_count,
             matched_count: 0,
             overlap_cells: 0,
+            translation_overlap: 0.0,
             median_disp_px: 0.0,
             parallax_residual_px: 0.0,
         }
@@ -1002,6 +1043,7 @@ fn track_keypoints_bidirectional(
     cur_frame: &GrayFrame,
 ) -> TrackSummary {
     let mut flows: Vec<(f64, f64)> = Vec::new();
+    let mut origins = Vec::new();
     let mut points = Vec::new();
     let mut cells = [false; GRID_DIM * GRID_DIM];
 
@@ -1019,6 +1061,7 @@ fn track_keypoints_bidirectional(
             continue;
         }
         flows.push((dx as f64 - sx as f64, dy as f64 - sy as f64));
+        origins.push((sx, sy));
         points.push((dx, dy));
         let cx = (sx * GRID_DIM / ref_frame.width).min(GRID_DIM - 1);
         let cy = (sy * GRID_DIM / ref_frame.height).min(GRID_DIM - 1);
@@ -1042,10 +1085,13 @@ fn track_keypoints_bidirectional(
     // Use p80 residual so foreground objects covering ~20–40% of the frame
     // still register genuine 3D parallax against a distant background.
     TrackSummary {
+        origins,
         points,
-        median_dx: med_dx,
         ref_count: keypoints.len(),
         matched_count: flows.len(),
+        // Bounding-box overlap under a translation model, independent of the matched feature ratio.
+        translation_overlap: (1.0 - med_dx.abs() / cur_frame.width as f64)
+            * (1.0 - med_dy.abs() / cur_frame.height as f64),
         overlap_cells: cells.iter().filter(|&&v| v).count(),
         median_disp_px: percentile_f64(disps, 0.5),
         parallax_residual_px: percentile_f64(residuals, 0.8),
@@ -1066,7 +1112,7 @@ mod tests {
     /// Generates a textured non-periodic synthetic scene with two depth planes
     /// (background pseudo-random noise + foreground unique textured blocks) so
     /// pure shift vs 3D parallax can be tested without periodic aliasing.
-    fn synthetic_scene(w: usize, h: usize, bg_shift_x: isize, fg_shift_x: isize) -> GrayFrame {
+    pub(super) fn synthetic_scene(w: usize, h: usize, bg_shift_x: isize, fg_shift_x: isize) -> GrayFrame {
         let mut luma = vec![120u8; w * h];
         let hash_val = |x: isize, y: isize| -> u8 {
             let mut v = (x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)) as u32;
@@ -1095,6 +1141,34 @@ mod tests {
             }
         }
         GrayFrame::new(w, h, luma, 0).unwrap()
+    }
+
+    #[test]
+    fn imu_and_candidate_gate_never_override_visual_checks() {
+        let mut engine = CaptureGuidanceEngine::default();
+        engine.set_auto_enabled(true);
+        let sharp = synthetic_scene(128, 96, 0, 0);
+        let mut flags = PreviewRuntimeFlags { angular_speed_rad_s: Some(0.8), ..Default::default() };
+        for _ in 0..5 {
+            let a = engine.analyze_frame(sharp.clone(), &flags);
+            assert_eq!(a.kind, AdviceKind::Stabilize);
+            assert!(!a.auto_trigger_shutter);
+        }
+        flags.angular_speed_rad_s = None;
+        flags.preview_only = true;
+        for _ in 0..6 { assert!(!engine.analyze_frame(sharp.clone(), &flags).auto_trigger_shutter); }
+        flags.preview_only = false;
+        assert!(engine.analyze_frame(sharp.clone(), &flags).auto_trigger_shutter);
+        engine.on_capture_committed("ref".into(), sharp);
+        flags.angle_delta_deg = Some(7.0);
+        let mut turned = synthetic_scene(128, 96, 5, 5);
+        turned.t_us = 1_500_000;
+        for _ in 0..4 { assert!(!engine.analyze_frame(turned.clone(), &flags).auto_trigger_shutter); }
+        let mut par = synthetic_scene(128, 96, 1, 7);
+        par.t_us = 2_000_000;
+        engine.on_pause_or_background();
+        assert!(!engine.analyze_frame(par.clone(), &flags).auto_trigger_shutter);
+        assert!(engine.analyze_frame(par, &flags).auto_trigger_shutter);
     }
 
     #[test]
@@ -1159,7 +1233,7 @@ mod tests {
             assert!(!engine.analyze_frame(sharp.clone(), &tracking).auto_trigger_shutter);
         }
         assert!(engine.analyze_frame(sharp.clone(), &tracking).auto_trigger_shutter);
-        engine.on_manual_shutter();
+        engine.on_shutter_started();
         assert!(!engine.analyze_frame(sharp.clone(), &tracking).auto_trigger_shutter);
         engine.on_shutter_finished(Some(0));
         engine.set_pending_commits(1, false);
@@ -1238,6 +1312,25 @@ mod tests {
     }
 
     #[test]
+    fn shutter_preserves_only_the_selected_preview_until_verification() {
+        let mut engine = CaptureGuidanceEngine::default();
+        let mut selected = synthetic_scene(128, 96, 0, 0);
+        selected.t_us = 1_000_000;
+        let mut later = synthetic_scene(128, 96, 2, 8);
+        later.t_us = 1_200_000;
+        engine.analyze_frame(selected.clone(), &PreviewRuntimeFlags::default());
+        engine.on_shutter_started();
+        engine.on_shutter_finished(Some(selected.t_us));
+        engine.analyze_frame(later.clone(), &PreviewRuntimeFlags::default());
+        let saved = engine.take_shutter_sample(selected.t_us).unwrap();
+        assert_eq!(saved.luma, selected.luma);
+        assert!(engine.take_shutter_sample(selected.t_us).is_none());
+        engine.on_shutter_started();
+        assert!(engine.take_shutter_sample(selected.t_us).is_none());
+        assert!(engine.take_shutter_sample(later.t_us).is_none());
+    }
+
+    #[test]
     fn guidance_continues_while_background_commits_pending() {
         let mut engine = CaptureGuidanceEngine::default();
         engine.set_auto_enabled(true);
@@ -1246,7 +1339,7 @@ mod tests {
 
         let par = synthetic_scene(128, 96, 8, 5);
         // Hardware shutter finishes while background verification is still queued.
-        engine.on_manual_shutter();
+        engine.on_shutter_started();
         engine.on_shutter_finished(Some(1_000_000));
         engine.set_pending_commits(1, false);
 

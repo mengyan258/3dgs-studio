@@ -202,7 +202,7 @@ fn pinhole_focal_and_pp(cam: &ColmapCamera) -> Result<(f64, f64, f64, f64), Stri
         ColmapCameraModel::SimplePinhole | ColmapCameraModel::SimpleRadial | ColmapCameraModel::Radial => {
             Ok((cam.params[0], cam.params[0], cam.params[1], cam.params[2]))
         }
-        ColmapCameraModel::Pinhole | ColmapCameraModel::OpenCv => {
+        ColmapCameraModel::Pinhole | ColmapCameraModel::OpenCv | ColmapCameraModel::FullOpenCv => {
             Ok((cam.params[0], cam.params[1], cam.params[2], cam.params[3]))
         }
         other => Err(format!("粗模深度反投影暂不支持镜头模型 {}", other.as_str())),

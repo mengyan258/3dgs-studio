@@ -26,13 +26,15 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct GeometryRunRequest {
     pub project_dir: String,
-    pub engine: String, // "colmap" | "vggt"
+    pub engine: String, // "colmap" | "vggt" | "mast3r"
     pub selected_media_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub base_geometry_run_id: Option<String>,
     // COLMAP options
     pub camera_type: Option<String>,
     pub matcher_type: Option<String>,
+    #[serde(default)]
+    pub mapper_type: colmap::MapperType,
     pub use_gpu_colmap: Option<bool>,
     #[serde(default)]
     pub use_capture_priors: Option<bool>,

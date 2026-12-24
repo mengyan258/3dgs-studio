@@ -40,7 +40,7 @@ export interface CapturePlatformBridge {
   }>;
   stopPreview(): Promise<void>;
   markLink?(sessionId: string, frameId: string): Promise<void>;
-  takeKeyframe(sessionId: string, projectId: string, route?: {
+  takeKeyframe(sessionId: string, projectId: string, candidateId: string, route?: {
     scene: SceneKind; stepId?: string | null; linkFrameId?: string;
     sourceSessionId?: string | null;
   }): Promise<{
@@ -99,9 +99,10 @@ export interface CapturePlatformBridge {
   }): Promise<void>;
   resetGuidance?(sessionId: string): Promise<void>;
   requestArService?(): Promise<string>;
-  setKeyframeCollection?(enabled: boolean, imu?: boolean): Promise<void>;
-  pollGuidance?(flags: { lowStorage: boolean; analysisElapsedMs?: number }): Promise<LiveGuidance | null>;
-  getRoutePlan?(projectId: string, sceneKind?: SceneKind, expectedViewNote?: string): Promise<CaptureRoutePlan>;
+  setKeyframeCollection?(enabled: boolean, imu?: boolean, sessionId?: string): Promise<void>;
+  pollGuidance?(sessionId: string, flags: { lowStorage: boolean; analysisElapsedMs?: number }): Promise<LiveGuidance | null>;
+  addFreeStep?(projectId: string, label: string): Promise<void>;
+  getRoutePlan?(projectId: string, sceneKind?: SceneKind, expectedViewNote?: string, template?: boolean): Promise<CaptureRoutePlan>;
   updateRouteStep?(
     projectId: string,
     stepId: string,
@@ -163,8 +164,8 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async markLink(sessionId, frameId) {
       await invoke("capture_mark_link", { sessionId, frameId });
     },
-    async takeKeyframe(sessionId, projectId, route) {
-      return invoke("capture_take_keyframe", { sessionId, projectId, route });
+    async takeKeyframe(sessionId, projectId, candidateId, route) {
+      return invoke("capture_take_keyframe", { sessionId, projectId, candidateId, route });
     },
     async flushPendingFrames() {
       await invoke("capture_flush_pending");
@@ -346,14 +347,18 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async requestArService() {
       return invoke<string>("capture_request_ar_service");
     },
-    async setKeyframeCollection(enabled, imu) {
-      await invoke("capture_set_collection", { enabled, imu });
+    async setKeyframeCollection(enabled, imu, sessionId) {
+      await invoke("capture_set_collection", { enabled, imu, sessionId });
     },
-    async pollGuidance(flags) {
-      return invoke<LiveGuidance | null>("capture_poll_guidance", { flags });
+    async pollGuidance(sessionId, flags) {
+      return invoke<LiveGuidance | null>("capture_poll_guidance", { sessionId, flags });
     },
-    async getRoutePlan(projectId, sceneKind, expectedViewNote) {
+    async addFreeStep(projectId, label) {
+      await invoke("capture_add_free_step", { projectId, label });
+    },
+    async getRoutePlan(projectId, sceneKind, expectedViewNote, template = false) {
       return invoke<CaptureRoutePlan>("capture_get_route_plan", {
+        template,
         projectId,
         sceneKind: sceneKind ?? null,
         expectedViewNote: expectedViewNote ?? null,
@@ -463,7 +468,15 @@ export function createDevSimulatorBridge(): CapturePlatformBridge {
       permission = "granted";
       return permission;
     },
-    async startPreview() { return { mode: "visual", supportsAuto: false }; },
+    async startPreview() { return { mode: "visual", supportsAuto: true }; },
+    async pollGuidance() {
+      return {
+        kind: seq ? "readyForCapture" : "needFirstFrame",
+        headline: "模拟取景", reason: "开发模式",
+        autoTriggerShutter: true, candidateId: String(seq + 1),
+        autoDegraded: false, recommendedFps: 1,
+      };
+    },
     async stopPreview() {},
     async takeKeyframe() {
       seq += 1;

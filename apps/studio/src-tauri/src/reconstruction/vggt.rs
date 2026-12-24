@@ -22,7 +22,7 @@ use tokio::sync::{oneshot, Mutex};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct VggtJsonEvent {
+struct GeometryJsonEvent {
     #[allow(dead_code)]
     project_id: Option<String>,
     #[allow(dead_code)]
@@ -38,8 +38,8 @@ struct VggtJsonEvent {
 fn phase_label_for_stage(stage: &str) -> &'static str {
     match stage {
         "prepare" => "准备输入清单",
-        "load_model" => "加载 VGGT 权重",
-        "infer" => "VGGT 几何推理",
+        "load_model" => "加载模型权重",
+        "infer" => "几何推理",
         "ba" => "光束法平差 (BA)",
         "export" => "导出 COLMAP 稀疏模型",
         "validate" => "校验几何产物",
@@ -48,27 +48,29 @@ fn phase_label_for_stage(stage: &str) -> &'static str {
     }
 }
 
-pub async fn execute_vggt_run(
+pub async fn execute_ai_run(
     manager: &ProcessManager,
     app: &AppHandle,
     project_dir: &Path,
     req: &GeometryRunRequest,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<Option<(String, PathBuf, GeometryQualityReport, ColmapSparseSnapshot)>, String> {
-    if !cfg!(windows) {
+    let mast3r = req.engine.eq_ignore_ascii_case("mast3r");
+    let (engine, label) = if mast3r { ("mast3r", "MASt3R") } else { ("vggt", "VGGT") };
+    if !mast3r && !cfg!(windows) {
         return Err("VGGT 首版仅支持 Windows + NVIDIA CUDA 平台，请改用 COLMAP".to_string());
     }
 
     let cfg = load_tools_config();
     let (python_exe, _) = resolve_ai_python_path(&cfg)
         .ok_or_else(|| "未配置独立 AI Python 环境，请在「工具链设置」中配置 Python 路径".to_string())?;
-    let adapter_script = resolve_python_script("vggt_adapter.py")
-        .ok_or_else(|| "未找到 vggt_adapter.py 适配器脚本".to_string())?;
+    let adapter_script = resolve_python_script(&format!("{engine}_adapter.py"))
+        .ok_or_else(|| format!("未找到 {engine}_adapter.py 适配器脚本"))?;
     let cache_dir = resolve_ai_cache_dir(&cfg);
     let _ = std::fs::create_dir_all(&cache_dir);
 
     let max_frames = req.max_frames.unwrap_or(24).clamp(2, 200);
-    let use_ba = req.use_ba.unwrap_or(false);
+    let use_ba = !mast3r && req.use_ba.unwrap_or(false);
     let seed = req.seed.unwrap_or(42);
     let conf_thres = req.conf_thres.unwrap_or(5.0);
     let max_points = req.max_points.unwrap_or(100_000);
@@ -77,7 +79,11 @@ pub async fn execute_vggt_run(
     let query_frame_num = req.query_frame_num.unwrap_or(8);
     let max_query_pts = req.max_query_pts.unwrap_or(4096);
     let shared_camera = req.shared_camera.unwrap_or(false);
-    let save_depth_diag = req.save_depth_diag.unwrap_or(false);
+    let save_depth_diag = !mast3r && req.save_depth_diag.unwrap_or(false);
+    let assets = if mast3r {
+        Some(crate::env_detector::mast3r_assets(&cache_dir)
+            .ok_or("缺少 MASt3R 离线源码、权重或 SHA-256 文件，请检查工具目录")?)
+    } else { None };
 
     // If user didn't pass explicit selected_media_ids, apply our uniform + sharpness keyframe selector
     // without mutating original media_items keep statuses.
@@ -89,7 +95,7 @@ pub async fn execute_vggt_run(
     };
 
     let config_val = serde_json::json!({
-        "engine": "vggt",
+        "engine": engine,
         "useBa": use_ba,
         "maxFrames": max_frames,
         "seed": seed,
@@ -106,7 +112,7 @@ pub async fn execute_vggt_run(
     let config_json = serde_json::to_string_pretty(&config_val).unwrap_or_default();
 
     let (run_id, run_dir) =
-        allocate_next_geometry_run(project_dir, "vggt", Some(&config_json), None)?;
+        allocate_next_geometry_run(project_dir, engine, Some(&config_json), None)?;
     let _ = std::fs::write(run_dir.join("config.json"), &config_json);
 
     let dataset_dir = run_dir.join("dataset");
@@ -176,26 +182,28 @@ pub async fn execute_vggt_run(
     if save_depth_diag {
         args.push("--save-depth-diag".to_string());
     }
-    if let Some(ref ckpt) = cfg.vggt_checkpoint_path {
-        if !ckpt.trim().is_empty() {
-            args.push("--checkpoint".to_string());
-            args.push(ckpt.clone());
+    if let Some((repo, model, hash)) = assets {
+        args.extend([
+            "--repo".into(), repo.to_string_lossy().into_owned(),
+            "--checkpoint".into(), model.to_string_lossy().into_owned(),
+            "--checkpoint-sha256".into(), hash,
+        ]);
+    } else {
+        for (option, value) in [
+            ("--checkpoint", cfg.vggt_checkpoint_path),
+            ("--checkpoint-sha256", cfg.vggt_checkpoint_sha256),
+            ("--vggt-repo", cfg.vggt_repo_path),
+        ] {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                args.extend([option.into(), value]);
+            }
         }
     }
-    if let Some(ref sha) = cfg.vggt_checkpoint_sha256 {
-        if !sha.trim().is_empty() {
-            args.push("--checkpoint-sha256".to_string());
-            args.push(sha.clone());
-        }
-    }
-    if let Some(ref repo) = cfg.vggt_repo_path {
-        if !repo.trim().is_empty() {
-            args.push("--vggt-repo".to_string());
-            args.push(repo.clone());
-        }
-    }
-
     let mut cmd = Command::new(&python_exe);
+    if mast3r {
+        cmd.env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1")
+            .env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH");
+    }
     cmd.args(&args)
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
@@ -214,15 +222,15 @@ pub async fn execute_vggt_run(
 
     emit_stage_log(
         app,
-        "vggt",
-        format!("[Studio] [{run_id}] 启动 VGGT 几何重建 (frames={img_count}, use_ba={use_ba})..."),
+        engine,
+        format!("[Studio] [{run_id}] 启动 {label} 几何重建 (frames={img_count}, use_ba={use_ba})..."),
     );
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
-            return Err(format!("无法启动 VGGT Python 进程: {e}"));
+            return Err(format!("无法启动 {label} Python 进程: {e}"));
         }
     };
 
@@ -285,7 +293,7 @@ pub async fn execute_vggt_run(
                             use std::io::Write;
                             let _ = writeln!(f, "{line}");
                         }
-                        if let Ok(ev) = serde_json::from_str::<VggtJsonEvent>(&line) {
+                        if let Ok(ev) = serde_json::from_str::<GeometryJsonEvent>(&line) {
                             if let Some(pv) = ev.peak_vram_mb {
                                 *vram_h.lock().await = Some(pv);
                             }
@@ -294,12 +302,12 @@ pub async fn execute_vggt_run(
                             }
                             let st = ev.stage.as_deref().unwrap_or("infer");
                             let msg = ev.message.clone().unwrap_or_else(|| line.clone());
-                            let formatted = format!("[VGGT/{st}] {msg}");
-                            crate::app_logger::log_line("vggt", "stdout", &formatted);
+                            let formatted = format!("[{label}/{st}] {msg}");
+                            crate::app_logger::log_line(engine, "stdout", &formatted);
                             let _ = app_h.emit(
                                 "process-log",
                                 ProcessLogPayload {
-                                    stage: "vggt".to_string(),
+                                    stage: engine.to_string(),
                                     stream: "stdout".to_string(),
                                     line: formatted,
                                 },
@@ -310,7 +318,7 @@ pub async fn execute_vggt_run(
                                 GeometryProgressPayload {
                                     project_id: pid_c.clone(),
                                     run_id: rid_c.clone(),
-                                    engine: "vggt".to_string(),
+                                    engine: engine.to_string(),
                                     phase: st.to_string(),
                                     phase_label: phase_label_for_stage(st).to_string(),
                                     phase_percent: pct,
@@ -324,11 +332,11 @@ pub async fn execute_vggt_run(
                                 },
                             );
                         } else {
-                            crate::app_logger::log_line("vggt", "stdout", &line);
+                            crate::app_logger::log_line(engine, "stdout", &line);
                             let _ = app_h.emit(
                                 "process-log",
                                 ProcessLogPayload {
-                                    stage: "vggt".to_string(),
+                                    stage: engine.to_string(),
                                     stream: "stdout".to_string(),
                                     line,
                                 },
@@ -381,11 +389,11 @@ pub async fn execute_vggt_run(
                             use std::io::Write;
                             let _ = writeln!(f, "[stderr] {line}");
                         }
-                        crate::app_logger::log_line("vggt", "stderr", &line);
+                        crate::app_logger::log_line(engine, "stderr", &line);
                         let _ = app_h.emit(
                             "process-log",
                             ProcessLogPayload {
-                                stage: "vggt".to_string(),
+                                stage: engine.to_string(),
                                 stream: "stderr".to_string(),
                                 line,
                             },
@@ -433,8 +441,8 @@ pub async fn execute_vggt_run(
     }
 
     let exit = status_res
-        .ok_or_else(|| "VGGT 进程等待异常".to_string())?
-        .map_err(|e| format!("等待 VGGT 进程失败: {e}"))?;
+        .ok_or_else(|| format!("{label} 进程等待异常"))?
+        .map_err(|e| format!("等待 {label} 进程失败: {e}"))?;
 
     if !exit.success() {
         update_geometry_run_status(
@@ -457,7 +465,7 @@ pub async fn execute_vggt_run(
             ));
         }
         return Err(format!(
-            "VGGT 执行失败 (code={:?}): {}",
+            "{label} 执行失败 (code={:?}): {}",
             exit.code(),
             msg_opt.unwrap_or_else(|| "请查看下方日志详情".to_string())
         ));
@@ -466,9 +474,9 @@ pub async fn execute_vggt_run(
     let elapsed = start_time.elapsed().as_secs_f64();
     let peak_vram_mb = *peak_vram_holder.lock().await;
 
-    // Read vggt_meta.json produced by adapter to enrich toolInfo
+    // Each adapter records its own runtime and model provenance.
     let mut tool_info = ArtifactToolInfo::default();
-    if let Ok(raw_meta) = std::fs::read_to_string(run_dir.join("vggt_meta.json")) {
+    if let Ok(raw_meta) = std::fs::read_to_string(run_dir.join(format!("{engine}_meta.json"))) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw_meta) {
             if let Some(ti) = v.get("toolInfo") {
                 tool_info.engine_commit = ti.get("engineCommit").and_then(|x| x.as_str()).map(str::to_string);
@@ -486,7 +494,7 @@ pub async fn execute_vggt_run(
     let (report, mut final_snap, artifact_path) = match finalize_geometry_artifact(
         &run_id,
         &run_dir,
-        "vggt",
+        engine,
         &manifest,
         &config_json,
         tool_info,
@@ -534,7 +542,7 @@ pub async fn execute_vggt_run(
         GeometryProgressPayload {
             project_id,
             run_id: run_id.clone(),
-            engine: "vggt".to_string(),
+            engine: engine.to_string(),
             phase: "done".to_string(),
             phase_label: "重建完成".to_string(),
             phase_percent: 100.0,

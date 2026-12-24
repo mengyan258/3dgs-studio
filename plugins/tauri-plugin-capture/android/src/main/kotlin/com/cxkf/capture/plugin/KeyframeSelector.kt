@@ -9,8 +9,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.abs
 
-/** One full-resolution candidate in memory. Camera buffers are released by
- * their caller immediately; JPEG encoding runs on a separate executor. */
+/** The best frame in the current window and one frame reserved for Rust analysis.
+ * A reserved buffer is immutable until the next poll or JPEG handoff. */
 internal class KeyframeSelector {
     data class Plane(val buffer: ByteBuffer, val rowStride: Int, val pixelStride: Int)
     data class Candidate(
@@ -19,7 +19,6 @@ internal class KeyframeSelector {
         val rotation: Int,
         val geometry: JSObject,
         val nv21: ByteArray,
-        val signature: IntArray,
         val score: Double,
         val receivedNs: Long,
         val depth: DepthPacket?,
@@ -46,8 +45,8 @@ internal class KeyframeSelector {
     private var collecting = false
     private var lastOfferedNs = 0L
     private var firstCandidateNs = 0L
-    private var lastAcceptedNs = 0L
-    private var previousView: IntArray? = null
+    private var reserved: Candidate? = null
+    private var spare: ByteArray? = null
     private var previousSample: IntArray? = null
     private var best: Candidate? = null
 
@@ -60,9 +59,9 @@ internal class KeyframeSelector {
             lastOfferedNs = 0
             firstCandidateNs = 0
         }
-        if (reset) {
-            previousView = null
-            lastAcceptedNs = 0
+        if (reset || !enabled) {
+            reserved = null
+            spare = null
         }
     }
 
@@ -112,9 +111,6 @@ internal class KeyframeSelector {
         if (last == null || difference(last, signature) > 18.0) return
         val clipped = luma.count { it <= 20 || it >= 237 }.toDouble() / luma.size
         if (clipped > 0.88) return
-        val previous = previousView
-        if (previous != null && !isNewView(previous, signature)) return
-        if (timestampNs - lastAcceptedNs < 600_000_000L) return
         var edges = 0.0
         for (row in 1 until rows - 1) {
             for (col in 1 until cols - 1) {
@@ -123,26 +119,42 @@ internal class KeyframeSelector {
             }
         }
         val score = edges / ((cols - 2) * (rows - 2)) * (1 - clipped)
-        if (score < 2.0 || score <= (best?.score ?: 0.0)) return
+        if (score < 2.0) return
+        val old = best
+        if (old != null && score <= old.score && receivedNs - old.receivedNs < 300_000_000L) return
         val geometry = calibration().apply {
             put("timestampNs", timestampNs)
             put("width", width)
             put("height", height)
             put("rotationDegrees", rotation)
         }
-        val bytes = copyNv21(width, height, planes)
+        // Reuse full-size arrays. At 12 MP each new NV21 allocation would cost 18 MB.
+        val size = width * height * 3 / 2
+        val bytes = old?.nv21?.takeIf { it.size == size } ?: spare?.takeIf { it.size == size }
+            ?.also { spare = null } ?: ByteArray(size)
+        copyNv21(width, height, planes, bytes)
         if (best == null) firstCandidateNs = timestampNs
-        best = Candidate(width, height, rotation, geometry, bytes, signature, score, receivedNs, depth?.invoke())
+        best = Candidate(width, height, rotation, geometry, bytes, score, receivedNs, depth?.invoke())
     }
 
     @Synchronized
-    fun take(): Candidate? {
+    fun reserve(): Candidate? {
+        reserved?.let { spare = it.nv21 }
+        reserved = null
         val candidate = best ?: return null
-        if (!collecting || lastOfferedNs - firstCandidateNs < 220_000_000L) return null
+        if (!collecting || lastOfferedNs - firstCandidateNs < 95_000_000L) return null
         best = null
-        previousView = candidate.signature
-        lastAcceptedNs = candidate.geometry.getLong("timestampNs")
+        if (android.os.SystemClock.elapsedRealtimeNanos() - candidate.receivedNs > 450_000_000L) return null
+        reserved = candidate
         return candidate
+    }
+
+    @Synchronized
+    fun take(id: String): Candidate? {
+        val candidate = reserved ?: return null
+        if (!collecting || candidate.geometry.getLong("timestampNs").toString() != id) return null
+        reserved = null
+        return candidate.takeIf { android.os.SystemClock.elapsedRealtimeNanos() - it.receivedNs < 1_500_000_000L }
     }
 
     private fun difference(a: IntArray, b: IntArray): Double {
@@ -152,24 +164,7 @@ internal class KeyframeSelector {
         return error / a.size
     }
 
-    private fun isNewView(a: IntArray, b: IntArray): Boolean {
-        if (difference(a, b) < 6.0) return false
-        // Match the 9x8 horizontal gradient used in the final quality check.
-        // Ignore weak sign flips from nearly flat regions.
-        var flips = 0
-        for (row in 0 until 8) {
-            for (col in 0 until 8) {
-                val i = row * 9 + col
-                val before = a[i] - a[i + 1]
-                val after = b[i] - b[i + 1]
-                if ((before > 0) != (after > 0) && abs(before - after) >= 5) flips++
-            }
-        }
-        return flips >= 6
-    }
-
-    private fun copyNv21(width: Int, height: Int, planes: List<Plane>): ByteArray {
-        val out = ByteArray(width * height * 3 / 2)
+    private fun copyNv21(width: Int, height: Int, planes: List<Plane>, out: ByteArray) {
         val y = planes[0]
         val yBuffer = y.buffer.duplicate()
         val yBase = yBuffer.position()
@@ -190,6 +185,5 @@ internal class KeyframeSelector {
                 out[output++] = u.buffer.get(uStart + col * u.pixelStride)
             }
         }
-        return out
     }
 }

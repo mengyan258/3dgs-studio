@@ -86,7 +86,7 @@ pub fn camera_forward_world(qvec: [f64; 4]) -> Result<[f64; 3], String> {
 
 /// Project a world 3D point into pixel coordinates using the camera's exact intrinsic/distortion model.
 ///
-/// Supports `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, and `OPENCV`.
+/// Supports `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, and `FULL_OPENCV`.
 /// Other models return `ProjectionFailure::UnsupportedCameraModel` rather than guessing pinhole.
 pub fn project_world_point(
     camera: &ColmapCamera,
@@ -142,7 +142,7 @@ pub fn project_world_point(
             let radial = 1.0 + k1 * r2 + k2 * r2 * r2;
             (f * xn * radial + cx, f * yn * radial + cy)
         }
-        ColmapCameraModel::OpenCv => {
+        ColmapCameraModel::OpenCv | ColmapCameraModel::FullOpenCv => {
             let [fx, fy, cx, cy, k1, k2, p1, p2] = [
                 camera.params[0],
                 camera.params[1],
@@ -155,7 +155,17 @@ pub fn project_world_point(
             ];
             let r2 = xn * xn + yn * yn;
             let r4 = r2 * r2;
-            let radial = 1.0 + k1 * r2 + k2 * r4;
+            let mut radial = 1.0 + k1 * r2 + k2 * r4;
+            if camera.model == ColmapCameraModel::FullOpenCv {
+                let r6 = r4 * r2;
+                let denom = 1.0 + camera.params[9] * r2 + camera.params[10] * r4 + camera.params[11] * r6;
+                if denom.abs() < 1e-12 {
+                    return Err(ProjectionFailure::InvalidProjectionParameters {
+                        reason: "FULL_OPENCV 径向畸变分母接近零".into(),
+                    });
+                }
+                radial = (radial + camera.params[8] * r6) / denom;
+            }
             let dx = 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn);
             let dy = p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn;
             let xd = xn * radial + dx;
@@ -369,6 +379,7 @@ pub fn run_projection_self_check(model: &ColmapObservationModel) -> ProjectionSe
                     | ColmapCameraModel::SimpleRadial
                     | ColmapCameraModel::Radial
                     | ColmapCameraModel::OpenCv
+                    | ColmapCameraModel::FullOpenCv
             );
         if acc.unsupported > 0 {
             has_unsupported_with_obs = true;
@@ -746,6 +757,20 @@ mod tests {
         assert!((proj_world.v - proj_local.v).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_opencv_projects_the_third_radial_term_and_rational_denominator() {
+        let mut cam = ColmapCamera {
+            camera_id: 1, model: ColmapCameraModel::FullOpenCv, width: 640, height: 480,
+            params: vec![100.0, 110.0, 320.0, 240.0, 0.0, 0.0, 0.01, -0.02, 0.2, 0.5, 0.0, 0.0],
+        };
+        let project = |c: &ColmapCamera| project_world_point(c, [1.0, 0.0, 0.0, 0.0], [0.0; 3], [1.0, 0.0, 1.0]);
+        let point = project(&cam).unwrap();
+        assert!((point.u - 394.0).abs() < 1e-9);
+        assert!((point.v - 241.1).abs() < 1e-9);
+        cam.params[9] = -1.0;
+        assert!(matches!(project(&cam), Err(ProjectionFailure::InvalidProjectionParameters { .. })));
     }
 
     #[test]

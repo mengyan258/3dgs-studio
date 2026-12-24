@@ -18,7 +18,8 @@ use crate::store::{CaptureStore, FrameState};
 pub enum SceneKind {
     Object,
     Indoor,
-    Corridor,
+    Corridor, // Retain serialized projects with existing route progress.
+    Free,
     LargeScene,
 }
 
@@ -133,6 +134,17 @@ fn step(
 /// Builds a starter scene route following `Android智能采集与3DGS精度提升实施方案.md#routes`.
 /// No hardcoded angles, photo counts, or overlap percentages are enforced.
 pub fn build_default_plan(
+    project_id: &str, scene_kind: SceneKind, expected_view_note: Option<String>,
+) -> CaptureRoutePlan {
+    let mut plan = build_route_template(project_id, scene_kind, expected_view_note);
+    if matches!(scene_kind, SceneKind::Indoor | SceneKind::LargeScene) {
+        plan.title = "空间自由探索".into();
+        plan.steps.clear();
+    }
+    plan
+}
+
+pub fn build_route_template(
     project_id: &str,
     scene_kind: SceneKind,
     expected_view_note: Option<String>,
@@ -220,6 +232,7 @@ pub fn build_default_plan(
                 ),
             ],
         ),
+        SceneKind::Free => ("自由拍摄", Vec::new()),
         SceneKind::Corridor => (
             "沿路线跨区域看",
             vec![
@@ -323,6 +336,19 @@ pub fn load_plan(store: &CaptureStore, project_id: &str) -> Result<Option<Captur
     Ok(Some(plan))
 }
 
+pub fn add_free_step(plan: &mut CaptureRoutePlan, label: &str) -> Result<(), String> {
+    let label = label.trim();
+    if plan.scene_kind != SceneKind::Free || label.is_empty() || label.chars().count() > 32
+        || label.chars().any(char::is_control)
+    {
+        return Err("请为自由拍摄输入 1 到 32 个字的路段名".into());
+    }
+    let id = format!("free_{}", Uuid::new_v4().simple());
+    plan.steps.push(step(&id, label, label, 2, false, &[]));
+    plan.updated_at = now_rfc3339();
+    Ok(())
+}
+
 pub fn update_step(
     plan: &mut CaptureRoutePlan,
     step_id: &str,
@@ -357,6 +383,22 @@ pub fn update_step(
 /// Selects the next recommended viewpoint/step, excluding out-of-scope and
 /// unreachable items, prioritizing weak/pending connections first.
 pub fn select_next_viewpoint(plan: &CaptureRoutePlan) -> NextViewpointSuggestion {
+    if plan.steps.is_empty() && matches!(plan.scene_kind, SceneKind::Indoor | SceneKind::LargeScene) {
+        return NextViewpointSuggestion {
+            step_id: None, label: "自由探索空间".into(),
+            action_hint: "选一处近景和远景同时入镜，缓慢侧移，绕到遮挡物另一侧补拍".into(),
+            reason: "无需按预设路线拍摄".into(),
+            is_connection_priority: false, reference_frame_ids: vec![],
+        };
+    }
+    if plan.scene_kind == SceneKind::Free && plan.steps.is_empty() {
+        return NextViewpointSuggestion {
+            step_id: None, label: "自由拍摄".into(),
+            action_hint: "按自己的路线移动，保留相邻画面的共同细节".into(),
+            reason: "无需确认预设路段".into(),
+            is_connection_priority: false, reference_frame_ids: vec![],
+        };
+    }
     if plan.paused {
         return NextViewpointSuggestion {
             step_id: None,
@@ -503,26 +545,62 @@ pub fn build_leave_area_checklist(
         }
     }
 
+    // A transition should have a chain of at least three usable frames. Frame ids
+    // are local to a session. Do not join chains across pauses with a new reference.
+    let connections: Vec<_> = plan.steps.iter().filter(|s|
+        s.is_connection && s.status == RouteItemStatus::CapturedPendingVerify
+    ).collect();
+    let mut linked = std::collections::HashSet::new();
     // Collect blurry frames across project sessions (advisory only; never deletes)
-    if let Ok(sessions) = store.list_sessions(&plan.project_id) {
-        for sess in sessions {
-            if let Ok(frames) = store.list_frames(&sess.session_id) {
-                for f in frames {
-                    if f.state == FrameState::Committed && f.selected && f.blur_hint {
-                        items.push(LeaveAreaChecklistItem {
-                            id: format!("blur:{}:{}", sess.session_id, f.frame_id),
-                            category: "blurry_frame".to_string(),
-                            title: format!("帧 {} 清晰度偏低（建议复核或替换）", f.frame_id),
-                            detail: f
-                                .quality_note
-                                .unwrap_or_else(|| "质检提示可能模糊，可人工保留或补拍替代".to_string()),
-                            step_id: None,
-                            frame_id: Some(f.frame_id),
-                            blocking: false,
-                        });
-                    }
-                }
+    for sess in store.list_sessions(&plan.project_id)? {
+        let frames = store.list_frames(&sess.session_id)?;
+        if !connections.is_empty() && sess.kind != "reselection" {
+            let geometry = store.frame_geometry(&sess.session_id)?;
+            let mut previous: Option<(&str, &str, usize)> = None;
+            for f in frames.iter().filter(|f|
+                f.selected && f.state == FrameState::Committed && !f.blur_hint && !f.duplicate_hint
+            ) {
+                let Some(meta) = geometry.get(&f.frame_id).and_then(|g| g.metadata.as_ref()) else { continue };
+                let Some(id) = meta.route.as_ref().and_then(|r| r.step_id.as_deref()) else { continue };
+                let count = match (previous, &meta.quality) {
+                    (Some((last, step, n)), Some(q)) if step == id
+                        && q.reference_frame_id.as_deref() == Some(last)
+                        && q.matched_features >= 6
+                        && q.shared_feature_ratio.is_some_and(|r| r >= 0.25) => n + 1,
+                    _ => 1,
+                };
+                if count >= 3 { linked.insert(id.to_owned()); }
+                previous = Some((&f.frame_id, id, count));
             }
+        }
+        for f in frames {
+            if f.state == FrameState::Committed && f.selected && f.blur_hint {
+                items.push(LeaveAreaChecklistItem {
+                    id: format!("blur:{}:{}", sess.session_id, f.frame_id),
+                    category: "blurry_frame".to_string(),
+                    title: format!("帧 {} 清晰度偏低（建议复核或替换）", f.frame_id),
+                    detail: f
+                        .quality_note
+                        .unwrap_or_else(|| "质检提示可能模糊，可人工保留或补拍替代".to_string()),
+                    step_id: None,
+                    frame_id: Some(f.frame_id),
+                    blocking: false,
+                });
+            }
+        }
+    }
+
+    for s in connections {
+        if !linked.contains(&s.step_id) {
+            items.push(LeaveAreaChecklistItem {
+                id: format!("connection:{}", s.step_id),
+                category: "weak_connection".into(),
+                title: format!("{}（缺少连续匹配）", s.label),
+                detail: format!("未找到三张连续匹配的清晰照片。{}", s.action_hint),
+                step_id: Some(s.step_id.clone()),
+                frame_id: s.reference_frame_ids.last().cloned(),
+                blocking: true,
+            });
         }
     }
 
@@ -550,7 +628,7 @@ mod tests {
         let store = CaptureStore::open(&dir).unwrap();
         let proj = store.create_project("两间房测试").unwrap();
 
-        let mut plan = build_default_plan(&proj.project_id, SceneKind::Indoor, Some("厨房到客厅".into()));
+        let mut plan = build_route_template(&proj.project_id, SceneKind::Indoor, Some("厨房到客厅".into()));
         assert_eq!(select_next_viewpoint(&plan).step_id.as_deref(), Some("in_entry_ref"));
         plan.steps[0].status = RouteItemStatus::VerifiedByStudio;
         let next0 = select_next_viewpoint(&plan);
@@ -597,9 +675,31 @@ mod tests {
     }
 
     #[test]
+    fn free_has_no_required_segments() {
+        let mut plan = build_default_plan("free", SceneKind::Free, None);
+        assert!(plan.steps.is_empty());
+        assert!(select_next_viewpoint(&plan).step_id.is_none());
+        assert!(add_free_step(&mut plan, " ").is_err());
+        add_free_step(&mut plan, "树下").unwrap();
+        add_free_step(&mut plan, "回到桥头").unwrap();
+        assert_eq!(select_next_viewpoint(&plan).label, "树下");
+        plan.steps[0].status = RouteItemStatus::CapturedPendingVerify;
+        assert_eq!(select_next_viewpoint(&plan).label, "回到桥头");
+    }
+
+    #[test]
+    fn space_starts_without_required_segments() {
+        for kind in [SceneKind::Indoor, SceneKind::LargeScene] {
+            let plan = build_default_plan("p", kind, None);
+            assert!(plan.steps.is_empty());
+            assert!(select_next_viewpoint(&plan).step_id.is_none());
+        }
+    }
+
+    #[test]
     fn start_with_reference_unless_repairing_a_weak_link() {
         for scene in [SceneKind::Object, SceneKind::Indoor, SceneKind::LargeScene, SceneKind::Corridor] {
-            let mut plan = build_default_plan("p1", scene, None);
+            let mut plan = build_route_template("p1", scene, None);
             assert_eq!(select_next_viewpoint(&plan).step_id.as_ref(), Some(&plan.steps[0].step_id));
             plan.steps[2].status = RouteItemStatus::Weak;
             assert_eq!(select_next_viewpoint(&plan).step_id.as_ref(), Some(&plan.steps[2].step_id));

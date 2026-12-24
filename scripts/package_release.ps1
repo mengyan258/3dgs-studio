@@ -32,9 +32,11 @@ function Remove-IfExists([string]$PathToRemove) {
     }
 }
 
-function Copy-Tree([string]$Src, [string]$Dst) {
+function Copy-Tree([string]$Src, [string]$Dst, [string[]]$ExcludeFiles = @()) {
     New-Item -ItemType Directory -Force -Path $Dst | Out-Null
-    & robocopy $Src $Dst /E /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+    $exclude = @()
+    if ($ExcludeFiles.Count) { $exclude = @('/XF') + $ExcludeFiles }
+    & robocopy $Src $Dst /E /NFL /NDL /NJH /NJS /NC /NS @exclude | Out-Null
     if ($LASTEXITCODE -ge 8) {
         throw "robocopy failed copying $Src -> $Dst (exit=$LASTEXITCODE)"
     }
@@ -89,7 +91,8 @@ if (-not $SkipAiPack) {
     if (-not (Test-Path $SrcAiCache)) { throw "Missing $SrcAiCache" }
 
     Copy-Tree $SrcAiPy (Join-Path $AiStaging "ai_python")
-    Copy-Tree $SrcAiCache (Join-Path $AiStaging "ai_cache\checkpoints")
+    # Research-only MASt3R files must be supplied independently.
+    Copy-Tree $SrcAiCache (Join-Path $AiStaging "ai_cache\checkpoints") -ExcludeFiles @("MASt3R*")
 
     if (-not $NoSlim) {
         Write-Host "[3/4] Slimming non-inference caches and static headers inside AI-Pack staging..." -ForegroundColor Cyan

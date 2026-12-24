@@ -31,6 +31,9 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
 # Keep app logic debuggable while processing full-resolution phone JPEGs.
+[profile.dev.package.capture-app]
+opt-level = 2
+
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 

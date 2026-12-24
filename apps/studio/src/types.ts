@@ -79,6 +79,7 @@ export interface AiEnvReport {
   sam2CheckpointPath: string | null;
   sam2CheckpointExists: boolean;
   vggtReady: boolean;
+  mast3rReady: boolean;
   sam2Ready: boolean;
   recommendedMaxFrames: number;
   diagnostics: string[];
@@ -1287,6 +1288,7 @@ export interface GeometryAlignmentState {
   revisionHistoryCount: number;
   cameraUpCandidate: AlignmentEstimateCandidate;
   trajectoryPlaneCandidate: AlignmentEstimateCandidate;
+  gravityCandidate: AlignmentEstimateCandidate | null;
   recommendedBasis: AlignmentBasis;
   divergenceDeg: number | null;
   globalWarnings: string[];

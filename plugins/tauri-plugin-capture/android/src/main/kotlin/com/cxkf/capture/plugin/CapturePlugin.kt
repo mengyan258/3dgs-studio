@@ -12,6 +12,7 @@ import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -82,7 +83,19 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     private val keyframes = KeyframeSelector()
     private val motion = MotionRecorder(host)
     private var exposures: ExposureResults? = null
-    private var lens: LensCalibration? = null
+    @Volatile private var lens: LensCalibration? = null
+    private var scene = "object"
+    private var mapBudget = 0
+    private var focusLocked = false
+    private var fastExposure = false
+    private var manualLocks: Boolean? = null
+    private var collecting = false
+    private var controlsApplied = false
+    private var controlsPending = false
+    private var committedHeading: Double? = null
+    private var committedPitch: Double? = null
+    private val coverage = IntArray(5)
+    private var sessionKey: String? = null
 
     private fun readLens(id: String): LensCalibration? = runCatching {
         LensCalibration((host.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(id))
@@ -94,6 +107,16 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     private var encodingKeyframe = false
 
     override fun load(webView: WebView) { web = webView }
+
+    private fun attachedBrowser(root: android.view.View): WebView? {
+        if (root is WebView && root.isAttachedToWindow) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                attachedBrowser(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
 
     private val prefs by lazy {
         host.getSharedPreferences("capture_plugin_prefs", Context.MODE_PRIVATE)
@@ -181,7 +204,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         val sm = host.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val hasAccel = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
         val hasGyro = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
-        val hasRotVec = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) != null
+        val hasRotVec = sm?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) != null || sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) != null
 
         val arcoreAvailability = runCatching {
             ArCoreApk.getInstance().checkAvailability(host)
@@ -222,8 +245,11 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         return profile to flags
     }
 
-    private fun keyframeCalibration(image: ImageProxy, calibration: FloatArray?): JSObject {
+    private fun keyframeCalibration(image: ImageProxy, results: ExposureResults): JSObject {
+        val camera = lens
+        val calibration = camera?.intrinsics ?: camera?.estimate(results.focalAt(image.imageInfo.timestamp))
         val metadata = JSObject().apply {
+            if (camera?.intrinsics == null && calibration != null) put("estimatedIntrinsics", true)
             putVector("sensorToBuffer", FloatArray(9).also { image.imageInfo.sensorToBufferTransformMatrix.getValues(it) }, 9)
         }
         val result = JSObject().apply { put("metadata", metadata) }
@@ -297,26 +323,78 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     @OptIn(ExperimentalCamera2Interop::class)
     fun setCaptureLocks(invoke: Invoke) {
         host.runOnUiThread {
-            val cam = boundCamera ?: return@runOnUiThread invoke.reject("请先启动相机预览")
-            val args = invoke.getArgs()
-            val lockAe = args.getBoolean("aeLocked", aeLocked)
-            val lockAwb = args.getBoolean("awbLocked", awbLocked)
-            try {
-                val opts = CaptureRequestOptions.Builder()
-                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, lockAe)
-                    .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, lockAwb)
-                    .build()
-                Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(opts)
-                aeLocked = lockAe
-                awbLocked = lockAwb
-                invoke.resolve(JSObject().apply {
+            if (boundCamera == null || controlsPending) return@runOnUiThread invoke.reject("等待相机参数就绪")
+            val lock = invoke.getArgs().getBoolean("aeLocked", false)
+            applyControls(lock, lock, false) { ok ->
+                if (ok) manualLocks = lock
+                if (!ok || (lock && !aeLocked && !awbLocked && !focusLocked)) {
+                    invoke.reject("该相机暂时无法锁定参数")
+                } else invoke.resolve(JSObject().apply {
                     put("aeLocked", aeLocked)
                     put("awbLocked", awbLocked)
                 })
-            } catch (error: Exception) {
-                invoke.reject("设置曝光/白平衡锁定失败: " + error.message)
             }
         }
+    }
+
+    // CameraX keeps metering in changing light. Only fix focus/exposure for a fixed-distance orbit.
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyControls(ae: Boolean, awb: Boolean, automatic: Boolean, done: (Boolean) -> Unit) {
+        val camera = boundCamera ?: return done(false)
+        val profile = lens ?: return done(false)
+        val result = exposures?.latest()
+        val pair = if (ae && automatic) profile.fastExposure(result) else null
+        val lockAe = ae && profile.canLockAe
+        val lockAwb = awb && profile.canLockAwb
+        val focus = result?.get(CaptureResult.LENS_FOCUS_DISTANCE)?.takeIf {
+            ae && scene == "object" && profile.canFocus && it.isFinite() && it >= 0 &&
+                result[CaptureResult.CONTROL_AF_STATE] in listOf(CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED,
+                    CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
+        }
+        val token = generation
+        controlsPending = true
+        try {
+            val opts = CaptureRequestOptions.Builder()
+            if (pair != null) {
+                opts.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                opts.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, pair.first)
+                opts.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, pair.second)
+            } else if (lockAe) opts.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+            if (lockAwb) opts.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true)
+            if (focus != null) {
+                opts.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                opts.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+            }
+            val control = Camera2CameraControl.from(camera.cameraControl)
+            val future = control.setCaptureRequestOptions(opts.build())
+            future.addListener({
+                if (generation != token) return@addListener done(false)
+                controlsPending = false
+                val ok = runCatching { future.get() }.isSuccess
+                if (ok) {
+                    aeLocked = pair != null || lockAe
+                    awbLocked = lockAwb
+                    focusLocked = focus != null
+                    fastExposure = pair != null
+                } else if (automatic) control.clearCaptureRequestOptions()
+                done(ok)
+            }, ContextCompat.getMainExecutor(host))
+        } catch (_: Exception) {
+            controlsPending = false
+            done(false)
+        }
+    }
+
+    private fun lockWhenReady() {
+        if (controlsApplied || controlsPending || !collecting || manualLocks != null || arView != null) return
+        if (scene == "free" || scene == "corridor") return
+        val metered = exposures?.latest() ?: return
+        if (metered[CaptureResult.CONTROL_AE_STATE] in listOf(CaptureResult.CONTROL_AE_STATE_SEARCHING,
+                CaptureResult.CONTROL_AE_STATE_PRECAPTURE) ||
+            metered[CaptureResult.CONTROL_AWB_STATE] == CaptureResult.CONTROL_AWB_STATE_SEARCHING ||
+            metered[CaptureResult.CONTROL_AF_STATE] == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN) return
+        controlsApplied = true
+        applyControls(scene == "object", true, true) { }
     }
 
     @Command
@@ -412,6 +490,17 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         generation++
         motion.enable(false)
         exposures = null
+        collecting = false
+        controlsApplied = false
+        controlsPending = false
+        manualLocks = null
+        aeLocked = false
+        awbLocked = false
+        focusLocked = false
+        fastExposure = false
+        committedHeading = null
+        committedPitch = null
+        coverage.fill(0)
         lens = null
         keyframes.setCollecting(false, reset = true)
         boundCamera = null
@@ -466,9 +555,11 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun startPreview(invoke: Invoke) {
         host.runOnUiThread {
-            val browser = web ?: return@runOnUiThread invoke.reject("网页尚未就绪")
             if (!permitted()) return@runOnUiThread invoke.reject("相机权限未开启")
             val parent = host.findViewById<FrameLayout>(android.R.id.content)
+            val browser = web?.takeIf { it.isAttachedToWindow }
+                ?: attachedBrowser(parent)?.also { web = it }
+                ?: return@runOnUiThread invoke.reject("网页尚未就绪")
             val origin = IntArray(2)
             val offset = IntArray(2)
             browser.getLocationInWindow(origin)
@@ -480,6 +571,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
             bounds.leftMargin = origin[0] - offset[0] + px("left", browser.width)
             bounds.topMargin = origin[1] - offset[1] + px("top", browser.height)
             val visualOnly = args.optBoolean("visualOnly")
+            scene = args.optString("sceneKind", "free")
 
             val activeAr = arView
             if (activeAr != null && !visualOnly && activeAr.failure == null) {
@@ -547,32 +639,60 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                     androidx.camera.camera2.interop.Camera2Interop.Extender(analysisBuilder)
                         .setSessionCaptureCallback(results)
                     exposures = results
+                    val lowMemory = (host.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager)
+                        .let { it.isLowRamDevice || it.memoryClass < 192 }
+                    val target = if (lowMemory) Size(1920, 1440) else Size(4000, 3000)
+                    val cores = Runtime.getRuntime().availableProcessors()
+                    mapBudget = when {
+                        scene != "indoor" && scene != "large_scene" -> 0
+                        lowMemory || cores < 4 -> 1
+                        cores < 8 -> 2
+                        else -> 3
+                    }
+                    val mapping = mapBudget > 0
                     val analysis = analysisBuilder
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .setTargetRotation(browser.display?.rotation ?: 0)
                         .setResolutionSelector(ResolutionSelector.Builder()
                             .setResolutionStrategy(ResolutionStrategy(
-                                Size(1920, 1440), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                target, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                             )).build())
                         .build()
                     val executor = Executors.newSingleThreadExecutor()
+                    // PreviewView follows display changes, but ImageAnalysis retains
+                    // the target rotation it had before the landscape transition.
+                    // The YUV buffer is unrotated. Sample the active display once
+                    // per image so JPEG EXIF, sampling and optical axes agree.
+                    val display = browser.display
                     val sample = AtomicReference<JSObject?>(null)
                     previewExecutor = executor
                     previewSample = sample
-                    val calibration = AtomicReference<FloatArray?>(null)
                     var lastSampleUs = 0L
                     analysis.setAnalyzer(executor) { image ->
                         try {
                             val nowUs = SystemClock.elapsedRealtimeNanos() / 1000
+                            val rear = lens?.takeIf { it.rear }
+                            val rotation = if (rear != null && display != null)
+                                (rear.sensorOrientation - display.rotation * 90 + 360) % 360
+                            else image.imageInfo.rotationDegrees
                             keyframes.offer(image.imageInfo.timestamp, image.width, image.height,
-                                image.imageInfo.rotationDegrees, image.planes.map {
+                                rotation, image.planes.map {
                                     KeyframeSelector.Plane(it.buffer, it.rowStride, it.pixelStride)
-                                }) { keyframeCalibration(image, calibration.get()) }
+                                }) { keyframeCalibration(image, results) }
                             if (nowUs - lastSampleUs >= 200_000) {
                                 lastSampleUs = nowUs
                                 val plane = image.planes[0]
-                                sample.set(sampleLuma(image.cropRect, plane.buffer, plane.rowStride,
-                                    plane.pixelStride, image.imageInfo.rotationDegrees, nowUs))
+                                val bounds = android.graphics.Rect(0, 0, image.width, image.height)
+                                val stamp = image.imageInfo.timestamp
+                                sample.set(sampleLuma(bounds, plane.buffer, plane.rowStride,
+                                    plane.pixelStride, rotation, stamp / 1000, mapping).apply {
+                                    put("sampleClock", if (lens?.realtime == true) stamp else nowUs * 1000)
+                                    if (mapping) put("calibration", keyframeCalibration(image, results).apply {
+                                        put("width", image.width)
+                                        put("height", image.height)
+                                        put("rotationDegrees", rotation)
+                                    })
+                                })
                             }
                         } finally {
                             image.close()
@@ -582,7 +702,6 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                     boundCamera?.let {
                         val info = Camera2CameraInfo.from(it.cameraInfo)
                         lens = readLens(info.cameraId)
-                        calibration.set(lens?.intrinsics)
                     }
                     invoke.resolve(previewStatus("visual", true))
                 } catch (error: Exception) {
@@ -609,16 +728,97 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
             } else {
                 previewSample?.getAndSet(null)
             }
-            invoke.resolve(sample ?: JSObject())
+            lockWhenReady()
+            val candidate = if (collecting && !encodingKeyframe) keyframes.reserve() else null
+            val now = SystemClock.elapsedRealtimeNanos()
+            val geometry = candidate?.geometry
+            val timestamp = geometry?.getLong("timestampNs")
+            val data = if (candidate != null && timestamp != null) {
+                // Analyze the exact buffer reserved for encoding, including its capture-time pose.
+                sampleLuma(android.graphics.Rect(0, 0, candidate.width, candidate.height),
+                    java.nio.ByteBuffer.wrap(candidate.nv21), candidate.width, 1, candidate.rotation, timestamp / 1000,
+                    ar == null && mapBudget > 0).apply {
+                    put("candidateId", timestamp.toString())
+                    sample?.opt("featureRect")?.let { put("featureRect", it) }
+                    for (key in listOf("spatialTracking", "spatialDisplacementM")) {
+                        geometry.opt(key)?.let { put(key, it) }
+                    }
+                }
+            } else sample ?: return@runOnUiThread invoke.resolve(JSObject())
+            val cutoff = if (lens?.realtime == true && timestamp != null) timestamp
+                else candidate?.receivedNs ?: data.optLong("sampleClock", now)
+            data.remove("sampleClock")
+            val calibrated = geometry ?: data.remove("calibration") as? org.json.JSONObject
+            val sensorDegrees = lens?.sensorOrientation ?: 0
+            val metadata = geometry?.optJSONObject("metadata") as? JSObject ?: JSObject()
+            val imageDegrees = calibrated?.optInt("rotationDegrees") ?: ((sensorDegrees - (web?.display?.rotation ?: 0) * 90 + 360) % 360)
+            motion.describe(cutoff, sensorDegrees, imageDegrees, metadata, data)
+            if (ar == null && mapBudget > 0) data.put("localAvailable", false)
+            if (ar == null && mapBudget > 0 && lens?.rear == true && calibrated != null) {
+                val k = calibrated.optJSONArray("intrinsicsFxFyCxCy")
+                val q = metadata.optJSONArray("rotationXyzw")
+                if (k != null && q != null) {
+                    data.put("localAvailable", true)
+                    data.put("localCamera", JSObject().apply {
+                        put("intrinsics", k)
+                        put("rotation", q)
+                        put("width", calibrated.getInt("width"))
+                        put("height", calibrated.getInt("height"))
+                        put("sensor", sensorDegrees)
+                        put("image", imageDegrees)
+                        put("budget", mapBudget)
+                        put("synchronized", lens?.realtime == true)
+                    })
+                }
+            }
+            val heading = data.optDouble("headingDeg")
+            val pitch = data.optDouble("pitchDeg")
+            val lastH = committedHeading
+            val lastP = committedPitch
+            if (heading.isFinite() && pitch.isFinite() && lastH != null && lastP != null) {
+                val h = Math.toRadians(heading - lastH)
+                val p = Math.toRadians(pitch)
+                val old = Math.toRadians(lastP)
+                val dot = kotlin.math.sin(p)*kotlin.math.sin(old) + kotlin.math.cos(p)*kotlin.math.cos(old)*kotlin.math.cos(h)
+                data.put("angleDeltaDeg", Math.toDegrees(kotlin.math.acos(dot.coerceIn(-1.0, 1.0))))
+            }
+            if (pitch.isFinite()) data.put("coverage", org.json.JSONArray(coverage.toList()))
+            if (controlsPending) data.remove("candidateId")
+            data.put("captureLocks", JSObject().apply {
+                put("ae", aeLocked)
+                put("awb", awbLocked)
+                put("focus", focusLocked)
+                put("fast", fastExposure)
+            })
+            invoke.resolve(data)
         }
     }
 
     @Command
-    fun commitArCapture(invoke: Invoke) {
+    fun commitView(invoke: Invoke) {
         host.runOnUiThread {
             val args = invoke.getArgs()
-            val translation = args.getJSONArray("translationM")
-            arView?.commit(FloatArray(3) { translation.getDouble(it).toFloat() }, args.getInt("trackingSegment"))
+            if (sessionKey != args.optString("sessionId")) return@runOnUiThread invoke.resolve()
+            val translation = args.optJSONArray("translationM")
+            if (translation != null) {
+                arView?.commit(FloatArray(3) { translation.getDouble(it).toFloat() },
+                    args.getInt("trackingSegment"), args.optString("timestampNs").toLongOrNull() ?: 0L)
+            }
+            committedHeading = args.optDouble("headingDeg").takeIf { it.isFinite() }
+            committedPitch = args.optDouble("pitchDeg").takeIf { it.isFinite() }
+            val pitch = committedPitch
+            val heading = committedHeading
+            if (pitch != null && heading != null) {
+                val band = when {
+                    pitch > 45 -> 0
+                    pitch > 15 -> 1
+                    pitch >= -15 -> 2
+                    pitch >= -45 -> 3
+                    else -> 4
+                }
+                val sector = ((heading + 7.5) / 15).toInt().mod(24)
+                coverage[band] = coverage[band] or (1 shl sector)
+            }
             invoke.resolve()
         }
     }
@@ -649,6 +849,20 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     fun setKeyframeCollection(invoke: Invoke) {
         host.runOnUiThread {
             val enabled = invoke.getArgs().getBoolean("enabled")
+            collecting = enabled
+            arView?.setCollecting(enabled)
+            if (enabled) {
+                val key = invoke.getArgs().optString("sessionId")
+                if (key != sessionKey) {
+                    sessionKey = key
+                    coverage.fill(0)
+                    committedHeading = null
+                    committedPitch = null
+                }
+            } else if (controlsApplied && manualLocks == null && !controlsPending) {
+                controlsApplied = false
+                applyControls(false, false, false) { }
+            }
             motion.enable(enabled && invoke.getArgs().optBoolean("imu"))
             keyframes.setCollecting(enabled)
             invoke.resolve()
@@ -666,7 +880,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                 releaseCamera()
                 return@runOnUiThread invoke.reject("NO_SPACE: 剩余存储空间不足")
             }
-            val candidate = if (encodingKeyframe) null else keyframes.take()
+            val candidate = if (encodingKeyframe) null else keyframes.take(invoke.getArgs().optString("candidateId"))
             if (candidate == null) return@runOnUiThread invoke.resolve()
             val target = cacheFile(invoke, ".jpg")
             val token = generation

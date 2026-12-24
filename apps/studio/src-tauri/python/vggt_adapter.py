@@ -267,11 +267,17 @@ def collect_input_images(
     entries: List[Dict[str, Any]] = []
     if manifest_path and manifest_path.is_file():
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        raw_items = data.get("images", data if isinstance(data, list) else [])
+        raw_items = data if isinstance(data, list) else data.get("images", [])
         for item in raw_items:
-            p = Path(item.get("datasetPath") or item.get("sourcePath") or item.get("path"))
-            if not p.is_absolute() and images_dir is not None:
-                p = images_dir / item.get("datasetFileName", p.name)
+            if images_dir is not None and item.get("datasetFileName"):
+                # Use the exact materialized bytes that the run has hashed.
+                p = images_dir / item["datasetFileName"]
+                if p.resolve().parent != images_dir.resolve() or not p.is_file():
+                    raise ValueError(f"缺少重建快照的图像文件: {p.name}")
+            else:
+                p = Path(item.get("datasetPath") or item.get("sourcePath") or item.get("path"))
+                if not p.is_absolute() and images_dir is not None:
+                    p = images_dir / p.name
             if p.is_file():
                 entries.append(
                     {
@@ -342,7 +348,7 @@ def validate_colmap_sparse(sparse_dir: Path, image_entries: List[Dict[str, Any]]
     expected_names = {item["datasetFileName"]: item for item in image_entries}
 
     if rec.num_reg_images() == 0:
-        raise ValueError("VGGT 导出的注册相机数为 0")
+        raise ValueError("导出的注册相机数为 0")
 
     reg_names = []
     cam_centers = []
@@ -379,7 +385,7 @@ def validate_colmap_sparse(sparse_dir: Path, image_entries: List[Dict[str, Any]]
 
     point_count = rec.num_points3D()
     if point_count == 0:
-        raise ValueError("VGGT 导出的初始点云数为 0")
+        raise ValueError("导出的初始点云数为 0")
 
     reproj_errors = []
     for pt_id, pt in rec.points3D.items():
@@ -737,8 +743,7 @@ def run_reconstruction(args: argparse.Namespace) -> int:
 
         if importlib.util.find_spec("lightglue") is None:
             raise RuntimeError(
-                "VGGT --use-ba 模式需要安装 LightGlue（如 pip install git+https://github.com/jytime/LightGlue.git），"
-                "当前环境未检测到 lightglue；请关闭 BA 使用前馈模式，或先安装 LightGlue。"
+                "VGGT 光束法平差需要工具区的 LightGlue。请关闭 BA 使用前馈模式，或使用带 LightGlue 的 AI 资源包。"
             )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1082,15 +1087,18 @@ def run_reconstruction(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="3DGS Studio VGGT Adapter")
+def build_parser(*, mast3r: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="3DGS Studio AI Geometry Adapter")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_probe = sub.add_parser("probe", help="Probe Python/PyTorch/CUDA/VGGT/pycolmap availability")
+    p_probe = sub.add_parser("probe", help="Probe the AI geometry environment")
     p_probe.add_argument("--checkpoint", type=str, default=None)
     p_probe.add_argument("--vggt-repo", type=str, default=None)
 
-    p_run = sub.add_parser("run", help="Run VGGT reconstruction and export COLMAP dataset")
+    p_run = sub.add_parser("run", help="Run reconstruction and export COLMAP dataset")
+    if mast3r:
+        p_probe.add_argument("--repo", required=True)
+        p_run.add_argument("--repo", required=True)
     p_run.add_argument("--images-dir", type=str, default=None)
     p_run.add_argument("--manifest", type=str, default=None)
     p_run.add_argument("--output-dir", type=str, required=True)

@@ -1,4 +1,4 @@
-//! CAP-P1-05: Safe focal length prior resolution & camera grouping for COLMAP.
+//! CAP-P1-05: Camera calibration and focal prior groups for COLMAP.
 //!
 //! Consumes optional `focalLengthPx` values stored inside project-local
 //! capture package provenance (`assets/captures/<importId>/manifest.json` +
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::project_store::capture::CaptureFramePrior;
 use crate::reconstruction::artifact::{sha256_bytes, InputManifest, InputManifestImage};
 
-pub const PRIOR_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const PRIOR_PLAN_SCHEMA_VERSION: u32 = 2;
 pub const PRIOR_PLAN_FILE_NAME: &str = "prior-plan.json";
 /// Relative focal spread threshold above which frames in the same session are
 /// treated as mixed lenses/zoom rather than sharing a single camera.
@@ -142,6 +142,106 @@ fn format_opencv_params(focal_px: f64, width: u32, height: u32) -> String {
     let cx = width as f64 / 2.0;
     let cy = height as f64 / 2.0;
     format!("{focal_px:.2},{focal_px:.2},{cx:.2},{cy:.2},0,0,0,0")
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Calibration {
+    model: &'static str,
+    params: String,
+    source: &'static str,
+}
+
+/// Camera2 LENS_DISTORTION is defined in normalized sensor coordinates. It is
+/// transferable only for an uncorrected buffer with the same optical frame.
+fn raw_distortion(g: &capture_format::FrameGeometry, k: [f64; 4]) -> Option<[f32; 5]> {
+    let m = g.metadata.as_ref()?;
+    if m.distortion_correction_mode != Some(0) || m.estimated_intrinsics == Some(true)
+        || g.arcore_pose.is_some()
+    {
+        return None;
+    }
+    let [fx, fy, cx, cy, skew] = m.sensor_intrinsics?;
+    let [sx, b, tx, d, sy, ty, u, v, w] = m.sensor_to_buffer?;
+    if skew.abs() > 0.001 || sx <= 0.0 || sy <= 0.0
+        || [b, d, u, v, w - 1.0].iter().any(|x| x.abs() > 1e-6)
+    {
+        return None;
+    }
+    let projected = [sx * fx, sy * fy, sx * cx + tx, sy * cy + ty];
+    if projected.iter().zip(k).any(|(&a, b)| (f64::from(a) - b).abs() > 0.5) {
+        return None;
+    }
+    let coeffs = m.distortion?;
+    // Reject implausible metadata before it can destabilize the initial model.
+    (coeffs[..3].iter().all(|x| x.abs() <= 2.0)
+        && coeffs[3..].iter().all(|x| x.abs() <= 0.1)).then_some(coeffs)
+}
+
+/// The phone exporter rotates JPEG pixels clockwise and strips the EXIF
+/// orientation. Frame geometry (including gravity) remains in the raw axes.
+pub(super) fn exported_dimensions(g: &capture_format::FrameGeometry) -> (u32, u32) {
+    match g.rotation_degrees {
+        90 | 270 => (g.height, g.width),
+        _ => (g.width, g.height),
+    }
+}
+
+pub(super) fn rotate_to_exported<T: std::ops::Neg<Output = T>>(
+    x: T, y: T, rotation: u16,
+) -> (T, T) {
+    match rotation {
+        90 => (-y, x),
+        180 => (-x, -y),
+        270 => (y, -x),
+        _ => (x, y),
+    }
+}
+
+fn capture_calibration(
+    img: &InputManifestImage,
+    prior: &CaptureFramePrior,
+) -> Option<(Calibration, f64)> {
+    let g = prior.geometry.as_ref().filter(|g| g.is_valid())?;
+    if img.sha256 != prior.sha256 || img.sha256.is_empty()
+        || (img.width, img.height) != exported_dimensions(g)
+        || (prior.ref_width, prior.ref_height) != exported_dimensions(g)
+    {
+        return None;
+    }
+    let k @ [fx, fy, cx, cy] = g.intrinsics_fx_fy_cx_cy?;
+    let max_dim = f64::from(g.width.max(g.height));
+    if [fx, fy].iter().any(|f| !(MIN_FOCAL_FACTOR..=MAX_FOCAL_FACTOR).contains(&(f / max_dim)))
+        || !(0.8..=1.25).contains(&(fx / fy))
+    {
+        return None;
+    }
+    // COLMAP uses pixel-corner coordinates, i.e. the principal point at
+    // image center is (width/2, height/2) both before and after rotation.
+    let (w, h) = (f64::from(g.width), f64::from(g.height));
+    let [fx, fy, cx, cy] = match g.rotation_degrees {
+        90 => [fy, fx, h - cy, cx],
+        180 => [fx, fy, w - cx, h - cy],
+        270 => [fy, fx, cy, w - cx],
+        _ => k,
+    };
+    let prefix = format!("{fx:.3},{fy:.3},{cx:.3},{cy:.3}");
+    let (model, params, source) = match raw_distortion(g, k) {
+        Some([k1, k2, k3, p1, p2]) => {
+            // The Brown-Conrady tangential offset vector is (p2, p1).
+            let (p2, p1) = rotate_to_exported(p2, p1, g.rotation_degrees);
+            (
+                "FULL_OPENCV",
+                format!("{prefix},{k1},{k2},{p1},{p2},{k3},0,0,0"),
+                "capture_raw_calibration",
+            )
+        }
+        None => {
+            let estimated = g.metadata.as_ref().and_then(|m| m.estimated_intrinsics) == Some(true);
+            let source = if estimated { "capture_estimated_intrinsics" } else { "capture_intrinsics" };
+            ("OPENCV", format!("{prefix},0,0,0,0"), source)
+        }
+    };
+    Some((Calibration { model, params, source }, (fx + fy) * 0.5))
 }
 
 /// Adjusts a focal length prior from `(ref_w, ref_h)` to `(actual_w, actual_h)`.
@@ -273,7 +373,7 @@ pub fn build_prior_plan(
             focal_length_px: None,
             dimensions: manifest.images.first().filter(|_| uniform).map(|i| (i.width, i.height)),
         };
-        let config_signature = compute_signature(enabled, camera_model, &decisions);
+        let config_signature = compute_signature(enabled, camera_model, &decisions, std::slice::from_ref(&group));
         return PriorPlan {
             schema_version: PRIOR_PLAN_SCHEMA_VERSION,
             enabled,
@@ -289,7 +389,7 @@ pub fn build_prior_plan(
         };
     }
 
-    // Group candidate priors by (project_id, session_id, actual_w, actual_h).
+    // Different principal points or distortion coefficients must not share a camera.
     struct Candidate<'a> {
         img: &'a InputManifestImage,
         prior: &'a CaptureFramePrior,
@@ -298,7 +398,8 @@ pub fn build_prior_plan(
         note: &'static str,
     }
 
-    let mut candidate_buckets: BTreeMap<(String, String, u32, u32), Vec<Candidate<'_>>> =
+    type Bucket = (String, String, u32, u32, Option<Calibration>);
+    let mut candidate_buckets: BTreeMap<Bucket, Vec<Candidate<'_>>> =
         BTreeMap::new();
     let mut fallback_images: Vec<&InputManifestImage> = Vec::new();
     let mut decisions: Vec<PriorDecision> = Vec::with_capacity(manifest.images.len());
@@ -361,7 +462,8 @@ pub fn build_prior_plan(
             continue;
         }
 
-        let Some(raw_f) = prior.focal_length_px else {
+        let calibration = capture_calibration(img, prior);
+        let Some(raw_f) = calibration.as_ref().map(|(_, f)| *f).or(prior.focal_length_px) else {
             skipped_count += 1;
             fallback_images.push(img);
             decisions.push(PriorDecision {
@@ -398,6 +500,7 @@ pub fn build_prior_plan(
                         prior.session_id.clone(),
                         img.width,
                         img.height,
+                        calibration.map(|(k, _)| k),
                     ))
                     .or_default()
                     .push(Candidate {
@@ -443,7 +546,7 @@ pub fn build_prior_plan(
     let mut groups: Vec<CameraFeatureGroup> = Vec::new();
     let mut media_group_map: HashMap<i64, String> = HashMap::new();
 
-    for ((proj_id, sess_id, w, h), cands) in candidate_buckets {
+    for ((proj_id, sess_id, w, h, calibration), cands) in candidate_buckets {
         let focals: Vec<f64> = cands.iter().map(|c| c.effective_focal_px).collect();
         let med_f = median(focals.clone());
         let min_f = focals.iter().copied().fold(f64::INFINITY, f64::min);
@@ -455,6 +558,12 @@ pub fn build_prior_plan(
         };
 
         if spread <= MAX_SHARED_FOCAL_SPREAD {
+            let calibrated = calibration.is_some();
+            let calibration = calibration.unwrap_or_else(|| Calibration {
+                model: camera_model,
+                params: format_opencv_params(med_f, w, h),
+                source: "capture_focal_prior_group",
+            });
             // Homogeneous session & dimensions & focal length: safe to share one camera.
             let group_id = format!("cap_prior_{}", groups.len());
             let image_names: Vec<String> = cands
@@ -463,11 +572,11 @@ pub fn build_prior_plan(
                 .collect();
             groups.push(CameraFeatureGroup {
                 group_id: group_id.clone(),
-                camera_model: camera_model.to_string(),
+                camera_model: calibration.model.to_string(),
                 single_camera: !is_incremental,
-                camera_params: Some(format_opencv_params(med_f, w, h)),
+                camera_params: Some(calibration.params),
                 image_names,
-                source: "capture_focal_prior_group".to_string(),
+                source: calibration.source.to_string(),
                 focal_length_px: Some((med_f * 100.0).round() / 100.0),
                 dimensions: Some((w, h)),
             });
@@ -482,7 +591,7 @@ pub fn build_prior_plan(
                     capture_session_id: Some(sess_id.clone()),
                     capture_frame_id: Some(c.prior.frame_id.clone()),
                     status: "applied".to_string(),
-                    source: c.prior.source.clone(),
+                    source: if calibrated { calibration.source.to_string() } else { c.prior.source.clone() },
                     reason: c.note.to_string(),
                     raw_focal_px: Some(c.prior.focal_length_px.unwrap_or(c.effective_focal_px)),
                     effective_focal_px: Some((med_f * 100.0).round() / 100.0),
@@ -574,7 +683,7 @@ pub fn build_prior_plan(
     }
     decisions.sort_by_key(|d| d.media_id);
 
-    let config_signature = compute_signature(enabled, camera_model, &decisions);
+    let config_signature = compute_signature(enabled, camera_model, &decisions, &groups);
     PriorPlan {
         schema_version: PRIOR_PLAN_SCHEMA_VERSION,
         enabled,
@@ -612,7 +721,19 @@ fn all_same_dimensions_slice(images: &[&InputManifestImage]) -> bool {
             .all(|i| i.width == first.width && i.height == first.height)
 }
 
-fn compute_signature(enabled: bool, camera_model: &str, decisions: &[PriorDecision]) -> String {
+fn calibration_keys(groups: &[CameraFeatureGroup]) -> HashMap<&str, (&str, &str)> {
+    groups.iter().filter_map(|group| {
+        if !matches!(group.source.as_str(),
+            "capture_intrinsics" | "capture_estimated_intrinsics" | "capture_raw_calibration")
+        {
+            return None;
+        }
+        Some((group.group_id.as_str(), (group.camera_model.as_str(), group.camera_params.as_deref()?)))
+    }).collect()
+}
+
+fn compute_signature(enabled: bool, camera_model: &str, decisions: &[PriorDecision], groups: &[CameraFeatureGroup]) -> String {
+    let keys = calibration_keys(groups);
     let mut sorted: Vec<&PriorDecision> = decisions.iter().collect();
     sorted.sort_by_key(|d| d.media_id);
     let mut text = format!("v{PRIOR_PLAN_SCHEMA_VERSION}|enabled={enabled}|model={camera_model}\n");
@@ -625,6 +746,9 @@ fn compute_signature(enabled: bool, camera_model: &str, decisions: &[PriorDecisi
             "{}:{}x{}:{}:{}\n",
             d.media_id, d.actual_dimensions.0, d.actual_dimensions.1, d.status, f_str
         ));
+        if let Some((model, params)) = keys.get(d.group_id.as_str()) {
+            text.push_str(&format!("{model}:{params}\n"));
+        }
     }
     sha256_bytes(text.as_bytes())
 }
@@ -677,6 +801,8 @@ pub fn check_incremental_prior_compatibility(
         .iter()
         .map(|d| (d.media_id, d))
         .collect();
+    let old_calibrations = calibration_keys(&base_plan.groups);
+    let new_calibrations = calibration_keys(&new_plan.groups);
     for d in &new_plan.decisions {
         if !retained_media_ids.contains(&d.media_id) {
             continue;
@@ -690,9 +816,11 @@ pub fn check_incremental_prior_compatibility(
             (None, None) => false,
             _ => true,
         };
-        if status_changed || focal_changed {
+        let calibration_changed = old_calibrations.get(old.group_id.as_str())
+            != new_calibrations.get(d.group_id.as_str());
+        if status_changed || focal_changed || calibration_changed {
             return Err(format!(
-                "已缓存照片（media_id={}）的焦距先验与基础版本不一致；为避免误用旧相机参数，请改用「新建重建」",
+                "已缓存照片（media_id={}）的相机先验与基础版本不一致，请改用「新建重建」",
                 d.media_id
             ));
         }
@@ -833,6 +961,82 @@ mod tests {
             manifest_sha256: "abc".to_string(),
             images,
         }
+    }
+
+    fn calibrated_prior(id: i64) -> CaptureFramePrior {
+        let mut p = prior(id, "s", &id.to_string(), None, 800, 600);
+        p.geometry = Some(serde_json::from_value(serde_json::json!({
+            "width": 800, "height": 600, "timestampNs": 101, "rotationDegrees": 0,
+            "intrinsicsFxFyCxCy": [510, 520, 390, 312],
+            "metadata": {
+                "sensorIntrinsics": [1020, 1040, 780, 624, 0],
+                "sensorToBuffer": [0.5,0,0,0,0.5,0,0,0,1],
+                "distortion": [0.1, 0.02, 0.003, -0.004, 0.005],
+                "distortionCorrectionMode": 0
+            }
+        })).unwrap());
+        p
+    }
+
+    #[test]
+    fn camera2_distortion_requires_uncorrected_normalized_coordinates() {
+        let frame = img(1, "raw.jpg", "a", 800, 600);
+        let mut p = calibrated_prior(1);
+        let (c, f) = capture_calibration(&frame, &p).unwrap();
+        assert_eq!(c.model, "FULL_OPENCV");
+        assert_eq!(f, 515.0);
+        assert_eq!(c.params, "510.000,520.000,390.000,312.000,0.1,0.02,-0.004,0.005,0.003,0,0,0");
+        let g = p.geometry.as_mut().unwrap();
+        g.metadata.as_mut().unwrap().distortion_correction_mode = Some(1);
+        let (corrected, _) = capture_calibration(&frame, &p).unwrap();
+        assert_eq!(corrected.model, "OPENCV");
+        assert_eq!(corrected.params, "510.000,520.000,390.000,312.000,0,0,0,0");
+        let m = p.geometry.as_mut().unwrap().metadata.as_mut().unwrap();
+        m.distortion_correction_mode = Some(0);
+        m.sensor_to_buffer.as_mut().unwrap()[0] = 1.0;
+        assert_eq!(capture_calibration(&frame, &p).unwrap().0.model, "OPENCV");
+        p.sha256 = "different".into();
+        assert!(capture_calibration(&frame, &p).is_none());
+    }
+
+    #[test]
+    fn physically_rotated_jpeg_rotates_intrinsics_and_tangential_coefficients() {
+        for (rotation, w, h, params) in [
+            (90, 600, 800, "520.000,510.000,288.000,390.000,0.1,0.02,0.005,0.004,0.003,0,0,0"),
+            (180, 800, 600, "510.000,520.000,410.000,288.000,0.1,0.02,0.004,-0.005,0.003,0,0,0"),
+            (270, 600, 800, "520.000,510.000,312.000,410.000,0.1,0.02,-0.005,-0.004,0.003,0,0,0"),
+        ] {
+            let frame = img(1, "rotated.jpg", "a", w, h);
+            let mut p = calibrated_prior(1);
+            p.geometry.as_mut().unwrap().rotation_degrees = rotation;
+            (p.ref_width, p.ref_height) = (w, h);
+            assert_eq!(capture_calibration(&frame, &p).unwrap().0.params, params);
+        }
+    }
+
+    #[test]
+    fn principal_point_changes_split_camera_groups_and_invalidate_cached_calibration() {
+        let m = manifest_of(vec![
+            img(1, "one.jpg", "a", 800, 600),
+            img(2, "two.jpg", "a", 800, 600),
+        ]);
+        let mut p = HashMap::from([(1, calibrated_prior(1)), (2, calibrated_prior(2))]);
+        let initial = build_prior_plan(&m, &p, "perspective", true, false);
+        assert_eq!(initial.applied_count, 2);
+        assert_eq!(initial.groups.len(), 1);
+        let g = p.get_mut(&1).unwrap().geometry.as_mut().unwrap();
+        g.intrinsics_fx_fy_cx_cy.as_mut().unwrap()[2] += 5.0;
+        g.metadata.as_mut().unwrap().sensor_to_buffer.as_mut().unwrap()[2] += 5.0;
+        let changed = build_prior_plan(&m, &p, "perspective", true, true);
+        assert_eq!(changed.groups.len(), 2);
+        assert_ne!(initial.config_signature, changed.config_signature);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("3dgs_calibration_{}_{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        save_prior_plan(&dir, &initial).unwrap();
+        assert!(check_incremental_prior_compatibility(&dir, &changed, &[1].into()).is_err());
+        assert!(check_incremental_prior_compatibility(&dir, &changed, &[2].into()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

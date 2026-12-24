@@ -212,8 +212,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [qualitySummary, setQualitySummary] = useState<MediaQualitySummary | null>(null);
   const [analyzingQuality, setAnalyzingQuality] = useState(false);
 
-  // Geometry reconstruction config (COLMAP vs VGGT)
-  const [geoEngine, setGeoEngine] = useState<"colmap" | "vggt">("colmap");
+  // Geometry reconstruction config
+  const [geoEngine, setGeoEngine] = useState<"colmap" | "vggt" | "mast3r">("colmap");
+  const [mapperType, setMapperType] = useState("auto");
+  const aiReady = geoEngine === "mast3r" ? aiEnv?.mast3rReady : aiEnv?.vggtReady;
+  const aiName = geoEngine === "mast3r" ? "MASt3R" : "VGGT";
   const [cameraType, setCameraType] = useState("perspective");
   const [matcherType, setMatcherType] = useState("sequential");
   const [useGpuColmap, setUseGpuColmap] = useState(true);
@@ -964,7 +967,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
       setKeyframePreview(list);
       setKeyframeEnabledIds(new Set(list.map((c) => c.mediaId)));
     } catch (err) {
-      onSystemLog(`[VGGT Keyframes Error] ${String(err)}`);
+      onSystemLog(`[${aiName} Keyframes Error] ${String(err)}`);
     }
   };
 
@@ -983,6 +986,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           baseGeometryRunId: colmapMode === "continue" ? selectedBaseRun : null,
           cameraType,
           matcherType,
+          mapperType: colmapMode === "continue" ? "incremental" : mapperType,
           useGpuColmap,
           useCapturePriors,
           useCapturePairs: useCapturePairs && colmapMode !== "continue" && matcherType === "sequential",
@@ -1012,7 +1016,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
     setActiveModule("assets");
   };
 
-  const handleRunVggt = async (overrideMaxFrames?: number) => {
+  const handleRunAiGeometry = async (overrideMaxFrames?: number) => {
     onResetColmap();
     setConsoleCollapsed(false);
     const maxF = overrideMaxFrames ?? vggtMaxFrames;
@@ -1024,9 +1028,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
       await invoke("start_geometry_reconstruction", {
         req: {
           projectDir: project.summary.projectDir,
-          engine: "vggt",
+          engine: geoEngine,
           selectedMediaIds: selectedIds,
-          useBa: vggtUseBa,
+          useBa: geoEngine === "vggt" && !!aiEnv?.lightglueAvailable && vggtUseBa,
           maxFrames: maxF,
           seed: vggtSeed,
           confThres: vggtConfThres,
@@ -1034,11 +1038,11 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           maxReprojError: vggtMaxReprojErr,
           visThresh: vggtVisThresh,
           sharedCamera: vggtSharedCam,
-          saveDepthDiag: vggtSaveDepth,
+          saveDepthDiag: geoEngine === "vggt" && vggtSaveDepth,
         },
       });
     } catch (err) {
-      onSystemLog(`[VGGT Error] ${String(err)}`);
+      onSystemLog(`[${aiName} Error] ${String(err)}`);
     }
   };
 
@@ -1264,8 +1268,8 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                     <small>导入视频/照片、抽帧与清晰度筛选</small>
                   </button>
                   <button className="step-btn" onClick={() => setActiveModule("colmap")}>
-                    <span>3. 几何重建 (COLMAP / VGGT)</span>
-                    <small>传统 SfM 或 AI 几何重建，支持多轮保留与切换</small>
+                    <span>3. 几何重建</span>
+                    <small>COLMAP、VGGT 或 MASt3R，支持保留和切换多个版本</small>
                   </button>
                   <button className="step-btn" onClick={() => setActiveModule("masks")}>
                     <span>4. Mask 遮罩与 SAM 2</span>
@@ -1922,7 +1926,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           </div>
         )}
 
-        {/* 03 Geometry Reconstruction (COLMAP / VGGT) & 05 3DGS Brush Training */}
+        {/* 03 Geometry Reconstruction & 05 3DGS Brush Training */}
         {(activeModule === "colmap" || activeModule === "train") && (
           <div className="ws-page ws-workflow-page ws-workflow-ide">
             <aside className="workflow-sidebar" style={{ overflowY: "auto" }}>
@@ -1930,7 +1934,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                 <>
                   <section className="config-card">
                     <div className="field-row">
-                      <h3>几何重建 ({geoEngine === "vggt" ? "VGGT AI" : "COLMAP"})</h3>
+                      <h3>几何重建 ({geoEngine === "colmap" ? "COLMAP" : aiName})</h3>
                       <span className={project.summary.hasGeometry ? "tag-ok" : "tag-dim"}>
                         {project.activeGeometryRunId || (project.summary.hasGeometry ? "已有几何" : "未重建")}
                       </span>
@@ -1941,13 +1945,19 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         className={geoEngine === "colmap" ? "active" : ""}
                         onClick={() => setGeoEngine("colmap")}
                       >
-                        COLMAP (传统 SfM)
+                        COLMAP
                       </button>
                       <button
                         className={geoEngine === "vggt" ? "active" : ""}
                         onClick={() => setGeoEngine("vggt")}
                       >
-                        VGGT (AI 几何)
+                        VGGT
+                      </button>
+                      <button
+                        className={geoEngine === "mast3r" ? "active" : ""}
+                        onClick={() => setGeoEngine("mast3r")}
+                      >
+                        MASt3R
                       </button>
                     </div>
 
@@ -1956,6 +1966,15 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         <p className="hub-desc">
                           汇总所有「保留」图片（共 <strong>{project.summary.keepImageCount}</strong> 张），在独立运行目录中运行 COLMAP 稀疏重建，不覆盖历史版本。
                         </p>
+                        {qualitySummary && qualitySummary.batchId === selectedBatch?.id &&
+                          qualitySummary.lowTextureWarningCount > 0 && (
+                          <p className="hub-desc">
+                            当前批次有 {qualitySummary.lowTextureWarningCount} 张疑似低纹理照片。若匹配不足，先补拍有共同边缘的视角
+                            {aiEnv?.vggtReady && aiEnv.vggtCheckpointExists && (
+                              <>，或 <button className="mini-btn" onClick={() => setGeoEngine("vggt")}>尝试 VGGT</button></>
+                            )}。
+                          </p>
+                        )}
                         <div className="field">
                           <label>重建方式</label>
                           <select value={colmapMode} onChange={(event) => { setColmapMode(event.target.value as "new" | "continue"); setGeometryStartError(null); }}>
@@ -1963,6 +1982,18 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             <option value="continue" disabled={completedColmapRuns.length === 0}>增量续建（复用已有几何版本）</option>
                           </select>
                         </div>
+                        {colmapMode === "new" && <div className="field">
+                          <label htmlFor="sfm-solver">位姿求解</label>
+                          <select id="sfm-solver" value={mapperType} onChange={e => setMapperType(e.target.value)}>
+                            <option value="auto">自动选择</option>
+                            <option value="global">全局式（GLOMAP）</option>
+                            <option value="incremental">增量式（COLMAP）</option>
+                          </select>
+                          {mapperType !== "incremental" && <small className="muted">
+                            {mapperType === "auto" ? "普通镜头至少 80 张、半数以上相机有焦距先验且工具支持时优先全局式，其他情况使用增量式。" : "需要 COLMAP 提供 global_mapper。"}
+                            全局式在重建完成后显示点云。
+                          </small>}
+                        </div>}
                         {colmapMode === "continue" && <div className="field">
                           <label>续建基础版本</label>
                           <select value={selectedBaseRun} onChange={(event) => setBaseRunId(event.target.value)}>
@@ -2018,7 +2049,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             checked={useCapturePriors}
                             onChange={(e) => setUseCapturePriors(e.target.checked)}
                           />
-                          使用手机采集包焦距先验（仅对含 focalLengthPx 的采集帧生效）
+                          使用手机相机标定（优先完整内参，缺失时回退到焦距）
                         </label>
                         {colmapMode !== "continue" && matcherType === "sequential" && (
                           <label className="checkbox-row">
@@ -2053,10 +2084,10 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             padding: "6px 8px",
                             borderRadius: 6,
                             fontSize: 11.5,
-                            background: aiEnv?.vggtReady
+                            background: aiReady
                               ? "rgba(34, 197, 94, 0.1)"
                               : "rgba(251, 191, 36, 0.1)",
-                            border: `1px solid ${aiEnv?.vggtReady ? "#16a34a" : "#d97706"}`,
+                            border: `1px solid ${aiReady ? "#16a34a" : "#d97706"}`,
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "center",
@@ -2064,9 +2095,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           }}
                         >
                           <span>
-                            {aiEnv?.vggtReady
+                            {aiReady && aiEnv
                               ? `CUDA 就绪 (${aiEnv.gpu.gpuName || "NVIDIA"}, 建议 ≤${aiEnv.recommendedMaxFrames} 帧)`
-                              : "VGGT Python/CUDA 环境未就绪"}
+                              : `${aiName} 离线环境未就绪`}
                           </span>
                           <button className="mini-btn" onClick={onOpenToolsModal}>
                             配置/检测
@@ -2074,7 +2105,9 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                         </div>
 
                         <p className="hub-desc">
-                          适用于正常镜头、静态且相互重叠的关键帧（相对尺度，强畸变广角建议用 COLMAP）。
+                          {geoEngine === "mast3r"
+                            ? "实验性离线推理。请单独准备 tools/mast3r 源码及子模块、工具区 Python 依赖和带 SHA-256 的本地权重。使用前核对 MASt3R 非商业许可及训练数据限制。"
+                            : "适用于普通镜头、静态且相互重叠的关键帧。强畸变广角建议用 COLMAP。"}
                         </p>
 
                         <div className="two-col">
@@ -2089,7 +2122,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             />
                           </div>
                           <div className="field">
-                            <label>置信度阈值 (无 BA)</label>
+                            <label>置信度阈值</label>
                             <input
                               type="number"
                               step={0.5}
@@ -2099,23 +2132,25 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           </div>
                         </div>
 
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={vggtUseBa}
-                            onChange={(e) => setVggtUseBa(e.target.checked)}
-                          />
-                          启用光束法平差 (--use_ba，预测后经 pycolmap BA 细化)
-                        </label>
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={vggtSaveDepth}
-                            onChange={(e) => setVggtSaveDepth(e.target.checked)}
-                          />
-                          保存诊断深度图到 raw/（仅诊断，不启用深度监督）
-                        </label>
-
+                        {geoEngine === "vggt" && <>
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              disabled={!aiEnv?.lightglueAvailable}
+                              checked={!!aiEnv?.lightglueAvailable && vggtUseBa}
+                              onChange={(e) => setVggtUseBa(e.target.checked)}
+                            />
+                            启用光束法平差 {aiEnv?.lightglueAvailable ? "（pycolmap BA 细化）" : "（工具区缺少 LightGlue）"}
+                          </label>
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              checked={vggtSaveDepth}
+                              onChange={(e) => setVggtSaveDepth(e.target.checked)}
+                            />
+                            保存诊断深度图到 raw/（仅诊断，不启用深度监督）
+                          </label>
+                        </>}
                         <button
                           className="mini-btn"
                           style={{ alignSelf: "flex-start" }}
@@ -2142,7 +2177,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                                 onChange={(e) => setVggtMaxPoints(Number(e.target.value))}
                               />
                             </div>
-                            {vggtUseBa && (
+                            {geoEngine === "vggt" && vggtUseBa && (
                               <>
                                 <div className="field">
                                   <label>BA 重投影阈值 (px)</label>
@@ -2164,7 +2199,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                                 </div>
                               </>
                             )}
-                            {vggtUseBa && (
+                            {geoEngine === "vggt" && vggtUseBa && (
                               <label className="checkbox-row" style={{ gridColumn: "1 / -1" }}>
                                 <input
                                   type="checkbox"
@@ -2190,16 +2225,16 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                             style={{ flex: 1 }}
                             disabled={
                               !!runningStage ||
-                              !aiEnv?.vggtReady ||
+                              !aiReady ||
                               project.summary.keepImageCount === 0
                             }
-                            onClick={() => handleRunVggt()}
+                            onClick={() => handleRunAiGeometry()}
                           >
-                            <Play size={14} /> 运行 VGGT 重建
+                            <Play size={14} /> 运行 {aiName} 重建
                           </button>
                         </div>
 
-                        {lastProcessStatus?.stage === "vggt" &&
+                        {lastProcessStatus?.stage === geoEngine &&
                           lastProcessStatus.status === "failed" &&
                           lastProcessStatus.message.includes("CUDA_OOM") && (
                             <div className="warning-box" style={{ marginTop: 6 }}>
@@ -2212,7 +2247,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                                   onClick={() => {
                                     const halved = Math.max(4, Math.floor(vggtMaxFrames / 2));
                                     setVggtMaxFrames(halved);
-                                    handleRunVggt(halved);
+                                    handleRunAiGeometry(halved);
                                   }}
                                 >
                                   降为 {Math.max(4, Math.floor(vggtMaxFrames / 2))} 帧新建重试
@@ -2545,7 +2580,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                   </div>
 
                   <div className="field">
-                    <label>几何输入版本 (COLMAP / VGGT)</label>
+                    <label>几何输入版本</label>
                     <select
                       value={trainGeoRunId}
                       disabled={Boolean(resumeCheckpoint)}
@@ -2760,13 +2795,13 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                       snapshot={colmapSnapshot}
                       progress={colmapProgress}
                       geometryProgress={geometryProgress}
-                      isRunning={taskOwnedByProject && (runningStage === "colmap" || runningStage === "vggt")}
+                      isRunning={taskOwnedByProject && (runningStage === "colmap" || runningStage === "vggt" || runningStage === "mast3r")}
                       runningEngine={runningEngine || geoEngine}
                       hasColmap={project.summary.hasGeometry}
                       keepImageCount={project.summary.keepImageCount}
                       staticPort={staticPort}
                       colmapStatus={
-                        lastProcessStatus?.stage === "colmap" || lastProcessStatus?.stage === "vggt"
+                        lastProcessStatus?.stage === "colmap" || lastProcessStatus?.stage === "vggt" || lastProcessStatus?.stage === "mast3r"
                           ? lastProcessStatus.status
                           : null
                       }

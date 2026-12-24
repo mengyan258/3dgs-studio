@@ -182,16 +182,41 @@ export interface ExportResult {
   message: string;
 }
 
-export type SceneKind = "object" | "indoor" | "corridor" | "large_scene";
+export type SceneKind = "object" | "indoor" | "free" | "corridor" | "large_scene";
+
+export interface LocalView {
+  sweep?: {
+    current: number[];
+    reference: number[];
+    transform: number[][];
+    inverse: [number, number];
+    support: [number, number, number, number][];
+  };
+  state: "starting" | "baseline" | "lost" | "tracking";
+  points: [number, number, number, number][];
+  path: [number, number][];
+  position: [number, number] | null;
+  forward: [number, number] | null;
+  suggestion: string | null;
+  tier: number;
+  revisited: boolean;
+}
 
 export interface LiveGuidance {
+  localView?: LocalView;
+  localAvailable?: boolean;
   kind: "blocked" | "stabilize" | "recoverOverlap" | "moveForParallax" | "readyForCapture" | "needFirstFrame";
   headline: string;
   reason: string;
   featurePoints?: [number, number][];
   featureAspect?: number | null;
   featureRect?: [number, number, number, number] | null;
-  horizontalFlowPx?: number;
+  candidateId?: string;
+  pitchDeg?: number;
+  rollDeg?: number;
+  headingDeg?: number;
+  coverage?: number[];
+  captureLocks?: { ae: boolean; awb: boolean; focus: boolean; fast: boolean };
   autoTriggerShutter: boolean;
   autoDegraded: boolean;
   autoDegradedReason?: string | null;

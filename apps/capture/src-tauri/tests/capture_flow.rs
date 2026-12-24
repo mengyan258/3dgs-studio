@@ -54,6 +54,50 @@ fn make_flat_blur_jpeg() -> Vec<u8> {
 }
 
 #[test]
+fn doorway_needs_an_unbroken_chain_of_selected_photos() {
+    use capture_app_lib::routes::{
+        build_route_template, build_leave_area_checklist, RouteItemStatus, SceneKind,
+    };
+
+    let root = temp_dir("doorway");
+    let store = CaptureStore::open(root.join("data")).unwrap();
+    let pid = store.create_project("门口").unwrap().project_id;
+    let sid = store.create_session(&pid, None, "capture").unwrap().session_id;
+    let mut plan = build_route_template(&pid, SceneKind::Indoor, None);
+    let doorway = "in_doorway_link";
+    plan.steps.iter_mut().find(|s| s.step_id == doorway).unwrap().status =
+        RouteItemStatus::CapturedPendingVerify;
+    let needs_reshoot = || {
+        build_leave_area_checklist(&store, &plan).unwrap().items.iter().any(|item| {
+            item.step_id.as_deref() == Some(doorway)
+                && item.category == "weak_connection"
+                && item.blocking
+        })
+    };
+    let mut ids = Vec::<String>::new();
+    for i in 1..=3 {
+        let frame = store.save_frame(&pid, &sid, &make_sharp_jpeg(i * 60), u64::from(i) * 500_000).unwrap();
+        let geometry = serde_json::from_value(serde_json::json!({
+            "width":256, "height":256, "rotationDegrees":0, "timestampNs":u64::from(i) * 500_000_000,
+            "metadata":{
+                "route":{"scene":"indoor","stepId":doorway},
+                "quality":{"sharpness":51.0,"highlightRatio":0.01,"shadowRatio":0.02,
+                    "referenceFrameId":ids.last(),"matchedFeatures":12,"sharedFeatureRatio":0.7,
+                    "parallaxResidualPx":2.4}
+            }
+        })).unwrap();
+        store.record_frame_geometry(&sid, &frame.frame_id, &geometry).unwrap();
+        ids.push(frame.frame_id);
+        assert_eq!(needs_reshoot(), i < 3);
+    }
+    store.set_frame_selected(&sid, &ids[1], false).unwrap();
+    assert!(needs_reshoot());
+    store.set_frame_selected(&sid, &ids[1], true).unwrap();
+    assert!(!needs_reshoot());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn keyframe_geometry_travels_with_the_exported_image() {
     let root = temp_dir("geometry");
     let store = CaptureStore::open(root.join("data")).unwrap();
@@ -106,7 +150,9 @@ fn sensor_keyframes_roundtrip_reselection_lan_and_photo_only() {
         "width":256, "height":256, "rotationDegrees":0, "timestampNs":10,
         "metadata":{
             "exposureNs":1000000, "iso":100, "cameraRealtime":true,
-            "route":{"scene":"indoor","stepId":"door"},
+            "route":{"scene":"free","stepId":"door"},
+            "gravityCamera":[0,1,0],"rotationXyzw":[0,0,0,1],"angularSpeedRadS":0.2,
+            "estimatedIntrinsics":true,
             "samples":{"accelCount":1,"gyroCount":1,"imuTruncated":false,
                 "depth":{"width":2,"height":1,"timestampNs":9,"uv":[0,0,1,0,0,1,1,1]}}
         }
@@ -130,6 +176,11 @@ fn sensor_keyframes_roundtrip_reselection_lan_and_photo_only() {
     let f = &pkg.session(&sid).unwrap().frames[0];
     let m = f.geometry.as_ref().unwrap().metadata.as_ref().unwrap();
     assert_eq!(m.iso, Some(100));
+    assert_eq!(m.gravity_camera, Some([0., 1., 0.]));
+    assert_eq!(m.rotation_xyzw, Some([0., 0., 0., 1.]));
+    assert_eq!(m.estimated_intrinsics, Some(true));
+    assert_eq!(m.angular_speed_rad_s, Some(0.2));
+    assert_eq!(m.route.as_ref().unwrap().scene, "free");
     assert!(m.route.as_ref().unwrap().is_link);
     assert!(m.quality.as_ref().unwrap().sharpness > 0.0);
     assert_eq!(pkg.file(&f.sensor_path(&sid).unwrap()).unwrap().size, bytes.len() as u64);

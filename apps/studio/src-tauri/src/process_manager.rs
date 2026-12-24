@@ -8,7 +8,7 @@ use crate::job_object::JobObject;
 use crate::masks::register_generated_mask_dir;
 use crate::project_store::{open_project_db, register_extracted_frames};
 use crate::reconstruction::{
-    colmap::execute_colmap_run, vggt::execute_vggt_run, GeometryProgressPayload,
+    colmap::execute_colmap_run, vggt::execute_ai_run, GeometryProgressPayload,
     GeometryRunRequest,
 };
 #[cfg(test)]
@@ -438,6 +438,7 @@ impl ProcessManager {
             base_geometry_run_id: None,
             camera_type: req.camera_type,
             matcher_type: req.matcher_type,
+            mapper_type: Default::default(),
             use_gpu_colmap: Some(req.use_gpu_colmap),
             use_capture_priors: Some(true),
             use_capture_pairs: Some(false),
@@ -462,10 +463,11 @@ impl ProcessManager {
         req: GeometryRunRequest,
     ) -> Result<(), String> {
         validate_ascii_path(&req.project_dir)?;
-        let engine_norm = if req.engine.eq_ignore_ascii_case("vggt") {
-            "vggt"
-        } else {
-            "colmap"
+        let engine_norm = match req.engine.to_ascii_lowercase().as_str() {
+            "colmap" => "colmap",
+            "vggt" => "vggt",
+            "mast3r" => "mast3r",
+            _ => return Err("未知的几何重建引擎".into()),
         };
         if let Some(base_id) = req.base_geometry_run_id.as_deref() {
             if engine_norm != "colmap" { return Err("增量续建仅支持 COLMAP".to_string()); }
@@ -516,7 +518,9 @@ impl ProcessManager {
                 stage: engine_norm.to_string(),
                 status: "running".to_string(),
                 exit_code: None,
-                message: if engine_norm == "vggt" {
+                message: if engine_norm == "mast3r" {
+                    "正在运行 MASt3R AI 几何重建...".to_string()
+                } else if engine_norm == "vggt" {
                     "正在运行 VGGT AI 几何重建...".to_string()
                 } else {
                     "正在运行 COLMAP 相机位姿估计与稀疏重建...".to_string()
@@ -535,8 +539,8 @@ impl ProcessManager {
 
         tokio::spawn(async move {
             let project_dir = PathBuf::from(&req.project_dir);
-            let result = if engine_norm == "vggt" {
-                execute_vggt_run(&manager_clone, &app_clone, &project_dir, &req, &mut cancel_rx)
+            let result = if engine_norm != "colmap" {
+                execute_ai_run(&manager_clone, &app_clone, &project_dir, &req, &mut cancel_rx)
                     .await
             } else {
                 execute_colmap_run(

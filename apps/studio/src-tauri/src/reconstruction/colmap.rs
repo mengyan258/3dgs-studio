@@ -23,6 +23,65 @@ use super::priors::{
 use crate::project_store::capture::lookup_capture_priors_for_media;
 use crate::project_store::open_project_db;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MapperType {
+    // Preserve the contract of existing API callers and continuation jobs.
+    #[default]
+    Incremental,
+    Global,
+    Auto,
+}
+
+fn wants_global(
+    mode: MapperType,
+    continuing: bool,
+    perspective: bool,
+    image_count: usize,
+) -> Result<bool, String> {
+    match mode {
+        MapperType::Global if continuing => Err("全局重建不能复用已有位姿，请选择新建重建".into()),
+        MapperType::Global => Ok(true),
+        MapperType::Auto => Ok(!continuing && perspective && image_count >= 80),
+        MapperType::Incremental => Ok(false),
+    }
+}
+
+// The global pipeline relies on reasonable focal priors. Check the real
+// cameras after EXIF and Capture metadata have both been handled by COLMAP.
+fn calibrated_enough(connection: &rusqlite::Connection) -> bool {
+    connection.query_row(
+        "SELECT count(*) > 0 AND 2 * sum(prior_focal_length > 0) >= count(*) FROM cameras",
+        [],
+        |row| row.get(0),
+    ).unwrap_or(false)
+}
+
+/// Probe the actual resolved binary. Version numbers alone do not identify
+/// which subcommands and CPU switches were compiled into a distribution.
+async fn global_mapper_args(exe: &Path, use_gpu: bool) -> Result<Vec<String>, String> {
+    let mut command = tokio::process::Command::new(exe);
+    command.args(["global_mapper", "-h"]).stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await.map_err(|_| "全局重建能力检测超时")?
+        .map_err(|e| format!("无法检测全局重建能力：{e}"))?;
+    let help = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() || !help.contains("--GlobalMapper.") {
+        return Err("当前 COLMAP 未提供 global_mapper，请升级工具或选择增量式".into());
+    }
+    let mut args = vec!["global_mapper".to_owned()];
+    if !use_gpu {
+        for flag in ["--GlobalMapper.gp_use_gpu", "--GlobalMapper.ba_ceres_use_gpu"] {
+            if help.split_whitespace().any(|word| word == flag) {
+                args.extend([flag.into(), "0".into()]);
+            }
+        }
+    }
+    Ok(args)
+}
+
 #[cfg(test)]
 fn share_camera_for_dimensions(mut dimensions: impl Iterator<Item = (u32, u32)>) -> bool {
     let Some(first) = dimensions.next() else {
@@ -65,8 +124,19 @@ pub async fn execute_colmap_run(
         && req.base_geometry_run_id.is_none()
         && req.matcher_type.as_deref().unwrap_or("sequential") == "sequential";
     let camera_type = req.camera_type.as_deref().unwrap_or("perspective");
-    let config_val = serde_json::json!({
+    // Fail early for an explicit request. Automatic selection uses the
+    // frozen manifest and the camera table from feature extraction below.
+    let mut mapper_args = if wants_global(
+        req.mapper_type, req.base_geometry_run_id.is_some(), camera_type == "perspective", 0,
+    )? {
+        global_mapper_args(colmap, use_gpu).await?
+    } else {
+        vec!["mapper".to_owned()]
+    };
+    let mut config_val = serde_json::json!({
         "engine": "colmap",
+        "mapperType": req.mapper_type,
+        "effectiveMapper": mapper_args[0],
         "cameraType": camera_type,
         "matcherType": req.matcher_type.as_deref().unwrap_or("sequential"),
         "useGpuColmap": use_gpu,
@@ -78,7 +148,7 @@ pub async fn execute_colmap_run(
         "cameraSharing": "capture_prior_groups_or_uniform_dimensions",
         "baseGeometryRunId": req.base_geometry_run_id,
     });
-    let config_json = serde_json::to_string_pretty(&config_val).unwrap_or_default();
+    let mut config_json = serde_json::to_string_pretty(&config_val).unwrap_or_default();
 
     let (run_id, run_dir) =
         allocate_next_geometry_run(project_dir, "colmap", Some(&config_json), None)?;
@@ -370,6 +440,41 @@ pub async fn execute_colmap_run(
         }
     }
 
+    if req.mapper_type == MapperType::Auto
+        && wants_global(req.mapper_type, incremental.is_some(), camera_type == "perspective", img_count)?
+    {
+        let calibrated = rusqlite::Connection::open_with_flags(
+            &db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).is_ok_and(|db| calibrated_enough(&db));
+        let selection = if calibrated {
+            global_mapper_args(colmap, use_gpu).await
+        } else {
+            Err("相机焦距先验不足或无法核实".to_string())
+        };
+        match selection {
+            Ok(args) => {
+                mapper_args = args;
+                config_val["effectiveMapper"] = serde_json::json!(mapper_args[0]);
+                config_json = config_val.to_string();
+                let persisted = open_project_db(project_dir).and_then(|connection| {
+                    connection.execute(
+                        "UPDATE recon_runs SET config_json=?1 WHERE id=?2", (&config_json, &run_id),
+                    ).map_err(|err| err.to_string())?;
+                    std::fs::write(run_dir.join("config.json"), &config_json).map_err(|err| err.to_string())
+                });
+                if let Err(error) = persisted {
+                    update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
+                    return Err(format!("保存最终重建配置失败：{error}"));
+                }
+            }
+            Err(reason) => {
+                let message = format!("[Studio] [{run_id}] {reason}，自动使用增量式重建");
+                write_run_log(&message);
+                emit_stage_log(app, "colmap", message);
+            }
+        }
+    }
+    let global = mapper_args[0] == "global_mapper";
     let matcher_cmd = if incremental.is_some() { "matches_importer" } else { match req.matcher_type.as_deref() {
         Some("exhaustive") => "exhaustive_matcher",
         _ => "sequential_matcher",
@@ -486,7 +591,9 @@ pub async fn execute_colmap_run(
     emit_stage_log(
         app,
         "colmap",
-        format!("[Studio] [{run_id}] 3/3 稀疏三维重建 (mapper，已开启实时快照推送)..."),
+        format!("[Studio] [{run_id}] 3/3 稀疏三维重建 · {}", if global {
+            "全局式 global_mapper，完成后显示结果"
+        } else { "增量式 mapper，已开启实时快照推送" }),
     );
     emit_dual_progress(
         app,
@@ -506,7 +613,7 @@ pub async fn execute_colmap_run(
     let watcher_dir = snapshots_dir.clone();
     let watcher_run_id = run_id.clone();
     let watcher_proj = project_dir.to_string_lossy().to_string();
-    let watcher_handle = tokio::spawn(async move {
+    let watcher_handle = (!global).then(|| tokio::spawn(async move {
         let mut last_seen: Option<(String, SystemTime)> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(700)).await;
@@ -532,21 +639,24 @@ pub async fn execute_colmap_run(
                 }
             }
         }
-    });
+    }));
 
-    let mut mapper_args = vec![
-        "mapper".to_string(),
+    mapper_args.extend([
         "--database_path".to_string(),
         db_path.to_string_lossy().to_string(),
         "--image_path".to_string(),
         images_dir.to_string_lossy().to_string(),
         "--output_path".to_string(),
         sparse_dir.to_string_lossy().to_string(),
-        "--Mapper.snapshot_path".to_string(),
-        snapshots_dir.to_string_lossy().to_string(),
-        "--Mapper.snapshot_frames_freq".to_string(),
-        "5".to_string(),
-    ];
+    ]);
+    if !global {
+        mapper_args.extend([
+            "--Mapper.snapshot_path".to_string(),
+            snapshots_dir.to_string_lossy().to_string(),
+            "--Mapper.snapshot_frames_freq".to_string(),
+            "5".to_string(),
+        ]);
+    }
     if let Some(plan) = &incremental {
         let seed = if plan.excluded_seed_list.is_some() { &plan.pruned_seed_dir } else { &plan.seed_dir };
         mapper_args.extend(["--input_path".to_string(), seed.to_string_lossy().to_string(),
@@ -573,7 +683,7 @@ pub async fn execute_colmap_run(
     )
     .await;
 
-    watcher_handle.abort();
+    if let Some(handle) = watcher_handle { handle.abort(); }
     let _ = std::fs::remove_dir_all(&snapshots_dir);
 
     match mapper_res {
@@ -625,7 +735,7 @@ pub async fn execute_colmap_run(
         &manifest,
         &config_json,
         tool_info,
-        Some(camera_model),
+        None, // Read actual registered camera models, including calibrated FULL_OPENCV groups.
         if camera_model == "OPENCV_FISHEYE" {
             "fisheye_estimated_by_colmap"
         } else {
@@ -677,7 +787,29 @@ pub async fn execute_colmap_run(
 
 #[cfg(test)]
 mod camera_sharing_tests {
-    use super::share_camera_for_dimensions;
+    use super::{calibrated_enough, share_camera_for_dimensions, wants_global, MapperType::*};
+
+    #[test]
+    fn automatic_mapper_checks_actual_colmap_focal_priors() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(!calibrated_enough(&db));
+        db.execute_batch("CREATE TABLE cameras (prior_focal_length INTEGER);
+            INSERT INTO cameras VALUES (0), (0), (1);").unwrap();
+        assert!(!calibrated_enough(&db));
+        db.execute_batch("INSERT INTO cameras VALUES (1);").unwrap();
+        assert!(calibrated_enough(&db));
+    }
+
+    #[test]
+    fn automatic_mapper_preserves_continuations_and_small_or_fisheye_datasets() {
+        assert!(wants_global(Global, true, true, 120).is_err());
+        assert!(!wants_global(Auto, true, true, 120).unwrap());
+        assert!(!wants_global(Auto, false, true, 79).unwrap());
+        assert!(!wants_global(Auto, false, false, 200).unwrap());
+        assert!(wants_global(Auto, false, true, 80).unwrap());
+        assert!(wants_global(Global, false, true, 4).unwrap());
+        assert!(!wants_global(Incremental, false, true, 120).unwrap());
+    }
 
     #[test]
     fn camera_sharing_accepts_uniform_sizes_and_separates_mixed_resolutions() {

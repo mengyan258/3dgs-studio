@@ -15,6 +15,15 @@ pub struct CaptureMetadata {
     /// Android LENS_DISTORTION: k1, k2, k3, p1, p2 in sensor coordinates.
     pub distortion: Option<[f32; 5]>,
     pub distortion_correction_mode: Option<u8>,
+    /// Unit down vector in the raw optical frame (right, down, forward).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gravity_camera: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation_xyzw: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angular_speed_rad_s: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_intrinsics: Option<bool>,
     pub sensor_intrinsics: Option<[f32; 5]>,
     pub sensor_to_buffer: Option<[f32; 9]>,
     pub lens_pose_reference: Option<u8>,
@@ -91,6 +100,9 @@ impl CaptureMetadata {
                 .chain(self.lens_translation_m.into_iter().flatten())
                 .chain(self.lens_rotation_xyzw.into_iter().flatten())
                 .all(f32::is_finite)
+            && self.gravity_camera.is_none_or(|v| (0.95..=1.05).contains(&v.iter().map(|x| x*x).sum::<f32>()))
+            && self.rotation_xyzw.is_none_or(|v| (0.95..=1.05).contains(&v.iter().map(|x| x*x).sum::<f32>()))
+            && self.angular_speed_rad_s.is_none_or(|v| v.is_finite() && v >= 0.0)
             && self.link_translation_m.is_some() == self.link_index.is_some()
             && self.link_index != Some(0)
             && self
@@ -101,7 +113,7 @@ impl CaptureMetadata {
             && self.route.as_ref().is_none_or(|r| {
                 matches!(
                     r.scene.as_str(),
-                    "object" | "corridor" | "large_scene" | "indoor"
+                    "object" | "free" | "corridor" | "large_scene" | "indoor"
                 ) && [&r.step_id, &r.link_frame_id, &r.source_session_id]
                     .into_iter()
                     .flatten()
@@ -132,6 +144,23 @@ impl CaptureMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_motion_keeps_old_session_digests_stable() {
+        let mut m: CaptureMetadata = serde_json::from_str("{}").unwrap();
+        let legacy = serde_json::to_value(&m).unwrap();
+        for key in ["gravityCamera", "rotationXyzw", "angularSpeedRadS", "estimatedIntrinsics"] {
+            assert!(legacy.get(key).is_none());
+        }
+        m.gravity_camera = Some([0., 1., 0.]);
+        m.rotation_xyzw = Some([0., 0., 0., 1.]);
+        m.angular_speed_rad_s = Some(0.15);
+        m.estimated_intrinsics = Some(true);
+        assert!(m.is_valid());
+        assert_eq!(serde_json::from_value::<CaptureMetadata>(serde_json::to_value(&m).unwrap()).unwrap(), m);
+        m.gravity_camera = Some([0.; 3]);
+        assert!(!m.is_valid());
+    }
 
     #[test]
     fn validates_lengths_timestamps_and_finite_motion_values() {

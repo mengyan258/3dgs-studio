@@ -27,6 +27,7 @@ const COMMIT_QUEUE_CAPACITY: usize = 6;
 struct CommitTask {
     app: AppHandle,
     staged: StagedFrame,
+    view: Value,
 }
 
 struct CommitQueue {
@@ -55,10 +56,6 @@ impl CommitQueue {
 
     fn pending_count(&self) -> usize {
         self.pending.0.lock().map(|g| *g).unwrap_or(0)
-    }
-
-    fn is_full(&self) -> bool {
-        self.pending_count() >= COMMIT_QUEUE_CAPACITY
     }
 
     fn wait_for_idle(&self) {
@@ -109,6 +106,12 @@ fn process_commit_task(
         let _guard = decode_lock.lock();
         backend.commit_staged_photo(&task.staged)
     };
+    // Do not count a viewpoint until the JPEG and all required metadata are durable.
+    if commit_res.is_ok() {
+        let _ = task.app.state::<Camera<Wry>>().0.run_mobile_plugin::<Value>(
+            "commitView", task.view.clone(),
+        );
+    }
     {
         let mut guard = match pending.0.lock() {
             Ok(g) => g,
@@ -160,6 +163,7 @@ struct Host {
     // Limit peak memory to one full-resolution JPEG decode at a time.
     decode_lock: Arc<Mutex<()>>,
     commit_queue: CommitQueue,
+    approved: Mutex<Option<Value>>,
 }
 
 struct PendingFile(PathBuf);
@@ -172,6 +176,7 @@ impl Drop for PendingFile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Photo {
+    candidate_id: String,
     route: Option<capture_format::RouteContext>,
     project_id: String,
     session_id: String,
@@ -200,26 +205,48 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
         "capture_request_camera_permission" => return native("requestCameraPermission", json!({})),
         "capture_open_app_settings" => return native("openAppSettings", json!({})),
         "capture_start_preview" => return native("startPreview", payload),
-        "capture_set_collection" => return native("setKeyframeCollection", payload),
+        "capture_set_collection" => {
+            let enabled = payload["enabled"].as_bool().unwrap_or(false);
+            *host.approved.lock().map_err(|_| "取景状态异常")? = None;
+            host.backend.guidance_pause();
+            host.backend.set_auto_capture(enabled);
+            return native("setKeyframeCollection", payload);
+        }
         "capture_poll_guidance" => {
             let mut sample = native("getPreviewSample", json!({}))?;
             let Some(sample) = sample.as_object_mut().filter(|s| s.contains_key("luma")) else {
                 return Ok(Value::Null);
             };
             let mut flags = payload["flags"].as_object().cloned().unwrap_or_default();
-            for key in ["spatialTracking", "spatialDisplacementM"] {
+            let candidate = sample.remove("candidateId").filter(Value::is_string);
+            let mut view = json!({"candidateId":candidate, "sessionId":payload["sessionId"]});
+            for key in ["pitchDeg", "rollDeg", "headingDeg", "coverage", "captureLocks"] {
+                if let Some(v) = sample.remove(key) { view[key] = v; }
+            }
+            flags.insert("previewOnly".into(), json!(candidate.is_none()));
+            for key in ["spatialTracking", "spatialDisplacementM", "angleDeltaDeg", "angularSpeedRadS", "localCamera"] {
                 if let Some(value) = sample.remove(key) {
                     flags.insert(key.into(), value);
                 }
             }
             let feature_aspect = sample.remove("featureAspect");
             let feature_rect = sample.remove("featureRect");
+            let local_available = sample.remove("localAvailable");
             sample.insert("flags".into(), Value::Object(flags));
             let mut advice = host.backend.dispatch(
                 "capture_analyze_preview_frame", Value::Object(std::mem::take(sample)),
             )?;
+            for key in ["pitchDeg", "rollDeg", "headingDeg", "coverage", "captureLocks"] {
+                if !view[key].is_null() { advice[key] = view[key].clone(); }
+            }
+            let fire = advice["autoTriggerShutter"] == true && candidate.is_some();
+            if fire { advice["candidateId"] = view["candidateId"].clone(); }
+            *host.approved.lock().map_err(|_| "取景状态异常")? = fire.then_some(view);
             advice["featureAspect"] = json!(feature_aspect);
             advice["featureRect"] = json!(feature_rect);
+            if let Some(available) = local_available {
+                advice["localAvailable"] = available;
+            }
             return Ok(advice);
         }
         "capture_request_ar_service" => return native("requestArService", json!({})),
@@ -329,7 +356,10 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
         }
         "capture_take_keyframe" => {
             let req: Photo = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-            if host.commit_queue.is_full() {
+            let Some(mut view) = host.approved.lock().map_err(|_| "取景状态异常")?.take()
+                .filter(|v| v["candidateId"] == req.candidate_id && v["sessionId"] == req.session_id)
+                else { return Ok(Value::Null) };
+            if host.commit_queue.pending_count() > 0 {
                 return Ok(Value::Null);
             }
             let backend = &host.backend;
@@ -337,7 +367,10 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
             let file = PendingFile(host.cache.join(&name));
             let packet = PendingFile(file.0.with_extension("bin"));
             // The camera stream keeps running while the selected buffer is encoded.
-            let result = native("takeKeyframe", json!({ "fileName": name }))?;
+            backend.guidance_shutter_started();
+            let result = native("takeKeyframe", json!({ "fileName": name, "candidateId": req.candidate_id }))
+                .inspect_err(|error| backend.guidance_capture_failed(error))?;
+            backend.guidance_shutter_finished(result["tUs"].as_u64());
             if result.is_null() {
                 return Ok(Value::Null);
             }
@@ -351,6 +384,9 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
             };
             let mut geometry: capture_format::FrameGeometry =
                 serde_json::from_value(result["geometry"].clone()).map_err(|error| error.to_string())?;
+            if geometry.timestamp_ns.to_string() != req.candidate_id {
+                return Err("选帧时间戳与相机不一致".into());
+            }
             let metadata = geometry.metadata.get_or_insert_with(Default::default);
             metadata.route = req.route.map(|mut route| {
                 // Use the anchor tracked at exposure time, even if the UI has since advanced.
@@ -371,13 +407,16 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
                 }
             };
             backend.store().record_staged_capture(&staged, &geometry, &packet.0)?;
+            view["timestampNs"] = json!(req.candidate_id);
             if let Some(pose) = &geometry.arcore_pose {
-                let _ = native("commitArCapture", json!(pose));
+                view["translationM"] = json!(pose.translation_m);
+                view["trackingSegment"] = json!(pose.tracking_segment);
             }
             let staged_frame = staged.frame.clone();
             let task = CommitTask {
                 app: app.clone(),
                 staged,
+                view,
             };
             if let Err(fallback_task) = host.commit_queue.try_enqueue(task) {
                 // Fail safe: commit synchronously rather than dropping a staged frame.
@@ -505,6 +544,7 @@ pub fn run() {
                 writing: Mutex::new(()),
                 decode_lock,
                 commit_queue,
+                approved: Mutex::new(None),
             });
             Ok(())
         })

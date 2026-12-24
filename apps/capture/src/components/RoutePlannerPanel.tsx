@@ -1,4 +1,4 @@
-import { Box, Building2, Route, Armchair } from "lucide-react";
+import { Box, ScanLine, Armchair } from "lucide-react";
 import { useEffect, useState } from "react";
 import { CapturePlatformBridge } from "../platform/captureBridge";
 import {
@@ -19,8 +19,7 @@ interface RoutePlannerPanelProps {
 export const SCENE_OPTIONS = [
   { value: "object", label: "物体", icon: Box },
   { value: "indoor", label: "空间", icon: Armchair },
-  { value: "large_scene", label: "建筑", icon: Building2 },
-  { value: "corridor", label: "路线", icon: Route },
+  { value: "free", label: "自由", icon: ScanLine },
 ] as const;
 
 const STATUS_LABELS: Record<RouteItemStatus, string> = {
@@ -42,12 +41,14 @@ export function RoutePlannerPanel({
   const [plan, setPlan] = useState<CaptureRoutePlan | null>(null);
   const [next, setNext] = useState<NextViewpointSuggestion | null>(null);
   const [checklist, setChecklist] = useState<LeaveAreaChecklist | null>(null);
+  const [newStep, setNewStep] = useState("");
+  const [adding, setAdding] = useState(false);
   const [showChecklist, setShowChecklist] = useState(false);
 
-  const refresh = async (sceneKind?: SceneKind) => {
+  const refresh = async (sceneKind?: SceneKind, template = false) => {
     if (!bridge.getRoutePlan || !bridge.getNextViewpoint || !bridge.getLeaveAreaChecklist) return;
     try {
-      const p = await bridge.getRoutePlan(projectId, sceneKind);
+      const p = await bridge.getRoutePlan(projectId, sceneKind, undefined, template);
       const n = await bridge.getNextViewpoint(projectId);
       const c = await bridge.getLeaveAreaChecklist(projectId);
       setPlan(p);
@@ -106,7 +107,7 @@ export function RoutePlannerPanel({
   return (
     <div className="cap-stack route-planner">
       <div className="cap-row">
-        {plan && <button className="cap-secondary" onClick={() => void handleTogglePause()}>
+        {plan && plan.steps.length > 0 && <button className="cap-secondary" onClick={() => void handleTogglePause()}>
           {plan.paused ? "恢复路线" : "暂停路线"}
         </button>}
         <button className="cap-secondary" onClick={() => setShowChecklist(v => !v)}>
@@ -119,9 +120,35 @@ export function RoutePlannerPanel({
             void refresh(e.target.value as SceneKind);
           }
         }}>
-          {SCENE_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          <option value="object">物体</option>
+          <optgroup label="空间"><option value="indoor">室内</option><option value="large_scene">室外</option></optgroup>
+          <option value="free">自由</option>
+          {plan?.sceneKind === "corridor" && <option value="corridor">原有路线</option>}
         </select>
       </label>
+      {(plan?.sceneKind === "indoor" || plan?.sceneKind === "large_scene") &&
+        <button className="cap-secondary" onClick={() => {
+          if (plan.steps.length && !confirm("切回自由探索会清除本路线进度，保留照片。继续吗？")) return;
+          void refresh(plan.sceneKind, !plan.steps.length);
+        }}>{plan.steps.length ? "切回自由探索" : plan.sceneKind === "indoor" ? "使用多房间路线模板" : "使用建筑环拍路线模板"}</button>}
+      {plan?.sceneKind === "free" && bridge.addFreeStep && <form className="cap-row" onSubmit={async e => {
+        e.preventDefault();
+        if (!bridge.addFreeStep || !newStep.trim() || adding) return;
+        setAdding(true);
+        try {
+          await bridge.addFreeStep(projectId, newStep.trim());
+          setNewStep("");
+          await refresh();
+        } catch (error) {
+          onNotice(String(error));
+        } finally {
+          setAdding(false);
+        }
+      }}>
+        <input aria-label="自定义路段" maxLength={32} placeholder="可选，例如从庭院到走廊" value={newStep}
+          disabled={adding} onChange={e => setNewStep(e.target.value)}/>
+        <button className="cap-secondary" disabled={!newStep.trim() || adding}>添加路段</button>
+      </form>}
       {next && <div className="cap-banner info">
         <strong>{next.label}</strong><div>{next.actionHint}</div>
       </div>}
