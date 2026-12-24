@@ -215,6 +215,7 @@ pub struct CaptureGuidanceEngine {
     last_commit_t_us: Option<u64>,
     consecutive_save_failures: usize,
     slow_frame_streak: usize,
+    fast_motion_streak: u8,
     recommended_fps: f32,
 }
 
@@ -243,6 +244,7 @@ impl CaptureGuidanceEngine {
             last_commit_t_us: None,
             consecutive_save_failures: 0,
             slow_frame_streak: 0,
+            fast_motion_streak: 0,
             recommended_fps: 4.0,
         }
     }
@@ -251,6 +253,7 @@ impl CaptureGuidanceEngine {
         self.primary_ref = None;
         self.secondary_refs.clear();
         self.prev_preview = None;
+        self.fast_motion_streak = 0;
         self.consecutive_ready = 0;
         self.in_flight_capture = false;
         self.last_shutter_t_us = None;
@@ -305,6 +308,7 @@ impl CaptureGuidanceEngine {
     pub fn on_pause_or_background(&mut self) {
         self.consecutive_ready = 0;
         self.prev_preview = None;
+        self.fast_motion_streak = 0;
     }
 
     /// Measure the actual encoded keyframe, never a nearby live preview.
@@ -485,7 +489,9 @@ impl CaptureGuidanceEngine {
         }
 
         // 2. Stability / sharpness / exposure / weak texture checks
-        let is_moving = frame_diff_mad.is_some_and(|mad| mad > self.thresholds.max_motion_mad);
+        let fast_change = frame_diff_mad.is_some_and(|mad| mad > self.thresholds.max_motion_mad);
+        self.fast_motion_streak = if fast_change { self.fast_motion_streak.saturating_add(1) } else { 0 };
+        let is_moving = self.fast_motion_streak >= 2;
         let is_blurry = sharpness < self.thresholds.min_sharpness;
         let is_low_tex = tex_cells < self.thresholds.min_texture_cells;
         let is_clipped = hi_clip > self.thresholds.max_clip_ratio || lo_clip > self.thresholds.max_clip_ratio;
@@ -500,9 +506,9 @@ impl CaptureGuidanceEngine {
                 self,
                 AdviceKind::Stabilize,
                 ConfidenceLevel::Medium,
-                "停一下，画面还在晃动",
+                "画面变化较快，放慢移动",
                 &format!(
-                    "帧间亮度变化较大（MAD={:.1}），请稳住手机后再拍",
+                    "连续帧区域亮度变化较大（MAD={:.1}），请保留相邻视角的重叠",
                     frame_diff_mad.unwrap_or(0.0)
                 ),
                 uncertainty,
@@ -815,17 +821,23 @@ fn compute_frame_stats(frame: &GrayFrame) -> (f64, f64, f64, usize, f64) {
 }
 
 fn mean_abs_diff(a: &GrayFrame, b: &GrayFrame) -> f64 {
-    let n = a.luma.len();
-    if n == 0 {
-        return 0.0;
+    // Average 6x6 patches and remove a frame-wide exposure offset. Brightness
+    // shifts or tiny changes on a high-contrast edge alone are not shake.
+    let mut delta = Vec::with_capacity((a.width / 6) * (a.height / 6));
+    for y in (0..=a.height - 6).step_by(6) {
+        for x in (0..=a.width - 6).step_by(6) {
+            let mut sum = 0i32;
+            for row in y..y + 6 {
+                for i in row * a.width + x..row * a.width + x + 6 {
+                    sum += i32::from(b.luma[i]) - i32::from(a.luma[i]);
+                }
+            }
+            delta.push(sum as f64 / 36.0);
+        }
     }
-    let sum: u64 = a
-        .luma
-        .iter()
-        .zip(b.luma.iter())
-        .map(|(&pa, &pb)| pa.abs_diff(pb) as u64)
-        .sum();
-    sum as f64 / n as f64
+    let n = delta.len() as f64;
+    let bias = delta.iter().sum::<f64>() / n;
+    delta.iter().map(|v| (v - bias).abs()).sum::<f64>() / n
 }
 
 fn extract_grid_keypoints(frame: &GrayFrame) -> Vec<(usize, usize)> {
@@ -1083,6 +1095,26 @@ mod tests {
             }
         }
         GrayFrame::new(w, h, luma, 0).unwrap()
+    }
+
+    #[test]
+    fn motion_ignores_exposure_and_requires_sustained_change() {
+        let mut engine = CaptureGuidanceEngine::default();
+        let make = |offset: u8, inverted: bool| {
+            let pixels = (0..120 * 120).map(|i| {
+                let stripe = (i % 120 / 12) % 2 == 0;
+                (if stripe ^ inverted { 160 } else { 40 }) + offset
+            }).collect();
+            GrayFrame::new(120, 120, pixels, 0).unwrap()
+        };
+        let flags = PreviewRuntimeFlags::default();
+        engine.analyze_frame(make(0, false), &flags);
+        let brighter = engine.analyze_frame(make(30, false), &flags);
+        assert_eq!(brighter.metrics.frame_diff_mad, Some(0.0));
+        assert_ne!(brighter.kind, AdviceKind::Stabilize);
+        assert_ne!(engine.analyze_frame(make(0, true), &flags).kind, AdviceKind::Stabilize);
+        assert_eq!(engine.analyze_frame(make(0, false), &flags).kind, AdviceKind::Stabilize);
+        assert_ne!(engine.analyze_frame(make(0, false), &flags).kind, AdviceKind::Stabilize);
     }
 
     #[test]

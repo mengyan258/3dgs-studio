@@ -482,6 +482,7 @@ html.capture-preview, .cap-camera-shell { background: transparent; }
 .scan-menu button + button { border-top: 1px solid #ffffff16; }
 .scan-menu button span { color: var(--accent); }
 @media (orientation: landscape) and (min-width: 620px) {
+  .scan-camera { --scan-right: calc(14px + max(env(safe-area-inset-left), env(safe-area-inset-right))); }
   .scan-bottom { grid-template: "actions" 1fr / 1fr; align-items: center; }
   .scan-actions, .scan-cue { grid-area: actions; }
   .scan-cue { max-width: 30%; }

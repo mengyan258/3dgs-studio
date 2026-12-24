@@ -25,6 +25,9 @@ class MainActivity : TauriActivity() {
           "window.dispatchEvent(new Event('capture:back', { cancelable: true }))"
         ) { unhandled ->
           if (unhandled != "true" || isFinishing || isDestroyed) return@evaluateJavascript
+          // Keep the root activity alive on older Android versions. Destroying
+          // the WebView while the native event loop exits can crash on EMUI.
+          if (isTaskRoot && moveTaskToBack(true)) return@evaluateJavascript
           isEnabled = false
           try {
             onBackPressedDispatcher.onBackPressed()

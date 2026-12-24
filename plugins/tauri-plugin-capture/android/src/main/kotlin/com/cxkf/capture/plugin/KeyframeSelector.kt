@@ -19,7 +19,7 @@ internal class KeyframeSelector {
         val rotation: Int,
         val geometry: JSObject,
         val nv21: ByteArray,
-        val luma: IntArray,
+        val signature: IntArray,
         val score: Double,
         val receivedNs: Long,
         val depth: DepthPacket?,
@@ -47,7 +47,8 @@ internal class KeyframeSelector {
     private var lastOfferedNs = 0L
     private var firstCandidateNs = 0L
     private var lastAcceptedNs = 0L
-    private var previousLuma: IntArray? = null
+    private var previousView: IntArray? = null
+    private var previousSample: IntArray? = null
     private var best: Candidate? = null
 
     @Synchronized
@@ -55,11 +56,12 @@ internal class KeyframeSelector {
         collecting = enabled
         if (!enabled || reset) {
             best = null
+            previousSample = null
             lastOfferedNs = 0
             firstCandidateNs = 0
         }
         if (reset) {
-            previousLuma = null
+            previousView = null
             lastAcceptedNs = 0
         }
     }
@@ -79,35 +81,48 @@ internal class KeyframeSelector {
         lastOfferedNs = timestampNs
         if (width % 2 != 0 || height % 2 != 0 || planes.size != 3) return
         val y = planes[0]
-        val side = 56
-        val luma = IntArray(side * side)
+        // Pool small patches before comparison. A single pixel per cell is
+        // very sensitive to autofocus, sensor noise and subpixel hand tremor.
+        val cols = 72
+        val rows = 64
+        val luma = IntArray(cols * rows)
+        val signature = IntArray(9 * 8)
         val base = y.buffer.position()
-        for (row in 0 until side) {
-            val offset = base + (2 * row + 1) * height / (2 * side) * y.rowStride
-            for (col in 0 until side) {
-                val index = offset + (2 * col + 1) * width / (2 * side) * y.pixelStride
-                luma[row * side + col] = y.buffer.get(index).toInt() and 255
+        val dx = width / (cols * 4)
+        val dy = height / (rows * 4)
+        for (row in 0 until rows) {
+            val cy = (2 * row + 1) * height / (2 * rows)
+            for (col in 0 until cols) {
+                val cx = (2 * col + 1) * width / (2 * cols)
+                var sum = 0
+                for (sy in -1..1) {
+                    val offset = base + (cy + sy * dy) * y.rowStride
+                    for (sx in -1..1) {
+                        sum += y.buffer.get(offset + (cx + sx * dx) * y.pixelStride).toInt() and 255
+                    }
+                }
+                val level = (sum + 4) / 9
+                luma[row * cols + col] = level
+                signature[(row / 8) * 9 + col / 8] += level
             }
         }
+        for (i in signature.indices) signature[i] = (signature[i] + 32) / 64
+        val last = previousSample
+        previousSample = signature
+        if (last == null || difference(last, signature) > 18.0) return
         val clipped = luma.count { it <= 20 || it >= 237 }.toDouble() / luma.size
         if (clipped > 0.88) return
-        val previous = previousLuma
-        if (previous != null) {
-            var offset = 0.0
-            for (i in luma.indices) offset += luma[i] - previous[i]
-            offset /= luma.size
-            var changed = 0.0
-            for (i in luma.indices) changed += abs(luma[i] - previous[i] - offset)
-            if (changed / luma.size < 3.8) return
-        }
+        val previous = previousView
+        if (previous != null && !isNewView(previous, signature)) return
+        if (timestampNs - lastAcceptedNs < 600_000_000L) return
         var edges = 0.0
-        for (row in 1 until side - 1) {
-            for (col in 1 until side - 1) {
-                val i = row * side + col
-                edges += abs(4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - side] - luma[i + side])
+        for (row in 1 until rows - 1) {
+            for (col in 1 until cols - 1) {
+                val i = row * cols + col
+                edges += abs(4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - cols] - luma[i + cols])
             }
         }
-        val score = edges / ((side - 2) * (side - 2)) * (1 - clipped)
+        val score = edges / ((cols - 2) * (rows - 2)) * (1 - clipped)
         if (score < 2.0 || score <= (best?.score ?: 0.0)) return
         val geometry = calibration().apply {
             put("timestampNs", timestampNs)
@@ -117,18 +132,40 @@ internal class KeyframeSelector {
         }
         val bytes = copyNv21(width, height, planes)
         if (best == null) firstCandidateNs = timestampNs
-        best = Candidate(width, height, rotation, geometry, bytes, luma, score, receivedNs, depth?.invoke())
+        best = Candidate(width, height, rotation, geometry, bytes, signature, score, receivedNs, depth?.invoke())
     }
 
     @Synchronized
     fun take(): Candidate? {
         val candidate = best ?: return null
-        if (!collecting || lastOfferedNs - firstCandidateNs < 220_000_000L
-            || lastOfferedNs - lastAcceptedNs < 500_000_000L) return null
+        if (!collecting || lastOfferedNs - firstCandidateNs < 220_000_000L) return null
         best = null
-        previousLuma = candidate.luma
+        previousView = candidate.signature
         lastAcceptedNs = candidate.geometry.getLong("timestampNs")
         return candidate
+    }
+
+    private fun difference(a: IntArray, b: IntArray): Double {
+        val bias = (b.sum() - a.sum()).toDouble() / a.size
+        var error = 0.0
+        for (i in a.indices) error += abs(b[i] - a[i] - bias)
+        return error / a.size
+    }
+
+    private fun isNewView(a: IntArray, b: IntArray): Boolean {
+        if (difference(a, b) < 6.0) return false
+        // Match the 9x8 horizontal gradient used in the final quality check.
+        // Ignore weak sign flips from nearly flat regions.
+        var flips = 0
+        for (row in 0 until 8) {
+            for (col in 0 until 8) {
+                val i = row * 9 + col
+                val before = a[i] - a[i + 1]
+                val after = b[i] - b[i + 1]
+                if ((before > 0) != (after > 0) && abs(before - after) >= 5) flips++
+            }
+        }
+        return flips >= 6
     }
 
     private fun copyNv21(width: Int, height: Int, planes: List<Plane>): ByteArray {

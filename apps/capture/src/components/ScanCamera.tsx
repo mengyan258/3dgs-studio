@@ -73,6 +73,7 @@ function instruction(p: CameraProps) {
   if (!p.ready) return "正在连接相机…";
   if (p.phase === "paused") return "扫描已暂停";
   if (p.phase === "ready") return scene.start;
+  if (p.advice?.kind === "moveForParallax") return "缓慢侧移，寻找新视角";
   if (p.advice?.kind === "recoverOverlap") return "退回一点，找回上一视角";
   if (p.advice?.kind === "stabilize") return p.advice.headline;
   if (p.advice?.kind === "blocked" && !p.shutterBusy) return p.advice.headline;
@@ -163,7 +164,8 @@ export function ScanCamera(p: CameraProps) {
       </button>
       <span className="scan-status">
         {scanning && <i/>}
-        {p.phase === "ready" ? scenes[p.scene].name : time}
+        {p.phase === "ready" ? scenes[p.scene].name : `${time} · 已保存 ${p.count} 张`}
+        {p.pendingCount > 0 && <small>校验中 {p.pendingCount}</small>}
         {p.simulator && " · 模拟"}
       </span>
       <button className="scan-icon" aria-label="更多扫描选项" aria-expanded={menu} onClick={() => setMenu((open) => !open)}>
