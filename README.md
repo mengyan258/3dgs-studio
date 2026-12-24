@@ -140,15 +140,13 @@ cargo test --manifest-path apps/studio/src-tauri/Cargo.toml -p brush-engine test
 
 ## 打包发布
 
-标题栏显示当前安装版本，旁边的「检查更新」按钮可以查询 GitHub 的正式版。发现新版本后，按钮会高亮并显示新版本号，点击后可以安装签名更新或打开 GitHub Releases。Windows x64 的 NSIS 安装版、macOS Intel 和 Apple Silicon 版、Linux x64 的 AppImage 和 DEB 都支持应用内更新。Linux DEB 安装需要系统管理员授权，也可通过 GitHub 下载新版后手动安装。
+从 0.3.0 起，GitHub 正式版仅提供 Windows x64 的 NSIS 安装包。标题栏的「检查更新」按钮可以查询正式版、安装已签名的更新或打开 GitHub Releases。
 
 首次发布前，用 `pnpm tauri signer generate -w <安全位置的密钥文件>` 生成一套长期使用的更新签名密钥。在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中，把 `.pub` 文件的内容设置为变量 `TAURI_UPDATER_PUBLIC_KEY`，把私钥内容设置为 secret `TAURI_SIGNING_PRIVATE_KEY`。如果私钥设置了密码，再配置 secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。将私钥及密码备份在仓库之外，后续版本继续使用同一套密钥。
 
 1. 同步更新 `apps/studio/package.json`、`apps/studio/src-tauri/tauri.conf.json` 和 `apps/studio/src-tauri/Cargo.toml` 的版本，运行 `cargo check --manifest-path apps/studio/src-tauri/Cargo.toml` 更新锁文件并随版本提交。
-2. 首次可在 GitHub Actions 手动运行 **Release**，下载 `release-candidate` 验证安装包、`.sig`、`latest.json` 和 `SHA256SUMS.txt`。手动运行只生成 Actions 产物。
-3. 推送与应用版本一致的正式标签，例如 `v0.2.1`。工作流验证四个平台更新包的签名和版本，上传全部文件后再公开 Release 并标为 Latest。客户端直接从该 Release 检查和下载更新。
-
-macOS 默认使用临时签名，首次打开时系统可能要求在「隐私与安全性」中批准。若有 Apple Developer ID，可设置 Actions 变量 `APPLE_SIGNING_IDENTITY`、`APPLE_TEAM_ID`，以及 secrets `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_PASSWORD`，让 Tauri 在打包时完成签名和公证。应用更新签名与操作系统的代码签名各自校验。
+2. 在 GitHub Actions 手动运行 **Release** 时，留空 `release_tag` 可生成 `release-candidate`，用于验证安装包、`.sig`、`latest.json` 和 `SHA256SUMS.txt`。
+3. 推送与应用版本一致的正式标签，例如 `v0.3.0`。也可以从默认分支手动运行 **Release** 并填写已有标签。工作流验证 Windows 安装包的签名和版本，上传全部文件后公开 Release 并标为 Latest。可以预先创建同标签的 Release 草稿，填写中文标题和更新说明。
 
 默认 Tauri 配置仅包含 `python/` 等轻量资源，日常开发和构建使用此配置。默认构建的外部工具与 AI 资源需要另外交付。
 
