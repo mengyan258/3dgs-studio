@@ -12,6 +12,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -126,6 +127,19 @@ pub struct ExportRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct StagedFrame {
+    pub frame: CaptureFrame,
+    pub tmp_path: PathBuf,
+    pub final_path: PathBuf,
+}
+
+pub(crate) struct CommittedFrameData {
+    pub frame: CaptureFrame,
+    pub thumb: image::DynamicImage,
+    pub exif_focal_px: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CaptureStore {
     root: PathBuf,
 }
@@ -188,6 +202,8 @@ impl CaptureStore {
 
     pub(crate) fn conn(&self) -> Result<Connection, String> {
         let conn = Connection::open(self.db_path()).map_err(|e| format!("打开 capture.db 失败: {e}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("配置数据库超时失败: {e}"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("配置 WAL 失败: {e}"))?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -422,6 +438,37 @@ impl CaptureStore {
         .map_err(|e| format!("读取元数据失败: {e}"))
     }
 
+    pub fn record_frame_geometry(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        geometry: &capture_format::FrameGeometry,
+    ) -> Result<(), String> {
+        if !geometry.is_valid() {
+            return Err("相机几何数据无效".to_string());
+        }
+        let data = serde_json::to_string(geometry).map_err(|error| error.to_string())?;
+        self.conn()?.execute(
+            "INSERT INTO frame_geometry (session_id, frame_id, geometry_json) VALUES (?1, ?2, ?3)",
+            params![session_id, frame_id, data],
+        ).map_err(|error| format!("保存帧几何失败: {error}"))?;
+        Ok(())
+    }
+
+    pub fn frame_geometry(&self, session_id: &str) -> Result<std::collections::HashMap<String, capture_format::FrameGeometry>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT frame_id, geometry_json FROM frame_geometry WHERE session_id = ?1",
+        ).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }).map_err(|error| error.to_string())?;
+        rows.map(|row| {
+            let (id, json) = row.map_err(|error| error.to_string())?;
+            Ok((id, serde_json::from_str(&json).map_err(|error| error.to_string())?))
+        }).collect()
+    }
+
     pub fn save_frame(
         &self,
         project_id: &str,
@@ -429,18 +476,137 @@ impl CaptureStore {
         jpeg_bytes: &[u8],
         t_us: u64,
     ) -> Result<CaptureFrame, String> {
-        self.save_frame_decoded(project_id, session_id, jpeg_bytes, t_us)
-            .map(|(frame, _)| frame)
+        self.save_frame_with_thumb(project_id, session_id, jpeg_bytes, t_us)
+            .map(|committed| committed.frame)
     }
 
-    pub(crate) fn save_frame_decoded(
+    pub(crate) fn save_frame_with_thumb(
         &self,
         project_id: &str,
         session_id: &str,
         jpeg_bytes: &[u8],
         t_us: u64,
-    ) -> Result<(CaptureFrame, image::DynamicImage), String> {
+    ) -> Result<CommittedFrameData, String> {
         let mut conn = self.conn()?;
+        let (frame_id, rel_path, final_path, tmp_path, created_at) =
+            self.allocate_pending_frame(&conn, project_id, session_id, t_us)?;
+
+        // Step 2: write temp file & sync.
+        let write_res = (|| -> io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(jpeg_bytes)?;
+            f.flush()?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            let label = format_write_error(&e);
+            self.mark_quarantined(&conn, session_id, &frame_id, &label);
+            return Err(label);
+        }
+
+        let staged = StagedFrame {
+            frame: CaptureFrame {
+                frame_id,
+                session_id: session_id.to_string(),
+                project_id: project_id.to_string(),
+                rel_path,
+                sha256: String::new(),
+                byte_len: 0,
+                width: 0,
+                height: 0,
+                t_us,
+                state: FrameState::Pending,
+                selected: true,
+                blur_hint: false,
+                duplicate_hint: false,
+                sharpness_score: None,
+                dhash_hex: None,
+                quality_note: None,
+                created_at,
+            },
+            tmp_path,
+            final_path,
+        };
+        self.finish_staged_bytes(&mut conn, &staged, jpeg_bytes)
+    }
+
+    /// Fast staging step for decoupled capture: inserts a `pending` row and
+    /// moves the camera temp file into the session's `images/<id>.jpg.tmp`
+    /// without decoding the full-resolution JPEG or computing SHA-256 yet.
+    pub fn stage_frame_from_file(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        source_path: &Path,
+        t_us: u64,
+    ) -> Result<StagedFrame, String> {
+        let conn = self.conn()?;
+        let (frame_id, rel_path, final_path, tmp_path, created_at) =
+            self.allocate_pending_frame(&conn, project_id, session_id, t_us)?;
+
+        let move_res = move_file_with_fallback(source_path, &tmp_path);
+        if let Err(e) = move_res {
+            let _ = fs::remove_file(&tmp_path);
+            let label = format_write_error(&e);
+            self.mark_quarantined(&conn, session_id, &frame_id, &label);
+            return Err(label);
+        }
+
+        let byte_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+        Ok(StagedFrame {
+            frame: CaptureFrame {
+                frame_id,
+                session_id: session_id.to_string(),
+                project_id: project_id.to_string(),
+                rel_path,
+                sha256: String::new(),
+                byte_len,
+                width: 0,
+                height: 0,
+                t_us,
+                state: FrameState::Pending,
+                selected: true,
+                blur_hint: false,
+                duplicate_hint: false,
+                sharpness_score: None,
+                dhash_hex: None,
+                quality_note: None,
+                created_at,
+            },
+            tmp_path,
+            final_path,
+        })
+    }
+
+    /// Completes background verification for a staged frame: reads the staged
+    /// JPEG once, decodes once to verify integrity and produce the oriented
+    /// 320x320 thumbnail cache, computes SHA-256, renames into place, and
+    /// transitions the database row to `committed`.
+    pub(crate) fn commit_staged_frame(
+        &self,
+        staged: &StagedFrame,
+    ) -> Result<CommittedFrameData, String> {
+        let mut conn = self.conn()?;
+        let jpeg_bytes = match fs::read(&staged.tmp_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("读取待校验帧失败: {e}");
+                self.mark_quarantined(&conn, &staged.frame.session_id, &staged.frame.frame_id, &msg);
+                return Err(msg);
+            }
+        };
+        self.finish_staged_bytes(&mut conn, staged, &jpeg_bytes)
+    }
+
+    fn allocate_pending_frame(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        session_id: &str,
+        t_us: u64,
+    ) -> Result<(String, String, PathBuf, PathBuf, String), String> {
         let next_idx: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(CAST(frame_id AS INTEGER)), 0) + 1 FROM frames WHERE session_id = ?1",
@@ -458,7 +624,6 @@ impl CaptureStore {
         let tmp_path = images_dir.join(format!("{frame_id}.jpg.tmp"));
         let created_at = now_rfc3339();
 
-        // Step 1: insert pending row.
         conn.execute(
             "INSERT INTO frames (frame_id, session_id, project_id, rel_path, sha256, byte_len, width, height, t_us, state, selected, created_at)
              VALUES (?1, ?2, ?3, ?4, '', 0, 0, 0, ?5, 'pending', 1, ?6)",
@@ -466,55 +631,56 @@ impl CaptureStore {
         )
         .map_err(|e| format!("登记待写帧失败: {e}"))?;
 
-        // Step 2: write temp file & sync.
-        let write_res = (|| -> io::Result<()> {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(jpeg_bytes)?;
-            f.flush()?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            let is_no_space = matches!(e.raw_os_error(), Some(28) | Some(112));
-            let label = if is_no_space {
-                format!("NO_SPACE: 存储空间不足，写入失败: {e}")
-            } else {
-                format!("写入帧文件失败: {e}")
-            };
-            let _ = conn.execute(
-                "UPDATE frames SET state = 'quarantined', quality_note = ?1 WHERE session_id = ?2 AND frame_id = ?3",
-                params![label, session_id, frame_id],
-            );
-            return Err(label);
-        }
+        Ok((frame_id, rel_path, final_path, tmp_path, created_at))
+    }
 
-        // Step 3: verify decodable JPEG and compute digest.
-        let img = match image::load_from_memory_with_format(jpeg_bytes, image::ImageFormat::Jpeg) {
-            Ok(img) => img,
+    fn mark_quarantined(&self, conn: &Connection, session_id: &str, frame_id: &str, note: &str) {
+        let _ = conn.execute(
+            "UPDATE frames SET state = 'quarantined', quality_note = ?1 WHERE session_id = ?2 AND frame_id = ?3",
+            params![note, session_id, frame_id],
+        );
+    }
+
+    fn finish_staged_bytes(
+        &self,
+        conn: &mut Connection,
+        staged: &StagedFrame,
+        jpeg_bytes: &[u8],
+    ) -> Result<CommittedFrameData, String> {
+        let frame_id = &staged.frame.frame_id;
+        let session_id = &staged.frame.session_id;
+        let project_id = &staged.frame.project_id;
+
+        // Single-pass JPEG decode: verify integrity, capture raw dimensions,
+        // and immediately downsample to an oriented 320x320 thumbnail so the
+        // full-resolution buffer is dropped right away.
+        let (width, height, thumb) = match decode_jpeg_and_thumb(jpeg_bytes) {
+            Ok(decoded) => decoded,
             Err(e) => {
                 let q_dir = self.quarantine_dir().join(session_id);
                 let _ = fs::create_dir_all(&q_dir);
-                let _ = fs::rename(&tmp_path, q_dir.join(format!("{frame_id}.jpg.corrupt")));
-                let _ = conn.execute(
-                    "UPDATE frames SET state = 'quarantined', quality_note = ?1 WHERE session_id = ?2 AND frame_id = ?3",
-                    params![format!("JPEG 解码校验失败: {e}"), session_id, frame_id],
-                );
+                let _ = fs::rename(&staged.tmp_path, q_dir.join(format!("{frame_id}.jpg.corrupt")));
+                self.mark_quarantined(conn, session_id, frame_id, &format!("JPEG 解码校验失败: {e}"));
                 return Err(format!("帧图像校验失败: {e}"));
             }
         };
-        let width = img.width();
-        let height = img.height();
+
         let sha256 = sha256_bytes(jpeg_bytes);
         let byte_len = jpeg_bytes.len() as u64;
+        let exif_focal_px = capture_format::extract_focal_length_px(jpeg_bytes);
 
-        // Step 4: atomic rename.
-        if let Err(e) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("提交帧文件失败: {e}"));
+        // Atomic rename into final path.
+        if let Err(e) = fs::rename(&staged.tmp_path, &staged.final_path) {
+            let _ = fs::remove_file(&staged.tmp_path);
+            let msg = format!("提交帧文件失败: {e}");
+            self.mark_quarantined(conn, session_id, frame_id, &msg);
+            return Err(msg);
         }
 
-        // Step 5: commit frame record in transaction.
+        // Write-through thumbnail cache (best-effort; never fails photo commit).
+        let _ = self.write_thumb_cache(project_id, session_id, frame_id, &thumb);
+
+        // Commit frame record in transaction.
         let tx = conn.transaction().map_err(|e| format!("开启提交事务失败: {e}"))?;
         tx.execute(
             "UPDATE frames
@@ -538,15 +704,15 @@ impl CaptureStore {
         tx.commit().map_err(|e| format!("提交事务失败: {e}"))?;
 
         let frame = CaptureFrame {
-            frame_id,
-            session_id: session_id.to_string(),
-            project_id: project_id.to_string(),
-            rel_path,
+            frame_id: frame_id.clone(),
+            session_id: session_id.clone(),
+            project_id: project_id.clone(),
+            rel_path: staged.frame.rel_path.clone(),
             sha256,
             byte_len,
             width,
             height,
-            t_us,
+            t_us: staged.frame.t_us,
             state: FrameState::Committed,
             selected: true,
             blur_hint: false,
@@ -554,9 +720,13 @@ impl CaptureStore {
             sharpness_score: None,
             dhash_hex: None,
             quality_note: None,
-            created_at,
+            created_at: staged.frame.created_at.clone(),
         };
-        Ok((frame, img))
+        Ok(CommittedFrameData {
+            frame,
+            thumb,
+            exif_focal_px,
+        })
     }
 
     pub fn set_frame_selected(
@@ -584,6 +754,7 @@ impl CaptureStore {
     ) -> Result<CaptureSession, String> {
         let new_session = self.create_session(project_id, Some(source_session_id), "reselection")?;
         let source_frames = self.list_frames(source_session_id)?;
+        let source_geometry = self.frame_geometry(source_session_id)?;
         let mut t_offset = 0u64;
         for (idx, frame) in source_frames
             .iter()
@@ -595,12 +766,15 @@ impl CaptureStore {
             if idx == 0 {
                 t_offset = frame.t_us;
             }
-            self.save_frame(
+            let copied = self.save_frame(
                 project_id,
                 &new_session.session_id,
                 &bytes,
                 frame.t_us.saturating_sub(t_offset),
             )?;
+            if let Some(geometry) = source_geometry.get(&frame.frame_id) {
+                self.record_frame_geometry(&new_session.session_id, &copied.frame_id, geometry)?;
+            }
         }
         let refreshed = self
             .list_sessions(project_id)?
@@ -740,6 +914,53 @@ impl CaptureStore {
         Ok(report)
     }
 
+    fn thumb_target(&self, project_id: &str, session_id: &str, frame_id: &str) -> (PathBuf, PathBuf) {
+        let folder = self.thumb_cache_dir().join(project_id).join(session_id);
+        let target = folder.join(format!("{frame_id}.jpg"));
+        (folder, target)
+    }
+
+    fn write_thumb_cache(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        frame_id: &str,
+        thumb: &image::DynamicImage,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = io::Cursor::new(Vec::new());
+        thumb
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .map_err(|e| e.to_string())?;
+        let bytes = out.into_inner();
+        let (folder, target) = self.thumb_target(project_id, session_id, frame_id);
+        let tmp = target.with_extension("tmp");
+        if fs::create_dir_all(folder).and_then(|_| fs::write(&tmp, &bytes)).is_ok() {
+            let _ = fs::rename(tmp, target);
+        }
+        Ok(bytes)
+    }
+
+    /// Reads a cached thumbnail without triggering any full-resolution JPEG decode.
+    pub fn cached_thumbnail(&self, session_id: &str, frame_id: &str) -> Result<Option<Vec<u8>>, String> {
+        let target = self.thumbnail_file_path(session_id, frame_id)?;
+        Ok(fs::read(target).ok())
+    }
+
+    /// Resolves the on-disk thumbnail cache path for a committed frame.
+    pub fn thumbnail_file_path(&self, session_id: &str, frame_id: &str) -> Result<PathBuf, String> {
+        let (project, session, frame): (String, String, String) = self
+            .conn()?
+            .query_row(
+                "SELECT project_id, session_id, frame_id FROM frames
+                 WHERE session_id = ?1 AND frame_id = ?2 AND state = 'committed'",
+                params![session_id, frame_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| format!("读取照片记录失败: {e}"))?;
+        let (_, target) = self.thumb_target(&project, &session, &frame);
+        Ok(target)
+    }
+
     pub fn thumbnail(&self, session_id: &str, frame_id: &str) -> Result<Vec<u8>, String> {
         use image::ImageDecoder;
         // Resolve all path components from an existing committed frame.
@@ -750,8 +971,7 @@ impl CaptureStore {
                 params![session_id, frame_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             ).map_err(|e| format!("读取照片记录失败: {e}"))?;
-        let folder = self.thumb_cache_dir().join(project).join(session);
-        let target = folder.join(format!("{frame}.jpg"));
+        let (_, target) = self.thumb_target(&project, &session, &frame);
         if let Ok(bytes) = fs::read(&target) {
             return Ok(bytes);
         }
@@ -761,14 +981,7 @@ impl CaptureStore {
         let mut thumb = image::DynamicImage::from_decoder(decoder)
             .map_err(|e| e.to_string())?.thumbnail(320, 320);
         thumb.apply_orientation(orientation);
-        let mut out = io::Cursor::new(Vec::new());
-        thumb.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
-        let bytes = out.into_inner();
-        let tmp = target.with_extension("tmp");
-        if fs::create_dir_all(folder).and_then(|_| fs::write(&tmp, &bytes)).is_ok() {
-            let _ = fs::rename(tmp, target);
-        }
-        Ok(bytes)
+        self.write_thumb_cache(&project, &session, &frame, &thumb)
     }
 
     /// Returns a bounded high-resolution preview JPEG (max 1600px longest side)
@@ -944,6 +1157,53 @@ impl CaptureStore {
     }
 }
 
+fn format_write_error(e: &io::Error) -> String {
+    let is_no_space = matches!(e.raw_os_error(), Some(28) | Some(112));
+    if is_no_space {
+        format!("NO_SPACE: 存储空间不足，写入失败: {e}")
+    } else {
+        format!("写入帧文件失败: {e}")
+    }
+}
+
+fn move_file_with_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(f) = File::open(dst) {
+                let _ = f.sync_all();
+            }
+            Ok(())
+        }
+        Err(_) => {
+            let mut input = File::open(src)?;
+            let mut output = File::create(dst)?;
+            io::copy(&mut input, &mut output)?;
+            output.flush()?;
+            output.sync_all()?;
+            drop(input);
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn decode_jpeg_and_thumb(jpeg_bytes: &[u8]) -> Result<(u32, u32, image::DynamicImage), String> {
+    use image::{codecs::jpeg::JpegDecoder, ImageDecoder};
+
+    let mut decoder = JpegDecoder::new(io::Cursor::new(jpeg_bytes)).map_err(|e| e.to_string())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    let width = img.width();
+    let height = img.height();
+    let mut thumb = img.thumbnail(320, 320);
+    drop(img);
+    thumb.apply_orientation(orientation);
+    Ok((width, height, thumb))
+}
+
 fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
@@ -1003,6 +1263,14 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
             FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS frame_geometry (
+            session_id TEXT NOT NULL,
+            frame_id TEXT NOT NULL,
+            geometry_json TEXT NOT NULL,
+            PRIMARY KEY (session_id, frame_id),
+            FOREIGN KEY (session_id, frame_id) REFERENCES frames (session_id, frame_id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS exports (
             export_id TEXT PRIMARY KEY,
             package_id TEXT NOT NULL,

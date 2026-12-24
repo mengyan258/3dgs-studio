@@ -1,8 +1,5 @@
-import type { ReactNode, RefObject } from "react";
-import {
-  ArrowLeft, ArrowLeftRight, Camera, Check, ChevronRight, Focus, Hand, Lock, ScanLine,
-  TriangleAlert, Unlock, Zap,
-} from "lucide-react";
+import { useEffect, useState, type RefObject } from "react";
+import { ArrowLeft, ArrowRight, ChevronRight, Ellipsis, Pause, Play } from "lucide-react";
 import type { CaptureRoutePlan, LiveGuidance, NextViewpointSuggestion, SceneKind } from "../types";
 import { ScenePreview } from "./ScenePreview";
 
@@ -34,6 +31,8 @@ const cues: Record<string, string> = {
   ls_cross_zone: "回到交界处，从两侧拍同一地标",
 };
 
+export type ScanPhase = "ready" | "scanning" | "paused";
+
 interface CameraProps {
   scene: SceneKind;
   finder: RefObject<HTMLDivElement>;
@@ -41,98 +40,173 @@ interface CameraProps {
   ar: boolean;
   ready: boolean;
   busy: boolean;
+  shutterBusy: boolean;
   storageBlocked: boolean;
   storageLow: boolean;
   notice: string | null;
   advice: LiveGuidance | null;
   count: number;
+  pendingCount: number;
   plan: CaptureRoutePlan | null;
   step: NextViewpointSuggestion | null;
   canAdvance: boolean;
-  auto: boolean;
+  phase: ScanPhase;
   locked: boolean;
-  thumbnail?: ReactNode;
-  onToggleAuto?: () => void;
+  ghostEnabled: boolean;
+  ghostSource: "last" | "link";
+  hasPinnedLink: boolean;
+  linkAnchorCount: number;
+  onToggleGhost?: () => void;
+  onToggleGhostSource?: () => void;
+  onMarkLink?: () => void;
   onToggleLock?: () => void;
   onBack: () => void;
-  onShoot: () => void;
   onFinish: () => void;
   onAdvance: () => void;
+  onToggleScan: () => void;
 }
 
 function instruction(p: CameraProps) {
   const scene = scenes[p.scene];
-  if (p.storageBlocked) return "空间不足，请结束拍摄并备份";
+  if (p.storageBlocked) return "存储空间不足，请结束扫描";
   if (p.notice) return p.notice;
   if (!p.ready) return "正在连接相机…";
-  if (p.busy) return "请稍候…";
-  const a = p.advice;
-  if (a?.kind === "blocked" || a?.kind === "stabilize") return a.headline;
-  if (a?.kind === "recoverOverlap") return "退回一点，找回上张照片里的参照";
-  if (a?.kind === "readyForCapture") return p.auto ? "稳住，即将自动拍摄" : "视角合适，按下快门";
-  if (p.step?.stepId && !p.canAdvance) return cues[p.step.stepId] ?? p.step.actionHint;
-  if (!p.count) return scene.start;
-  if (a?.kind === "moveForParallax") return a.headline;
-  return scene.move;
+  if (p.phase === "paused") return "扫描已暂停";
+  if (p.phase === "ready") return scene.start;
+  if (p.advice?.kind === "recoverOverlap") return "退回一点，找回上一视角";
+  if (p.advice?.kind === "stabilize") return p.advice.headline;
+  if (p.advice?.kind === "blocked" && !p.shutterBusy) return p.advice.headline;
+  if (p.advice?.kind === "readyForCapture") return "保持重叠，缓慢移动";
+  if (!p.count && p.pendingCount > 0) return "首张正在校验";
+  if (p.step?.stepId) return cues[p.step.stepId] ?? p.step.actionHint;
+  return p.count ? scene.move : scene.start;
+}
+
+function ScanFeatures({ advice, ar }: { advice: LiveGuidance; ar: boolean }) {
+  const points = advice.featurePoints ?? [];
+  const rect = advice.featureRect;
+  if (ar && !rect) return null;
+  if (rect) {
+    const [left, top, right, bottom] = rect;
+    return <div className="scan-features" aria-hidden="true">
+      {points.map(([x, y], i) => <i key={i} style={{
+        left: `${(left + (right - left) * x) * 100}%`,
+        top: `${(top + (bottom - top) * y) * 100}%`,
+      }}/>)}
+    </div>;
+  }
+  const aspect = advice.featureAspect;
+  if (!aspect || !Number.isFinite(aspect)) return null;
+  const width = Math.max(1, aspect);
+  const height = Math.max(1, 1 / aspect);
+  return <svg className="scan-features" viewBox={`0 0 ${width * 120} ${height * 120}`}
+    preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    {points.map(([x, y], i) => <circle key={i}
+      cx={(x + (width - 1) / 2) * 120} cy={(y + (height - 1) / 2) * 120}
+      r=".46" vectorEffect="non-scaling-stroke"/>)}
+  </svg>;
 }
 
 export function ScanCamera(p: CameraProps) {
-  const { ready, busy, step, advice, count } = p;
-  const steps = p.plan?.steps.filter(s => s.status !== "out_of_scope" && s.status !== "unreachable");
-  const warning = p.notice || p.storageBlocked || advice?.kind === "blocked" || advice?.kind === "recoverOverlap";
-  const Icon = warning ? TriangleAlert : advice?.kind === "stabilize" ? Hand :
-    advice?.kind === "moveForParallax" ? ArrowLeftRight : Focus;
-  return <div className="shoot">
-    <header className="shoot-top">
-      <div className="shoot-top-left">
-        <button className="cap-icon-btn" aria-label="返回项目" disabled={busy} onClick={p.onBack}>
-          <ArrowLeft size={20}/>
-        </button>
-        <div className="shot-count"><Camera size={17}/><b>{count}</b>
-          {count > 0 && <Check key={count} size={16}/>}
+  const [menu, setMenu] = useState(false);
+  const [showFeatures, setShowFeatures] = useState(true);
+  const [seconds, setSeconds] = useState(0);
+  const [savedPulse, setSavedPulse] = useState(false);
+  const blocked = p.busy || p.shutterBusy;
+  const scanning = p.phase === "scanning";
+  const steps = p.plan?.steps.filter((s) => s.status !== "out_of_scope" && s.status !== "unreachable") ?? [];
+  const current = steps.findIndex((s) => s.stepId === p.step?.stepId);
+  const done = steps.filter((s) => s.status === "captured_pending_verify" || s.status === "verified_by_studio");
+  const warning = Boolean(p.notice || p.storageBlocked || p.storageLow || p.advice?.kind === "recoverOverlap");
+  const tracking = scanning && p.ready && !p.storageBlocked && !menu;
+  const advice = p.advice;
+  const move = tracking && advice?.kind === "moveForParallax";
+  const aligned = tracking && savedPulse;
+  const flow = advice?.horizontalFlowPx ?? 0;
+  const side = flow > 0.75 ? -1 : 1;
+  const gap = Math.max(50, 100 - Math.abs(flow) * 6);
+  const time = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+
+  useEffect(() => {
+    if (!scanning || !p.ready) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [scanning, p.ready]);
+
+  useEffect(() => {
+    if (p.count === 0) return;
+    setSavedPulse(true);
+    const timeout = window.setTimeout(() => setSavedPulse(false), 420);
+    return () => window.clearTimeout(timeout);
+  }, [p.count]);
+
+  return <div className="scan-camera">
+    <div className="cap-viewfinder" ref={p.finder}>
+      {p.simulator && <ScenePreview scene={p.scene}/>}
+    </div>
+    <div className="scan-shade" aria-hidden="true"/>
+    {tracking && showFeatures && advice && <ScanFeatures advice={advice} ar={p.ar}/>}
+    {!menu && p.ready && p.phase !== "paused" && (
+      <div className={`scan-target${aligned ? " aligned" : ""}`} aria-hidden="true">
+        {move && <>
+          <i className="scan-path" style={{ width: gap, [side < 0 ? "right" : "left"]: "50%" }}/>
+          <i className="scan-destination" style={{ marginLeft: side * gap }}/>
+        </>}
+        <i className="scan-center">{move && <ArrowRight size={17} style={{ transform: side < 0 ? "rotate(180deg)" : undefined }}/>}</i>
+      </div>
+    )}
+    <header className="scan-top">
+      <button className="scan-icon" aria-label="返回项目" disabled={blocked} onClick={p.onBack}>
+        <ArrowLeft size={21}/>
+      </button>
+      <span className="scan-status">
+        {scanning && <i/>}
+        {p.phase === "ready" ? scenes[p.scene].name : time}
+        {p.simulator && " · 模拟"}
+      </span>
+      <button className="scan-icon" aria-label="更多扫描选项" aria-expanded={menu} onClick={() => setMenu((open) => !open)}>
+        <Ellipsis size={23}/>
+      </button>
+    </header>
+    <footer className="scan-bottom">
+      <div className="scan-cue" data-warning={warning} role="status">{instruction(p)}</div>
+      <div className="scan-actions">
+        {steps.length > 0 && <button className="scan-route"
+          aria-label={p.canAdvance ? "本段完成，进入下一段" : `采集路线，已标记 ${done.length} 段，共 ${steps.length} 段`}
+          onClick={() => p.canAdvance && !blocked ? p.onAdvance() : setMenu(true)}>
+          {steps.map((s, index) => <i key={s.stepId} data-state={done.includes(s) ? "done" : index === current ? "current" : "pending"}/>)}
+          {p.canAdvance && current >= 0 && <ChevronRight size={14}/>}
+        </button>}
+        <div className="scan-primary">
+          {p.phase !== "ready" && <button className="scan-pill" disabled={blocked} onClick={p.onFinish}>完成</button>}
+          <button className="scan-pill scan-main-action" disabled={!p.ready || p.busy || (!scanning && (p.storageBlocked || p.shutterBusy))}
+            onClick={p.onToggleScan}>
+            {scanning ? <Pause size={16}/> : <Play size={16}/>}
+            {scanning ? "暂停" : p.phase === "paused" ? "继续" : "开始扫描"}
+          </button>
         </div>
       </div>
-      <strong>{scenes[p.scene].title}扫描{p.ar && " · AR"}</strong>
-      {p.onToggleLock ? <button className="cap-icon-btn" disabled={!ready || busy}
-        aria-label={p.locked ? "解锁曝光和白平衡" : "锁定曝光和白平衡"}
-        aria-pressed={p.locked} onClick={p.onToggleLock}>
-        {p.locked ? <Lock size={18}/> : <Unlock size={18}/>}
-      </button> : <span/>}
-    </header>
-    <div className="cap-viewfinder" ref={p.finder}>
-      {p.simulator && <><ScenePreview scene={p.scene}/><small>模拟取景</small></>}
-    </div>
-    <div className="shoot-hud">
-      {!!steps?.length && <div className="shoot-steps" aria-label="拍摄路线">
-        {steps.map(s => <i key={s.stepId} title={s.label} className={
-          s.stepId === step?.stepId ? "current" :
-          ["captured_pending_verify","verified_by_studio"].includes(s.status) ? "done" : ""
-        }/>)}
-      </div>}
-      <div className="shoot-route">
-        <span>{p.storageLow ? "可用空间偏低" : advice?.autoDegradedReason || step?.label || scenes[p.scene].name}</span>
-        {step?.stepId && <button disabled={!p.canAdvance || busy || !ready} onClick={p.onAdvance}>
-          本段拍完 <ChevronRight size={15}/>
+    </footer>
+    {menu && <>
+      <button className="scan-dismiss" aria-label="关闭扫描选项" onClick={() => setMenu(false)}/>
+      <section className="scan-menu" aria-label="扫描选项">
+        {p.step && <small>{p.step.label}</small>}
+        {p.step?.stepId && <button disabled={!p.canAdvance || blocked} onClick={() => {
+          setMenu(false);
+          p.onAdvance();
+        }}>本段完成，进入下一段 <ChevronRight size={16}/></button>}
+        <button aria-pressed={showFeatures} onClick={() => setShowFeatures((on) => !on)}>
+          特征点 <span>{showFeatures ? "开" : "关"}</span>
+        </button>
+        {p.onToggleLock && <button disabled={!p.ready || blocked} onClick={p.onToggleLock}>{p.locked ? "解锁曝光和白平衡" : "锁定曝光和白平衡"}</button>}
+        {p.onMarkLink && <button disabled={!p.ready || blocked || (!p.ar && !p.count)} onClick={p.onMarkLink}>
+          {p.ar ? `标记空间锚点${p.linkAnchorCount ? `（${p.linkAnchorCount}）` : ""}` : p.hasPinnedLink ? "更新连接点" : "标记连接点"}
         </button>}
-      </div>
-      <div className={warning ? "shoot-hint warn-text" : "shoot-hint"} role="status">
-        <Icon size={20}/><span>{instruction(p)}</span>
-      </div>
-      <div className="shoot-controls">
-        <button className="shoot-mode" disabled={!p.onToggleAuto || !ready || busy}
-          aria-label={!p.onToggleAuto ? "仅支持手动拍照" : p.auto ? "切换手动模式" : "开启智能扫描"} aria-pressed={p.auto}
-          onClick={p.onToggleAuto}>
-          {p.auto ? <Zap size={20}/> : <Hand size={20}/>}
-          {p.auto ? "自动" : "手动"}
-        </button>
-        <button className="shutter" aria-label="手动拍照"
-          disabled={!ready || busy || p.storageBlocked} onClick={p.onShoot}>
-          <span>{p.auto && <ScanLine size={29}/>}</span>
-        </button>
-        <button className="shoot-end" aria-label="完成" disabled={busy} onClick={p.onFinish}>
-          {p.thumbnail || <Check size={22}/>}完成
-        </button>
-      </div>
-    </div>
+        {p.onToggleGhost && <button disabled={!p.ready || !p.count} aria-pressed={p.ghostEnabled} onClick={p.onToggleGhost}>参考残影 <span>{p.ghostEnabled ? "开" : "关"}</span></button>}
+        {p.onToggleGhostSource && <button onClick={p.onToggleGhostSource}>{p.ghostSource === "link" ? "显示上一个视角" : "显示连接点"}</button>}
+      </section>
+    </>}
   </div>;
 }

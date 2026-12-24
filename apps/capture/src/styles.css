@@ -370,57 +370,128 @@ svg { flex: none; vertical-align: middle; }
 
 
 /* The Android view is mounted above the WebView, in the exact finder bounds. */
-.cap-camera-shell { max-width: none; background: #050808; overflow: hidden; }
+html.capture-preview, .cap-camera-shell { background: transparent; }
+.cap-camera-shell { max-width: none; padding: 0; overflow: hidden; }
 .cap-camera-shell .cap-main { padding: 0; overflow: hidden; }
-.shoot { height: 100%; display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
-.shoot-top, .shoot-controls {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  align-items: center;
-  justify-items: center;
+.scan-camera {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  isolation: isolate;
+  --scan-left: calc(14px + env(safe-area-inset-left));
+  --scan-right: calc(14px + env(safe-area-inset-right));
+  --scan-top: calc(12px + env(safe-area-inset-top));
+  --scan-bottom: calc(14px + env(safe-area-inset-bottom));
 }
-.shoot-top { padding: 5px 16px; min-height: 54px; }
-.shoot-top strong { font-size: 15px; }
-.shoot-top-left { display: flex; align-items: center; gap: 6px; justify-self: start; }
-.shot-count { display: flex; align-items: center; gap: 8px; justify-self: start; }
-.shot-count svg:last-child { color: var(--accent); animation: saved .75s both; }
-@keyframes saved { from { transform: scale(.75); } 35% { transform: scale(1.25); } to { opacity: 0; } }
-.shoot-top > button { justify-self: end; }
-.cap-viewfinder { min-height: 0; position: relative; background: #101515; overflow: hidden; }
-.cap-viewfinder small { position: absolute; top: 12px; left: 16px; color: var(--muted); }
-.shoot-hud { padding: 4px 18px max(12px, env(safe-area-inset-bottom)); }
-.shoot-route {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  height: 44px;
-  font-size: 13px;
-  color: var(--muted);
+.cap-viewfinder, .scan-shade, .scan-features {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
-.shoot-route span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.shoot-route button { flex: none; color: var(--accent); min-height: 44px; padding-inline: 4px; }
-.shoot-hint {
-  display: flex;
+.cap-viewfinder canvas { width: 100%; height: 100%; object-fit: contain; background: #101919; }
+.scan-shade {
+  background: linear-gradient(180deg, #07101280 0%, transparent 26%, transparent 63%, #071012a8 100%);
+  pointer-events: none;
+}
+.scan-features { pointer-events: none; fill: #9dfadb; stroke: #112725; stroke-width: .6; }
+.scan-features i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #9dfadb;
+  box-shadow: 0 0 0 1px #1630278c;
+}
+.scan-top, .scan-bottom {
+  position: absolute;
+  left: var(--scan-left);
+  right: var(--scan-right);
+  pointer-events: none;
+}
+.scan-top { top: var(--scan-top); display: flex; justify-content: space-between; align-items: center; z-index: 3; }
+.scan-bottom { bottom: var(--scan-bottom); display: grid; gap: 9px; }
+.scan-actions, .scan-primary { display: flex; align-items: center; gap: 7px; }
+.scan-primary { margin-left: auto; }
+.scan-icon, .scan-status, .scan-pill, .scan-route, .scan-cue {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 59px;
-  line-height: 1.4;
-  gap: 10px;
-  font-size: 15px;
-  font-weight: 550;
-  color: var(--accent);
+  gap: 7px;
+  border-radius: 30px;
+  background: #112023da;
+  color: #f6fffd;
+  border: 1px solid #ffffff29;
 }
-.shoot-hint span { max-height: 100%; overflow: auto; overflow-wrap: anywhere; }
-.shoot-hint.warn-text { color: #ffd193; }
-.shoot-controls { padding: 12px 0 6px; }
-.shoot-mode, .shoot-end { width: 66px; font-size: 13px; color: white; }
-.shoot-mode:disabled:not([aria-pressed=true]) { opacity: .8; }
-.shoot-end img { width: 34px; height: 34px; object-fit: cover; border-radius: 9px; }
-.shutter { width: 80px; height: 80px; border-radius: 50%; padding: 5px; border: 2px solid white; }
-.shutter span { width: 100%; height: 100%; display: grid; place-items: center; border-radius: 50%; background: white; color: var(--ink); }
-.shutter span:not(:empty) { background: var(--accent); }
-.shutter:active:not(:disabled) { transform: scale(.91); }
+.scan-icon, .scan-pill, .scan-route { pointer-events: auto; min-height: 44px; }
+.scan-icon { width: 44px; }
+.scan-status { min-height: 30px; padding: 0 12px; font-size: 13px; }
+.scan-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.scan-pill { padding: 0 13px; font-size: 14px; white-space: nowrap; }
+.scan-main-action { background: #e5fff6; border-color: transparent; color: var(--ink); font-weight: 650; }
+.scan-cue {
+  justify-self: center;
+  max-width: min(100%, 34ch);
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 13px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.scan-cue[data-warning="true"] { color: #ffe0ab; }
+.scan-route { gap: 4px; min-width: 44px; padding: 0 9px; }
+.scan-route i { width: 7px; height: 4px; background: #84948f; border-radius: 4px; }
+.scan-route i[data-state="current"] { height: 8px; background: #f6fffd; }
+.scan-route i[data-state="done"] { background: var(--accent); }
+.scan-target { position: absolute; left: 50%; top: 50%; pointer-events: none; }
+.scan-center, .scan-destination {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 2px solid #f3fffb;
+  box-shadow: 0 0 0 3px #14282740;
+}
+.scan-center:has(svg) { background: #effff9; color: #14352c; }
+.scan-target.aligned .scan-center { color: var(--ink); background: var(--accent); border-color: var(--accent); }
+.scan-destination { width: 48px; height: 48px; border-color: #aaffdf; transition: margin-left .16s ease; }
+.scan-path { position: absolute; top: -1px; border-top: 1px dashed #f3fffb; }
+.scan-dismiss { position: absolute; inset: 0; z-index: 2; cursor: default; }
+.scan-menu {
+  position: absolute;
+  z-index: 4;
+  top: calc(var(--scan-top) + 52px);
+  right: var(--scan-right);
+  width: min(238px, calc(100% - 28px));
+  max-height: calc(100% - var(--scan-top) - var(--scan-bottom) - 52px);
+  overflow: auto;
+  display: grid;
+  background: #142224f5;
+  border: 1px solid #eefdf326;
+  border-radius: 17px;
+  padding: 6px 9px;
+}
+.scan-menu small { color: var(--muted); padding: 7px 7px 3px; }
+.scan-menu button { min-height: 44px; padding: 0 7px; display: flex; align-items: center; justify-content: space-between; text-align: left; }
+.scan-menu button + button { border-top: 1px solid #ffffff16; }
+.scan-menu button span { color: var(--accent); }
+@media (orientation: landscape) and (min-width: 620px) {
+  .scan-bottom { grid-template: "actions" 1fr / 1fr; align-items: center; }
+  .scan-actions, .scan-cue { grid-area: actions; }
+  .scan-cue { max-width: 30%; }
+}
+@media (max-width: 380px) {
+  .scan-pill { padding: 0 10px; }
+  .scan-route { gap: 3px; padding: 0 6px; }
+  .scan-route i { width: 5px; }
+}
+
 .review-summary { text-align: center; overflow-wrap: anywhere; }
 .review-summary > button { margin-top: 18px; }
 .review-total b { color: var(--accent); font-size: 50px; font-weight: 500; }
@@ -442,16 +513,8 @@ svg { flex: none; vertical-align: middle; }
   .launch-art { min-height: 142px; }
   .scene-select button { min-height: 68px; }
   .scan-name { margin: 6px 0; }
-  .shoot-top { min-height: 46px; padding-block: 1px; }
-  .shoot-hint { height: 47px; font-size: 14px; }
-  .shoot-controls { padding-block: 5px; }
-  .shutter { width: 68px; height: 68px; }
 }
 @media (orientation: landscape) and (max-height: 560px) {
-  .shoot { grid-template-columns: minmax(0,1fr) min(44vw,325px); grid-template-rows: auto minmax(0,1fr); }
-  .cap-viewfinder { grid-column: 1; grid-row: 1 / 3; }
-  .shoot-hud { display: flex; flex-direction: column; justify-content: space-evenly; padding-inline: 10px; }
-  .shoot-hint { height: 76px; }
   .launch { max-width: none; display: grid; grid-template-columns: 40% 1fr; column-gap: 18px; }
   .launch-art { grid-row: 1 / 5; }
 }

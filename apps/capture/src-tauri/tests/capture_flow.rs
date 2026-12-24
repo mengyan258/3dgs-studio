@@ -54,6 +54,41 @@ fn make_flat_blur_jpeg() -> Vec<u8> {
 }
 
 #[test]
+fn keyframe_geometry_travels_with_the_exported_image() {
+    let root = temp_dir("geometry");
+    let store = CaptureStore::open(root.join("data")).unwrap();
+    let project = store.create_project("几何测试").unwrap();
+    let session = store.create_session(&project.project_id, None, "capture").unwrap();
+    let frame = store.save_frame(
+        &project.project_id, &session.session_id, &make_sharp_jpeg(10), 1_000_000,
+    ).unwrap();
+    let geometry = capture_format::FrameGeometry {
+        timestamp_ns: 1_000_000_000,
+        width: 256,
+        height: 256,
+        rotation_degrees: 0,
+        intrinsics_fx_fy_cx_cy: Some([220.0, 222.0, 127.0, 127.0]),
+        arcore_pose: Some(capture_format::ArCorePose {
+            tracking_segment: 1,
+            translation_m: [0.1, 0.0, 0.3],
+            quaternion_wxyz: [1.0, 0.0, 0.0, 0.0],
+        }),
+    };
+    store.record_frame_geometry(&session.session_id, &frame.frame_id, &geometry).unwrap();
+    let output = root.join("scan.gsCapture");
+    export_sessions_v1(
+        &store, &project.project_id, &[session.session_id.clone()], &output, &Limits::DEFAULT,
+        &|| false,
+    ).unwrap();
+    let package = read_package(&mut File::open(output).unwrap(), &Limits::DEFAULT).unwrap();
+    let frame = &package.session(&session.session_id).unwrap().frames[0];
+    assert_eq!(frame.t_us, 0);
+    assert_eq!(frame.geometry.as_ref(), Some(&geometry));
+    assert_eq!(frame.focal_length_px, Some(221.0));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn c09_two_projects_isolated_crash_recovery_reshoot_and_cache_clear() {
     let root = temp_dir("c09");
     let store = CaptureStore::open(root.join("data")).unwrap();
@@ -142,7 +177,10 @@ fn c09_two_projects_isolated_crash_recovery_reshoot_and_cache_clear() {
     assert_ne!(reshoot.session_id, s1.session_id);
     assert_eq!(reshoot.parent_session_id.as_deref(), Some(s1.session_id.as_str()));
 
-    // Clearing thumbnail cache never deletes original images.
+    // Clearing thumbnail cache (including write-through thumbnails generated on save)
+    // never deletes original images.
+    let initial_freed = reopened.clear_thumbnail_cache().unwrap();
+    assert!(initial_freed > 0);
     let thumb_dir = reopened.thumb_cache_dir().join(&p1.project_id);
     fs::create_dir_all(&thumb_dir).unwrap();
     File::create(thumb_dir.join("000001.jpg")).unwrap().write_all(b"thumb").unwrap();

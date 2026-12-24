@@ -62,6 +62,14 @@ export interface CaptureFrameItem {
   state: "pending" | "committed" | "missing" | "quarantined";
 }
 
+export interface FrameStatusEvent {
+  sessionId: string;
+  frameId: string;
+  state: "committed" | "quarantined";
+  frame: CaptureFrameItem;
+  error?: string;
+}
+
 export interface CaptureSessionItem {
   sessionId: string;
   projectId: string;
@@ -177,6 +185,10 @@ export interface LiveGuidance {
   kind: "blocked" | "stabilize" | "recoverOverlap" | "moveForParallax" | "readyForCapture" | "needFirstFrame";
   headline: string;
   reason: string;
+  featurePoints?: [number, number][];
+  featureAspect?: number | null;
+  featureRect?: [number, number, number, number] | null;
+  horizontalFlowPx?: number;
   autoTriggerShutter: boolean;
   autoDegraded: boolean;
   autoDegradedReason?: string | null;

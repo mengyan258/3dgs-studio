@@ -72,6 +72,8 @@ pub struct GuidanceAdvice {
     pub headline: String,
     pub reason: String,
     pub reference_frame_id: Option<String>,
+    pub feature_points: Vec<[f32; 2]>,
+    pub horizontal_flow_px: f64,
     pub uncertainty_notes: Vec<String>,
     pub metrics: GuidanceMetrics,
     pub auto_trigger_shutter: bool,
@@ -196,6 +198,7 @@ impl Default for GuidanceThresholds {
 
 /// Stateful real-time guidance & auto-capture controller (CAP-P3-08 / 09).
 pub struct CaptureGuidanceEngine {
+    pub(crate) session_id: Option<String>,
     pub thresholds: GuidanceThresholds,
     primary_ref: Option<ReferenceAnchor>,
     secondary_refs: Vec<ReferenceAnchor>,
@@ -206,6 +209,9 @@ pub struct CaptureGuidanceEngine {
     auto_degraded_reason: Option<String>,
     consecutive_ready: usize,
     in_flight_capture: bool,
+    pending_commits: usize,
+    queue_saturated: bool,
+    last_shutter_t_us: Option<u64>,
     last_commit_t_us: Option<u64>,
     consecutive_save_failures: usize,
     slow_frame_streak: usize,
@@ -221,6 +227,7 @@ impl Default for CaptureGuidanceEngine {
 impl CaptureGuidanceEngine {
     pub fn new(thresholds: GuidanceThresholds) -> Self {
         Self {
+            session_id: None,
             thresholds,
             primary_ref: None,
             secondary_refs: Vec::new(),
@@ -230,6 +237,9 @@ impl CaptureGuidanceEngine {
             auto_degraded_reason: None,
             consecutive_ready: 0,
             in_flight_capture: false,
+            pending_commits: 0,
+            queue_saturated: false,
+            last_shutter_t_us: None,
             last_commit_t_us: None,
             consecutive_save_failures: 0,
             slow_frame_streak: 0,
@@ -243,6 +253,7 @@ impl CaptureGuidanceEngine {
         self.prev_preview = None;
         self.consecutive_ready = 0;
         self.in_flight_capture = false;
+        self.last_shutter_t_us = None;
         self.last_commit_t_us = None;
         self.consecutive_save_failures = 0;
         self.slow_frame_streak = 0;
@@ -273,6 +284,24 @@ impl CaptureGuidanceEngine {
         self.in_flight_capture = true;
     }
 
+    /// Marks the camera hardware shutter finished once the JPEG has been
+    /// written to disk, even if background verification/thumbnailing is still
+    /// running. Real-time guidance resumes immediately against the last
+    /// committed reference frame.
+    pub fn on_shutter_finished(&mut self, t_us: Option<u64>) {
+        self.in_flight_capture = false;
+        if let Some(t) = t_us {
+            self.last_shutter_t_us = Some(t);
+        }
+    }
+
+    /// Tracks background verification queue depth so auto-capture backs off
+    /// when the bounded queue is full without pausing live guidance hints.
+    pub fn set_pending_commits(&mut self, count: usize, saturated: bool) {
+        self.pending_commits = count;
+        self.queue_saturated = saturated;
+    }
+
     pub fn on_pause_or_background(&mut self) {
         self.consecutive_ready = 0;
         self.prev_preview = None;
@@ -281,7 +310,6 @@ impl CaptureGuidanceEngine {
     /// Commits a verified saved frame as the new primary reference anchor.
     /// Keeps up to 2 older anchors to help recover overlap.
     pub fn on_capture_committed(&mut self, frame_id: String, frame: GrayFrame) {
-        self.in_flight_capture = false;
         self.consecutive_ready = 0;
         self.consecutive_save_failures = 0;
         self.last_commit_t_us = Some(frame.t_us);
@@ -300,6 +328,10 @@ impl CaptureGuidanceEngine {
     /// Records a failed save; MUST NOT advance the reference anchor.
     pub fn on_capture_failed(&mut self, reason: &str) {
         self.in_flight_capture = false;
+        self.on_verification_failed(reason);
+    }
+
+    pub fn on_verification_failed(&mut self, reason: &str) {
         self.consecutive_ready = 0;
         self.consecutive_save_failures += 1;
         if self.consecutive_save_failures >= 3 {
@@ -348,6 +380,8 @@ impl CaptureGuidanceEngine {
 
         let mut uncertainty = Vec::new();
         let ref_id = self.primary_ref.as_ref().map(|r| r.frame_id.clone());
+        let feature_points = std::cell::RefCell::new(Vec::new());
+        let horizontal_flow = std::cell::Cell::new(0.0);
 
         let base_metrics = GuidanceMetrics {
             sharpness,
@@ -388,6 +422,8 @@ impl CaptureGuidanceEngine {
                 headline: headline.to_string(),
                 reason: reason.to_string(),
                 reference_frame_id: ref_id.clone(),
+                feature_points: feature_points.borrow().clone(),
+                horizontal_flow_px: horizontal_flow.get(),
                 uncertainty_notes,
                 metrics,
                 auto_trigger_shutter: trigger,
@@ -498,7 +534,9 @@ impl CaptureGuidanceEngine {
 
         // The first automatic photo becomes the reference after it is saved.
         let Some(ref_anchor) = self.primary_ref.as_ref() else {
-            let eligible = self.is_auto_enabled() && !is_low_tex;
+            *feature_points.borrow_mut() = normalized_points(&frame, &extract_grid_keypoints(&frame));
+            let eligible = self.is_auto_enabled() && !is_low_tex
+                && self.pending_commits == 0 && !self.queue_saturated;
             self.consecutive_ready = if eligible && frame_diff_mad.is_some() {
                 self.consecutive_ready + 1
             } else {
@@ -534,6 +572,8 @@ impl CaptureGuidanceEngine {
             uncertainty.push("预览分辨率发生变化，已跳过旧参照匹配".to_string());
             TrackSummary::empty(ref_anchor.keypoints.len())
         };
+        *feature_points.borrow_mut() = normalized_points(&frame, &track.points);
+        horizontal_flow.set(track.median_dx);
 
         let shared_ratio = if track.ref_count > 0 {
             track.matched_count as f64 / track.ref_count as f64
@@ -659,11 +699,15 @@ impl CaptureGuidanceEngine {
             }
             MotionKind::ParallaxDetected => {
                 self.consecutive_ready += 1;
-                let cooldown_ok = self
-                    .last_commit_t_us
+                let last_t = match (self.last_commit_t_us, self.last_shutter_t_us) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let cooldown_ok = last_t
                     .is_none_or(|prev| frame.t_us.saturating_sub(prev) >= self.thresholds.cooldown_us);
                 let trigger = self.is_auto_enabled()
                     && !self.in_flight_capture
+                    && !self.queue_saturated
                     && cooldown_ok
                     && self.consecutive_ready >= self.thresholds.required_stable_frames;
                 if trigger {
@@ -887,6 +931,8 @@ fn match_best_patch(
 }
 
 struct TrackSummary {
+    points: Vec<(usize, usize)>,
+    median_dx: f64,
     ref_count: usize,
     matched_count: usize,
     overlap_cells: usize,
@@ -897,6 +943,8 @@ struct TrackSummary {
 impl TrackSummary {
     fn empty(ref_count: usize) -> Self {
         Self {
+            points: Vec::new(),
+            median_dx: 0.0,
             ref_count,
             matched_count: 0,
             overlap_cells: 0,
@@ -921,6 +969,7 @@ fn track_keypoints_bidirectional(
     cur_frame: &GrayFrame,
 ) -> TrackSummary {
     let mut flows: Vec<(f64, f64)> = Vec::new();
+    let mut points = Vec::new();
     let mut cells = [false; GRID_DIM * GRID_DIM];
 
     for &(sx, sy) in keypoints {
@@ -937,6 +986,7 @@ fn track_keypoints_bidirectional(
             continue;
         }
         flows.push((dx as f64 - sx as f64, dy as f64 - sy as f64));
+        points.push((dx, dy));
         let cx = (sx * GRID_DIM / ref_frame.width).min(GRID_DIM - 1);
         let cy = (sy * GRID_DIM / ref_frame.height).min(GRID_DIM - 1);
         cells[cy * GRID_DIM + cx] = true;
@@ -959,12 +1009,21 @@ fn track_keypoints_bidirectional(
     // Use p80 residual so foreground objects covering ~20–40% of the frame
     // still register genuine 3D parallax against a distant background.
     TrackSummary {
+        points,
+        median_dx: med_dx,
         ref_count: keypoints.len(),
         matched_count: flows.len(),
         overlap_cells: cells.iter().filter(|&&v| v).count(),
         median_disp_px: percentile_f64(disps, 0.5),
         parallax_residual_px: percentile_f64(residuals, 0.8),
     }
+}
+
+fn normalized_points(frame: &GrayFrame, points: &[(usize, usize)]) -> Vec<[f32; 2]> {
+    points.iter().map(|&(x, y)| [
+        (x as f32 + 0.5) / frame.width as f32,
+        (y as f32 + 0.5) / frame.height as f32,
+    ]).collect()
 }
 
 #[cfg(test)]
@@ -1049,7 +1108,15 @@ mod tests {
         assert!(engine.analyze_frame(sharp.clone(), &tracking).auto_trigger_shutter);
         engine.on_manual_shutter();
         assert!(!engine.analyze_frame(sharp.clone(), &tracking).auto_trigger_shutter);
+        engine.on_shutter_finished(Some(0));
+        engine.set_pending_commits(1, false);
+        for i in 1..=6 {
+            let mut waiting = sharp.clone();
+            waiting.t_us = i * 250_000;
+            assert!(!engine.analyze_frame(waiting, &tracking).auto_trigger_shutter);
+        }
         engine.on_capture_committed("000001".into(), sharp.clone());
+        engine.set_pending_commits(0, false);
         assert!(!engine.analyze_frame(sharp, &tracking).auto_trigger_shutter);
     }
 
@@ -1115,6 +1182,40 @@ mod tests {
             engine.primary_ref.as_ref().unwrap().frame_id,
             "000001"
         );
+    }
+
+    #[test]
+    fn guidance_continues_while_background_commits_pending() {
+        let mut engine = CaptureGuidanceEngine::default();
+        engine.set_auto_enabled(true);
+        let ref_img = synthetic_scene(128, 96, 0, 0);
+        engine.on_capture_committed("000001".to_string(), ref_img);
+
+        let par = synthetic_scene(128, 96, 8, 5);
+        // Hardware shutter finishes while background verification is still queued.
+        engine.on_manual_shutter();
+        engine.on_shutter_finished(Some(1_000_000));
+        engine.set_pending_commits(1, false);
+
+        // Live guidance MUST keep running (not Blocked) against the last committed ref.
+        let advice = engine.analyze_frame(
+            GrayFrame::new(par.width, par.height, par.luma.clone(), 1_200_000).unwrap(),
+            &PreviewRuntimeFlags::default(),
+        );
+        assert_ne!(advice.kind, AdviceKind::Blocked);
+        assert!(!advice.auto_trigger_shutter, "cooldown from shutter must still apply");
+
+        // When queue is saturated, guidance still runs but auto-shutter stays suppressed.
+        engine.set_pending_commits(6, true);
+        let mut last = advice;
+        for i in 0..4 {
+            last = engine.analyze_frame(
+                GrayFrame::new(par.width, par.height, par.luma.clone(), 2_500_000 + i * 100_000).unwrap(),
+                &PreviewRuntimeFlags::default(),
+            );
+        }
+        assert_ne!(last.kind, AdviceKind::Blocked);
+        assert!(!last.auto_trigger_shutter, "saturated queue must suppress auto-shutter");
     }
 
     #[test]

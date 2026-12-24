@@ -61,6 +61,52 @@ pub struct Frame {
     /// without retaining GPS or device identifiers). Omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focal_length_px: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<FrameGeometry>,
+}
+
+/// Calibration and tracking associated with the original camera buffer.
+/// Intrinsics and pose use the raw image orientation, before rotating the
+/// exported JPEG clockwise by rotationDegrees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameGeometry {
+    pub timestamp_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rotation_degrees: u16,
+    /// Pixel focal lengths and principal point in raw image coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intrinsics_fx_fy_cx_cy: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arcore_pose: Option<ArCorePose>,
+}
+
+/// ARCore camera-to-world transform, right/up/back camera coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArCorePose {
+    pub tracking_segment: u32,
+    pub translation_m: [f64; 3],
+    pub quaternion_wxyz: [f64; 4],
+}
+
+impl FrameGeometry {
+    pub fn is_valid(&self) -> bool {
+        self.timestamp_ns > 0 && self.width > 0 && self.height > 0
+            && matches!(self.rotation_degrees, 0 | 90 | 180 | 270)
+            && self.intrinsics_fx_fy_cx_cy.is_none_or(|[fx, fy, cx, cy]| {
+                [fx, fy, cx, cy].iter().all(|value| value.is_finite())
+                    && fx > 0.0 && fy > 0.0
+                    && (0.0..self.width as f64).contains(&cx)
+                    && (0.0..self.height as f64).contains(&cy)
+            })
+            && self.arcore_pose.as_ref().is_none_or(|pose| {
+                self.intrinsics_fx_fy_cx_cy.is_some() && pose.tracking_segment > 0
+                    && pose.translation_m.iter().all(|value| value.is_finite())
+                    && (pose.quaternion_wxyz.iter().map(|value| value * value).sum::<f64>().sqrt() - 1.0).abs() <= 0.02
+            })
+    }
 }
 
 impl Manifest {
@@ -138,6 +184,9 @@ impl Manifest {
                     }
                 }
                 previous_us = Some(frame.t_us);
+                if frame.geometry.as_ref().is_some_and(|geometry| !geometry.is_valid()) {
+                    return Err(Error::Manifest(format!("invalid geometry for frame `{}/{}`", session.session_id, frame.frame_id)));
+                }
                 if let Some(focal) = frame.focal_length_px {
                     if !focal.is_finite() || focal <= 0.0 {
                         return Err(Error::Manifest(format!(

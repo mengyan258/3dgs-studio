@@ -226,6 +226,11 @@ impl Package {
             if let Some(focal) = frame.focal_length_px {
                 hasher.update(format!("focal:{focal:.3}\n"));
             }
+            if let Some(geometry) = &frame.geometry {
+                hasher.update(b"geometry:");
+                hasher.update(serde_json::to_vec(geometry).ok()?);
+                hasher.update(b"\n");
+            }
         }
         Some(to_hex(&hasher.finalize()))
     }
@@ -595,6 +600,15 @@ fn verify<S: EntrySource>(
     manifest::check_required_features(&manifest.required_features)?;
     let declared: Vec<&str> = manifest.frame_paths().collect();
     let declared_set: HashSet<&str> = declared.iter().copied().collect();
+    let geometry_dimensions: HashMap<&str, (u32, u32)> = manifest.sessions.iter()
+        .flat_map(|session| &session.frames)
+        .filter_map(|frame| frame.geometry.as_ref().map(|geometry| {
+            let dimensions = match geometry.rotation_degrees {
+                90 | 270 => (geometry.height, geometry.width),
+                _ => (geometry.width, geometry.height),
+            };
+            (frame.path.as_str(), dimensions)
+        })).collect();
 
     let checksums = parse_checksums(&read_text(source, CHECKSUMS_PATH, limits)?)?;
     if checksums.contains_key(CHECKSUMS_PATH) {
@@ -667,6 +681,9 @@ fn verify<S: EntrySource>(
                             orientation,
                         });
                     }
+                }
+                if geometry_dimensions.get(path).is_some_and(|dims| *dims != (info.width, info.height)) {
+                    return Err(Error::Manifest(format!("frame geometry disagrees with image dimensions: {path}")));
                 }
                 jpeg::verify_decodable(&data, &info, limits)
                     .map_err(|err| err.into_error(path, limits))?;

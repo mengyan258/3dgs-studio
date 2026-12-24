@@ -11,6 +11,7 @@ import {
   ExportProgress,
   ExportResult,
   FrameMetadataVerification,
+  FrameStatusEvent,
   LanPairingOffer,
   LanSendProgress,
   LanSendRequest,
@@ -37,14 +38,17 @@ export interface CapturePlatformBridge {
     supportsAuto: boolean;
   }>;
   stopPreview(): Promise<void>;
-  capturePhoto(sessionId: string, projectId: string): Promise<{
+  takeKeyframe(sessionId: string, projectId: string): Promise<{
     frameId: string;
     width: number;
     height: number;
     byteLen: number;
     tUs: number;
+    state?: "pending" | "committed";
     metadataVerification?: FrameMetadataVerification;
-  }>;
+  } | null>;
+  flushPendingFrames?(): Promise<void>;
+  onFrameStatus?(cb: (event: FrameStatusEvent) => void): Promise<() => void>;
   exportPackage(
     projectId: string,
     projectName: string,
@@ -79,9 +83,17 @@ export interface CapturePlatformBridge {
   onLanSendProgress?(cb: (progress: LanSendProgress) => void): Promise<() => void>;
   // CAP-P3-07/08/09/10 guidance, locks & route hooks
   setCaptureLocks?(aeLocked: boolean, awbLocked: boolean): Promise<{ aeLocked: boolean; awbLocked: boolean }>;
-  resetGuidance?(): Promise<void>;
+  setScreenOrientation?(mode: "landscape" | "portrait" | "unspecified"): Promise<void>;
+  placeLinkAnchor?(label?: string): Promise<void>;
+  setGhostOverlay?(opts: {
+    visible: boolean;
+    sessionId?: string;
+    frameId?: string;
+    alpha?: number;
+  }): Promise<void>;
+  resetGuidance?(sessionId: string): Promise<void>;
   requestArService?(): Promise<string>;
-  setAutoCapture?(enabled: boolean): Promise<boolean>;
+  setKeyframeCollection?(enabled: boolean): Promise<void>;
   pollGuidance?(flags: { lowStorage: boolean; analysisElapsedMs?: number }): Promise<LiveGuidance | null>;
   getRoutePlan?(projectId: string, sceneKind?: SceneKind, expectedViewNote?: string): Promise<CaptureRoutePlan>;
   updateRouteStep?(
@@ -141,8 +153,14 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async stopPreview() {
       await invoke("capture_stop_preview");
     },
-    async capturePhoto(sessionId, projectId) {
-      return invoke("capture_photo", { sessionId, projectId });
+    async takeKeyframe(sessionId, projectId) {
+      return invoke("capture_take_keyframe", { sessionId, projectId });
+    },
+    async flushPendingFrames() {
+      await invoke("capture_flush_pending");
+    },
+    async onFrameStatus(cb) {
+      return listen<FrameStatusEvent>("capture-frame-status", (ev) => cb(ev.payload));
     },
     async exportPackage(projectId, _projectName, sessionIds, frameCount, estimatedBytes) {
       try {
@@ -302,14 +320,23 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
         awbLocked,
       });
     },
-    async resetGuidance() {
-      await invoke("capture_reset_guidance");
+    async setScreenOrientation(mode) {
+      await invoke("capture_set_screen_orientation", { mode });
+    },
+    async placeLinkAnchor(label) {
+      await invoke("capture_place_link_anchor", { label: label ?? "连接点" });
+    },
+    async setGhostOverlay(opts) {
+      await invoke("capture_set_ghost_overlay", opts);
+    },
+    async resetGuidance(sessionId) {
+      await invoke("capture_reset_guidance", { sessionId });
     },
     async requestArService() {
       return invoke<string>("capture_request_ar_service");
     },
-    async setAutoCapture(enabled) {
-      return invoke<boolean>("capture_set_auto_capture", { enabled });
+    async setKeyframeCollection(enabled) {
+      await invoke("capture_set_collection", { enabled });
     },
     async pollGuidance(flags) {
       return invoke<LiveGuidance | null>("capture_poll_guidance", { flags });
@@ -378,7 +405,7 @@ export function createUnavailableNativeBridge(): CapturePlatformBridge {
       throw new Error("未链接原生相机插件，无法开启取景预览");
     },
     async stopPreview() {},
-    async capturePhoto() {
+    async takeKeyframe() {
       throw new Error("未链接原生相机插件，无法拍摄照片");
     },
     async exportPackage(_projectId, projectName, sessionIds, frameCount, estimatedBytes) {
@@ -427,7 +454,7 @@ export function createDevSimulatorBridge(): CapturePlatformBridge {
     },
     async startPreview() { return { mode: "visual", supportsAuto: false }; },
     async stopPreview() {},
-    async capturePhoto() {
+    async takeKeyframe() {
       seq += 1;
       return {
         frameId: String(seq).padStart(6, "0"),

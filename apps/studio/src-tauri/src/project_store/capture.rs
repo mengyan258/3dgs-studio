@@ -1827,6 +1827,7 @@ mod tests {
                     path: format!("images/{id}/{frame_id}.jpg"),
                     t_us: *t_us,
                     focal_length_px: None,
+                    geometry: None,
                 })
                 .collect(),
         }

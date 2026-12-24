@@ -281,20 +281,25 @@ pub(crate) fn export_with_progress_and_delivery(
             return Err(format!("会话 {sid} 没有可导出的已选照片"));
         }
         let mut manifest_frames = Vec::with_capacity(selected.len());
+        let mut geometry = store.frame_geometry(sid)?;
+        let time_origin = if geometry.is_empty() { 0 } else { selected[0].t_us };
         let mut prev_t = 0u64;
         for f in selected {
             if is_cancelled() {
                 return Err("EXPORT_CANCELLED: 导出已取消".to_string());
             }
             let rel_zip = format!("images/{sid}/{}.jpg", f.frame_id);
-            let t_us = f.t_us.max(prev_t);
+            let t_us = f.t_us.saturating_sub(time_origin).max(prev_t);
             prev_t = t_us;
             let abs = store.abs_path(&f.rel_path);
-            let focal_length_px = fs::read(&abs)
-                .ok()
-                .and_then(|bytes| extract_focal_length_px(&bytes));
+            let frame_geometry = geometry.remove(&f.frame_id);
+            let focal_length_px = frame_geometry.as_ref()
+                .and_then(|geometry| geometry.intrinsics_fx_fy_cx_cy)
+                .map(|[fx, fy, _, _]| (fx + fy) * 0.5)
+                .or_else(|| fs::read(&abs).ok().and_then(|bytes| extract_focal_length_px(&bytes)));
             source_paths.insert(rel_zip.clone(), abs);
             manifest_frames.push(Frame {
+                geometry: frame_geometry,
                 frame_id: f.frame_id,
                 path: rel_zip,
                 t_us,
@@ -538,20 +543,25 @@ pub(crate) fn stage_package_v1(
             return Err(format!("会话 {sid} 没有可发送的已选照片"));
         }
         let mut manifest_frames = Vec::with_capacity(selected.len());
+        let mut geometry = store.frame_geometry(sid)?;
+        let time_origin = if geometry.is_empty() { 0 } else { selected[0].t_us };
         let mut prev_t = 0u64;
         for f in selected {
             if is_cancelled() {
                 return Err("LAN_CANCELLED: 传输已取消".to_string());
             }
             let rel_zip = format!("images/{sid}/{}.jpg", f.frame_id);
-            let t_us = f.t_us.max(prev_t);
+            let t_us = f.t_us.saturating_sub(time_origin).max(prev_t);
             prev_t = t_us;
             let abs = store.abs_path(&f.rel_path);
-            let focal_length_px = fs::read(&abs)
-                .ok()
-                .and_then(|bytes| extract_focal_length_px(&bytes));
+            let frame_geometry = geometry.remove(&f.frame_id);
+            let focal_length_px = frame_geometry.as_ref()
+                .and_then(|geometry| geometry.intrinsics_fx_fy_cx_cy)
+                .map(|[fx, fy, _, _]| (fx + fy) * 0.5)
+                .or_else(|| fs::read(&abs).ok().and_then(|bytes| extract_focal_length_px(&bytes)));
             source_paths.insert(rel_zip.clone(), abs);
             manifest_frames.push(Frame {
+                geometry: frame_geometry,
                 frame_id: f.frame_id,
                 path: rel_zip,
                 t_us,

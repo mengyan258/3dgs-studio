@@ -4,7 +4,7 @@
 //! export operations behind one typed API so both the Tauri mobile host and
 //! desktop unit/contract tests execute the exact same logic.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,8 @@ use crate::routes::{
     SceneKind,
 };
 use crate::store::{
-    CaptureFrame, CaptureProject, CaptureSession, CaptureStore, DeleteProjectImpact, RecoveryReport,
+    CaptureFrame, CaptureProject, CaptureSession, CaptureStore, DeleteProjectImpact,
+    RecoveryReport, StagedFrame,
 };
 
 #[derive(Clone)]
@@ -131,15 +132,53 @@ impl CaptureBackend {
         jpeg: &[u8],
         t_us: u64,
     ) -> Result<CaptureFrame, String> {
-        let session = self.list_sessions(project_id)?.into_iter()
+        self.ensure_session_writable(project_id, session_id)?;
+        let committed = self
+            .store
+            .save_frame_with_thumb(project_id, session_id, jpeg, t_us)?;
+        self.guidance_commit_thumbnail(session_id, &committed.frame.frame_id, &committed.thumb, t_us);
+        Ok(committed.frame)
+    }
+
+    pub fn ensure_session_writable(&self, project_id: &str, session_id: &str) -> Result<(), String> {
+        let session = self
+            .list_sessions(project_id)?
+            .into_iter()
             .find(|s| s.session_id == session_id)
             .ok_or_else(|| "项目中没有此会话".to_string())?;
-        if session.closed_at.is_some() || session.exported_at.is_some() || session.kind == "reselection" {
+        if session.closed_at.is_some()
+            || session.exported_at.is_some()
+            || session.kind == "reselection"
+        {
             return Err("会话已关闭，请新建补拍会话".into());
         }
-        let (frame, decoded) = self.store.save_frame_decoded(project_id, session_id, jpeg, t_us)?;
-        self.guidance_commit_image(&frame.frame_id, &decoded, jpeg, t_us);
-        Ok(frame)
+        Ok(())
+    }
+
+    pub fn stage_photo_file(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        source_path: &Path,
+        t_us: u64,
+    ) -> Result<StagedFrame, String> {
+        self.ensure_session_writable(project_id, session_id)?;
+        self.store
+            .stage_frame_from_file(project_id, session_id, source_path, t_us)
+    }
+
+    pub fn commit_staged_photo(
+        &self,
+        staged: &StagedFrame,
+    ) -> Result<(CaptureFrame, Option<f64>), String> {
+        let committed = self.store.commit_staged_frame(staged)?;
+        self.guidance_commit_thumbnail(
+            &committed.frame.session_id,
+            &committed.frame.frame_id,
+            &committed.thumb,
+            committed.frame.t_us,
+        );
+        Ok((committed.frame, committed.exif_focal_px))
     }
 
     pub fn set_frame_selected(
@@ -219,10 +258,11 @@ impl CaptureBackend {
     }
 
     // --- CAP-P3-08 & 09: Real-time guidance & auto-capture ---
-    fn reset_guidance(&self) {
+    fn reset_guidance(&self, session_id: String) {
         if let Ok(mut g) = self.guidance.lock() {
             g.reset();
-            g.set_auto_enabled(true);
+            g.session_id = Some(session_id);
+            g.set_auto_enabled(false);
         }
     }
 
@@ -247,24 +287,37 @@ impl CaptureBackend {
         }
     }
 
-    fn guidance_commit_image(&self, frame_id: &str, img: &image::DynamicImage, jpeg: &[u8], t_us: u64) {
-        use image::{codecs::jpeg::JpegDecoder, GenericImageView, ImageDecoder};
-
-        let side = img.width().min(img.height());
-        let crop = img.view((img.width() - side) / 2, (img.height() - side) / 2, side, side);
-        let mut resized = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(
-            &*crop, 120, 120,
-        ));
-        if let Ok(mut decoder) = JpegDecoder::new(std::io::Cursor::new(jpeg)) {
-            if let Ok(orientation) = decoder.orientation() {
-                resized.apply_orientation(orientation);
-            }
+    pub fn guidance_shutter_finished(&self, t_us: Option<u64>) {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.on_shutter_finished(t_us);
         }
-        let gray = resized.to_luma8();
-        let (w, h) = (gray.width() as usize, gray.height() as usize);
-        if let Ok(gf) = GrayFrame::new(w, h, gray.into_raw(), t_us) {
+    }
+
+    pub fn guidance_set_pending_commits(&self, count: usize, saturated: bool) {
+        if let Ok(mut g) = self.guidance.lock() {
+            g.set_pending_commits(count, saturated);
+        }
+    }
+
+    /// Builds the 120x120 grayscale guidance reference frame from an already
+    /// EXIF-oriented <=320x320 thumbnail, avoiding a 40MP crop/resize and a
+    /// duplicate JPEG decoder pass.
+    fn guidance_commit_thumbnail(&self, session_id: &str, frame_id: &str, thumb: &image::DynamicImage, t_us: u64) {
+        let gray_full = thumb.to_luma8();
+        let (w, h) = (gray_full.width() as usize, gray_full.height() as usize);
+        let side = w.min(h);
+        if side == 0 {
+            return;
+        }
+        let x0 = (w - side) / 2;
+        let y0 = (h - side) / 2;
+        let raw = gray_full.as_raw();
+        let luma = resize_square_luma_bilinear(raw, w, x0, y0, side, 120);
+        if let Ok(gf) = GrayFrame::new(120, 120, luma, t_us) {
             if let Ok(mut g) = self.guidance.lock() {
-                g.on_capture_committed(frame_id.to_string(), gf);
+                if g.session_id.as_deref() == Some(session_id) {
+                    g.on_capture_committed(frame_id.to_string(), gf);
+                }
             }
         }
     }
@@ -272,6 +325,14 @@ impl CaptureBackend {
     pub fn guidance_capture_failed(&self, reason: &str) {
         if let Ok(mut g) = self.guidance.lock() {
             g.on_capture_failed(reason);
+        }
+    }
+
+    pub fn guidance_verification_failed(&self, session_id: &str, reason: &str) {
+        if let Ok(mut g) = self.guidance.lock() {
+            if g.session_id.as_deref() == Some(session_id) {
+                g.on_verification_failed(reason);
+            }
         }
     }
 
@@ -506,7 +567,13 @@ impl CaptureBackend {
                 }))
             }
             "capture_reset_guidance" => {
-                self.reset_guidance();
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Req {
+                    session_id: String,
+                }
+                let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                self.reset_guidance(req.session_id);
                 Ok(Value::Bool(true))
             }
             "capture_set_auto_capture" => {
@@ -708,4 +775,85 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn staged_photo_writes_thumb_cache_and_commits_guidance_ref() {
+        let dir = std::env::temp_dir().join(format!("capture-stage-{}", uuid::Uuid::new_v4()));
+        let backend = CaptureBackend::open(&dir).unwrap();
+        let pid = backend.create_project("队列测试").unwrap().project_id;
+        let sid = backend.create_session(&pid, None, "capture").unwrap().session_id;
+        backend.reset_guidance(sid.clone());
+        let src = dir.join("camera_temp.jpg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut img = image::RgbImage::new(640, 480);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([((x * 3) % 255) as u8, ((y * 5) % 255) as u8, ((x + y) % 255) as u8]);
+        }
+        image::DynamicImage::ImageRgb8(img)
+            .save_with_format(&src, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let staged = backend.stage_photo_file(&pid, &sid, &src, 1_000_000).unwrap();
+        assert!(!src.exists(), "staging should move source temp file");
+        assert_eq!(staged.frame.state, crate::store::FrameState::Pending);
+        assert!(backend.store().cached_thumbnail(&sid, &staged.frame.frame_id).is_err());
+
+        let (committed, _exif) = backend.commit_staged_photo(&staged).unwrap();
+        assert_eq!(committed.state, crate::store::FrameState::Committed);
+        assert_eq!(committed.width, 640);
+        assert_eq!(committed.height, 480);
+        let cached = backend.store().cached_thumbnail(&sid, &committed.frame_id).unwrap();
+        assert!(cached.is_some(), "single-pass commit should populate thumbnail cache");
+
+        std::fs::copy(backend.store().abs_path(&committed.rel_path), &src).unwrap();
+        let old_frame = backend.stage_photo_file(&pid, &sid, &src, 1_500_000).unwrap();
+        let next = backend.create_session(&pid, Some(&sid), "reshoot").unwrap();
+        backend.reset_guidance(next.session_id);
+        backend.commit_staged_photo(&old_frame).unwrap();
+        let advice = backend.analyze_preview_frame(
+            120, 120, vec![128; 120 * 120], 2_000_000, &PreviewRuntimeFlags::default(),
+        ).unwrap();
+        assert_eq!(advice.reference_frame_id, None, "old session cannot replace the current reference");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Fast single-channel bilinear resize from a square crop inside an 8-bit luma buffer.
+fn resize_square_luma_bilinear(
+    src: &[u8],
+    src_stride: usize,
+    x0: usize,
+    y0: usize,
+    crop_side: usize,
+    dst_side: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; dst_side * dst_side];
+    if crop_side == 0 || dst_side == 0 {
+        return out;
+    }
+    let scale = crop_side as f32 / dst_side as f32;
+    let max_idx = (crop_side - 1) as f32;
+    for dy in 0..dst_side {
+        let sy = ((dy as f32 + 0.5) * scale - 0.5).clamp(0.0, max_idx);
+        let y_lo = sy.floor() as usize;
+        let y_hi = (y_lo + 1).min(crop_side - 1);
+        let fy = sy - y_lo as f32;
+        let row_lo = (y0 + y_lo) * src_stride + x0;
+        let row_hi = (y0 + y_hi) * src_stride + x0;
+        let dst_row = dy * dst_side;
+        for dx in 0..dst_side {
+            let sx = ((dx as f32 + 0.5) * scale - 0.5).clamp(0.0, max_idx);
+            let x_lo = sx.floor() as usize;
+            let x_hi = (x_lo + 1).min(crop_side - 1);
+            let fx = sx - x_lo as f32;
+            let v00 = src[row_lo + x_lo] as f32;
+            let v10 = src[row_lo + x_hi] as f32;
+            let v01 = src[row_hi + x_lo] as f32;
+            let v11 = src[row_hi + x_hi] as f32;
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            out[dst_row + dx] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
 }

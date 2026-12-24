@@ -44,5 +44,9 @@ internal fun sampleLuma(
         put("height", side)
         put("luma", luma)
         put("tUs", nowUs)
+        val rotated = rotation == 90 || rotation == 270
+        val width = if (rotated) crop.height() else crop.width()
+        val height = if (rotated) crop.width() else crop.height()
+        put("featureAspect", width.toDouble() / height)
     }
 }

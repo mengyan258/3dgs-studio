@@ -32,8 +32,6 @@ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -72,7 +70,8 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     private var web: WebView? = null
     private var view: PreviewView? = null
     private var arView: ArCaptureView? = null
-    private var guide: AngleGuide? = null
+    private var ghostView: android.widget.ImageView? = null
+    private var previewLayer: FrameLayout? = null
     private var previewExecutor: ExecutorService? = null
     private var previewSample: AtomicReference<JSObject?>? = null
     private var scanOverlay: FrameLayout? = null
@@ -80,12 +79,12 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     private var pendingScanInvoke: Invoke? = null
     private var provider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
-    private var shutter: ImageCapture? = null
+    private val keyframes = KeyframeSelector()
     private var selectedCameraId: String? = null
     private var aeLocked: Boolean = false
     private var awbLocked: Boolean = false
     private var generation = 0
-    private var takingPhoto = false
+    private var encodingKeyframe = false
 
     override fun load(webView: WebView) { web = webView }
 
@@ -187,6 +186,15 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
             else -> "unavailable"
         }
 
+        val arcoreReason = when (arcoreAvailability) {
+            ArCoreApk.Availability.SUPPORTED_INSTALLED -> ""
+            ArCoreApk.Availability.SUPPORTED_NOT_INSTALLED -> "尚未安装 ARCore 服务，请先安装后再开启"
+            ArCoreApk.Availability.SUPPORTED_APK_TOO_OLD -> "ARCore 服务版本过低，请先更新后再开启"
+            ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE -> "当前设备硬件不支持 ARCore，无法开启"
+            ArCoreApk.Availability.UNKNOWN_CHECKING -> "正在检测 ARCore 支持状态，请稍后再试"
+            else -> "当前设备不支持 ARCore，已锁定为标准相机模式"
+        }
+
         val profile = JSObject().apply {
             put("lenses", lenses)
             put("hasAccelerometer", hasAccel)
@@ -194,6 +202,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
             put("hasRotationVector", hasRotVec)
             put("arcoreClassPresent", true)
             if (arcoreAvailability != null) put("arcoreAvailability", arcoreAvailability.name)
+            put("arcoreReason", arcoreReason)
             put("arcoreDepthStatus", arcoreDepthStatus)
             put("previewAnalysisSupported", true)
         }
@@ -206,42 +215,22 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         return profile to flags
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun currentCameraMeta(rotationDegrees: Int, requestTUs: Long): JSObject {
-        val cam = boundCamera
-        val info = cam?.let { runCatching { Camera2CameraInfo.from(it.cameraInfo) }.getOrNull() }
-        val cm = runCatching { host.getSystemService(Context.CAMERA_SERVICE) as CameraManager }.getOrNull()
-        val camId = info?.cameraId ?: selectedCameraId
-        val ch = if (camId != null && cm != null) {
-            runCatching { cm.getCameraCharacteristics(camId) }.getOrNull()
-        } else null
-        val phys = ch?.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-        val active = ch?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-        val focalMm = ch?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.toDouble()
-        val facing = when (ch?.get(CameraCharacteristics.LENS_FACING)) {
-            CameraCharacteristics.LENS_FACING_BACK -> "back"
-            CameraCharacteristics.LENS_FACING_FRONT -> "front"
-            CameraCharacteristics.LENS_FACING_EXTERNAL -> "external"
-            else -> "unknown"
+    private fun keyframeCalibration(image: ImageProxy, calibration: FloatArray?): JSObject {
+        val result = JSObject()
+        if (calibration == null || calibration.size < 5 || kotlin.math.abs(calibration[4]) > 0.001f) return result
+        val cx = calibration[2]
+        val cy = calibration[3]
+        val points = floatArrayOf(cx, cy, cx + calibration[0], cy, cx, cy + calibration[1])
+        image.imageInfo.sensorToBufferTransformMatrix.mapPoints(points)
+        val fx = points[2] - points[0]
+        val fy = points[5] - points[1]
+        if (points.all { it.isFinite() } && fx > 0 && fy > 0 &&
+            kotlin.math.abs(points[3] - points[1]) < 0.01f && kotlin.math.abs(points[4] - points[0]) < 0.01f &&
+            points[0] >= 0 && points[0] < image.width && points[1] >= 0 && points[1] < image.height
+        ) {
+            result.put("intrinsicsFxFyCxCy", org.json.JSONArray(listOf(fx, fy, points[0], points[1])))
         }
-        return JSObject().apply {
-            if (camId != null) put("lensId", camId)
-            put("facing", facing)
-            if (focalMm != null && focalMm > 0.0) put("focalLengthMm", focalMm)
-            put("focalSource", if (focalMm != null && phys != null) "camera2_characteristics" else "unknown")
-            if (phys != null && phys.width > 0f) put("sensorWidthMm", phys.width.toDouble())
-            if (active != null) {
-                put("activeArrayWidth", active.width())
-                put("activeArrayHeight", active.height())
-            }
-            put("rotationDegrees", rotationDegrees)
-            put("aeLocked", aeLocked)
-            put("awbLocked", awbLocked)
-            put("clockDomain", "elapsed_realtime")
-            put("timestampNs", SystemClock.elapsedRealtimeNanos())
-            put("captureRequestTUs", requestTUs)
-            put("confidence", if (focalMm != null && phys != null) "medium" else "unknown")
-        }
+        return result
     }
 
     @Command
@@ -276,7 +265,9 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                 "spatialTracking",
                 capability(
                     flags["arcore"] == true,
-                    "当前无法使用 ARCore，仍可使用视觉引导和自动拍摄"
+                    profile.optString("arcoreReason").ifBlank {
+                        "当前无法使用 ARCore，仍可使用视觉引导和自动拍摄"
+                    }
                 )
             )
             put(
@@ -319,6 +310,65 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun setScreenOrientation(invoke: Invoke) {
+        host.runOnUiThread {
+            val mode = invoke.getArgs().optString("mode", "unspecified")
+            host.requestedOrientation = when (mode) {
+                "landscape" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                "portrait" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun placeLinkAnchor(invoke: Invoke) {
+        host.runOnUiThread {
+            val ar = arView ?: return@runOnUiThread invoke.reject("仅在 AR 空间模式下支持放置空间锚点")
+            val label = invoke.getArgs().optString("label", "连接点")
+            ar.requestLinkAnchor(label) { error ->
+                if (error == null) invoke.resolve() else invoke.reject(error)
+            }
+        }
+    }
+
+    @Command
+    fun setGhostOverlay(invoke: Invoke) {
+        host.runOnUiThread {
+            val target = ghostView
+            val args = invoke.getArgs()
+            val visible = args.optBoolean("visible", false)
+            if (target == null || !visible) {
+                target?.visibility = android.view.View.GONE
+                target?.setImageBitmap(null)
+                return@runOnUiThread invoke.resolve()
+            }
+            val rawPath = args.optString("path", "")
+            val alpha = args.optDouble("alpha", 0.35).toFloat().coerceIn(0.1f, 0.85f)
+            if (rawPath.isBlank()) {
+                target.visibility = android.view.View.GONE
+                return@runOnUiThread invoke.resolve()
+            }
+            try {
+                val file = File(rawPath).canonicalFile
+                val allowedRoot = File(host.applicationInfo.dataDir, "capture/cache/thumbs").canonicalFile
+                if (!file.path.startsWith(allowedRoot.path + File.separator) || !file.isFile) {
+                    return@runOnUiThread invoke.reject("无效的残影缓存路径")
+                }
+                val bmp = android.graphics.BitmapFactory.decodeFile(file.absolutePath)
+                    ?: return@runOnUiThread invoke.reject("无法解码残影缩略图")
+                target.setImageBitmap(bmp)
+                target.alpha = alpha
+                target.visibility = android.view.View.VISIBLE
+                invoke.resolve()
+            } catch (error: Exception) {
+                invoke.reject("设置残影失败: " + error.message)
+            }
+        }
+    }
+
+    @Command
     fun openAppSettings(invoke: Invoke) {
         try {
             val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
@@ -350,8 +400,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
 
     private fun releaseCamera() {
         generation++
-        takingPhoto = false
-        shutter = null
+        keyframes.setCollecting(false, reset = true)
         boundCamera = null
         arView?.let {
             val parent = it.parent as? ViewGroup
@@ -367,8 +416,14 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         previewExecutor?.shutdown()
         previewExecutor = null
         previewSample = null
-        guide?.let { (it.parent as? ViewGroup)?.removeView(it) }
-        guide = null
+        ghostView?.let {
+            it.setImageBitmap(null)
+            (it.parent as? ViewGroup)?.removeView(it)
+        }
+        ghostView = null
+        previewLayer?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        previewLayer = null
+        web?.setBackgroundColor(Color.BLACK)
         scanOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
         scanOverlay = null
         scanExecutor?.shutdownNow()
@@ -393,7 +448,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
-    // Match the React viewfinder's viewport fractions, leaving the WebView controls accessible.
+    // The camera is underneath the transparent scanner page; the WebView owns all controls.
     @Command
     fun startPreview(invoke: Invoke) {
         host.runOnUiThread {
@@ -418,21 +473,31 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                 activeAr.markers.layoutParams = FrameLayout.LayoutParams(bounds)
                 return@runOnUiThread invoke.resolve(previewStatus("ar", true))
             }
-            if (view != null && shutter != null) {
+            if (view != null && boundCamera != null) {
                 view?.layoutParams = bounds
-                guide?.layoutParams = FrameLayout.LayoutParams(bounds)
+                ghostView?.layoutParams = FrameLayout.LayoutParams(bounds)
                 return@runOnUiThread invoke.resolve(previewStatus("visual", previewSample != null))
             }
 
             releaseCamera()
             val token = generation
+            val layer = FrameLayout(host).also {
+                parent.addView(it, 0, FrameLayout.LayoutParams(-1, -1))
+                previewLayer = it
+                browser.setBackgroundColor(Color.TRANSPARENT)
+            }
             if (!visualOnly) {
-                val ar = runCatching { ArCaptureView.open(host, args.optString("sceneKind")) }.getOrNull()
-                if (ar != null) {
-                    arView = ar
-                    parent.addView(ar, bounds)
-                    parent.addView(ar.markers, FrameLayout.LayoutParams(bounds))
-                    return@runOnUiThread invoke.resolve(previewStatus("ar", true))
+                val supported = runCatching {
+                    ArCoreApk.getInstance().checkAvailability(host) == ArCoreApk.Availability.SUPPORTED_INSTALLED
+                }.getOrDefault(false)
+                if (supported) {
+                    val ar = runCatching { ArCaptureView.open(host, args.optString("sceneKind"), keyframes) }.getOrNull()
+                    if (ar != null) {
+                        arView = ar
+                        layer.addView(ar, bounds)
+                        layer.addView(ar.markers, FrameLayout.LayoutParams(bounds))
+                        return@runOnUiThread invoke.resolve(previewStatus("ar", true))
+                    }
                 }
             }
             val future = ProcessCameraProvider.getInstance(host)
@@ -449,33 +514,40 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                     }
                     val finder = PreviewView(host).apply {
                         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                        scaleType = PreviewView.ScaleType.FIT_CENTER
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
                     }
                     view = finder
-                    parent.addView(finder, bounds)
-                    guide = AngleGuide(host).also { parent.addView(it, FrameLayout.LayoutParams(bounds)) }
+                    layer.addView(finder, bounds)
+                    ghostView = android.widget.ImageView(host).apply {
+                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                        alpha = 0.35f
+                        visibility = android.view.View.GONE
+                        isClickable = false
+                        isFocusable = false
+                    }.also { layer.addView(it, FrameLayout.LayoutParams(bounds)) }
                     val preview = Preview.Builder().build()
                     preview.setSurfaceProvider(finder.surfaceProvider)
-                    val capture = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                        .setJpegQuality(95)
-                        .build()
                     val analysis = ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .setTargetRotation(browser.display?.rotation ?: 0)
                         .setResolutionSelector(ResolutionSelector.Builder()
                             .setResolutionStrategy(ResolutionStrategy(
-                                Size(320, 240), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                Size(1920, 1440), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                             )).build())
                         .build()
                     val executor = Executors.newSingleThreadExecutor()
                     val sample = AtomicReference<JSObject?>(null)
                     previewExecutor = executor
                     previewSample = sample
+                    val calibration = AtomicReference<FloatArray?>(null)
                     var lastSampleUs = 0L
                     analysis.setAnalyzer(executor) { image ->
                         try {
                             val nowUs = SystemClock.elapsedRealtimeNanos() / 1000
+                            keyframes.offer(image.imageInfo.timestamp, image.width, image.height,
+                                image.imageInfo.rotationDegrees, image.planes.map {
+                                    KeyframeSelector.Plane(it.buffer, it.rowStride, it.pixelStride)
+                                }) { keyframeCalibration(image, calibration.get()) }
                             if (nowUs - lastSampleUs >= 200_000) {
                                 lastSampleUs = nowUs
                                 val plane = image.planes[0]
@@ -486,21 +558,12 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                             image.close()
                         }
                     }
-                    val cam = try {
-                        cameras.bindToLifecycle(host as LifecycleOwner, selector, preview, capture, analysis)
-                    } catch (_: IllegalArgumentException) {
-                        // Some devices cannot stream all three use cases at once.
-                        analysis.clearAnalyzer()
-                        executor.shutdown()
-                        previewExecutor = null
-                        previewSample = null
-                        cameras.unbindAll()
-                        cameras.bindToLifecycle(host as LifecycleOwner, selector, preview, capture)
-                    }
-                    view?.display?.let { capture.targetRotation = it.rotation }
-                    boundCamera = cam
-                    shutter = capture
-                    invoke.resolve(previewStatus("visual", previewSample != null))
+                    boundCamera = cameras.bindToLifecycle(host as LifecycleOwner, selector, preview, analysis)
+                    calibration.set(boundCamera?.let {
+                        Camera2CameraInfo.from(it.cameraInfo)
+                            .getCameraCharacteristic(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+                    })
+                    invoke.resolve(previewStatus("visual", true))
                 } catch (error: Exception) {
                     releaseCamera()
                     invoke.reject("启动相机失败: " + error.message)
@@ -519,7 +582,11 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         host.runOnUiThread {
             val ar = arView
             if (ar?.failure != null) return@runOnUiThread invoke.reject("AR_PREVIEW_UNAVAILABLE")
-            val sample = if (takingPhoto) null else ar?.takeSample() ?: previewSample?.getAndSet(null)
+            val sample = if (ar != null) {
+                ar.takeSample()
+            } else {
+                previewSample?.getAndSet(null)
+            }
             invoke.resolve(sample ?: JSObject())
         }
     }
@@ -527,7 +594,9 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun commitArCapture(invoke: Invoke) {
         host.runOnUiThread {
-            arView?.commit(invoke.getArgs().getString("fileName"))
+            val args = invoke.getArgs()
+            val translation = args.getJSONArray("translationM")
+            arView?.commit(FloatArray(3) { translation.getDouble(it).toFloat() }, args.getInt("trackingSegment"))
             invoke.resolve()
         }
     }
@@ -555,61 +624,44 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
-    fun capturePhoto(invoke: Invoke) {
+    fun setKeyframeCollection(invoke: Invoke) {
         host.runOnUiThread {
-            if (takingPhoto) return@runOnUiThread invoke.reject("上一张照片正在保存")
+            keyframes.setCollecting(invoke.getArgs().getBoolean("enabled"))
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun takeKeyframe(invoke: Invoke) {
+        host.runOnUiThread {
             if (!permitted()) {
                 releaseCamera()
-                return@runOnUiThread invoke.reject("PERMISSION_REVOKED: 相机权限已被撤回，已停止取景")
+                return@runOnUiThread invoke.reject("PERMISSION_REVOKED: 相机权限已撤回")
             }
             if (usableStorageBytes() < 64L * 1024 * 1024) {
                 releaseCamera()
-                return@runOnUiThread invoke.reject("NO_SPACE: 剩余存储空间不足 64 MB，已停止取景以保护已有照片")
+                return@runOnUiThread invoke.reject("NO_SPACE: 剩余存储空间不足")
             }
-            try {
-                val token = generation
-                val targetFile = cacheFile(invoke, ".jpg")
-                val ar = arView
-                if (ar != null) {
-                    takingPhoto = true
-                    ar.capture(targetFile) { result ->
-                        if (token == generation) takingPhoto = false
-                        result.fold(invoke::resolve) { invoke.reject(it.message) }
+            val candidate = if (encodingKeyframe) null else keyframes.take()
+            if (candidate == null) return@runOnUiThread invoke.resolve()
+            val target = cacheFile(invoke, ".jpg")
+            val token = generation
+            encodingKeyframe = true
+
+            thread(name = "CaptureKeyframe") {
+                val encoded = runCatching { candidate.writeJpeg(target) }
+                host.runOnUiThread completed@ {
+                    encodingKeyframe = false
+                    if (token != generation || encoded.isFailure) {
+                        target.delete()
+                        invoke.reject(encoded.exceptionOrNull()?.message ?: "CAMERA_INTERRUPTED: 取景已中断")
+                        return@completed
                     }
-                    return@runOnUiThread
+                    invoke.resolve(JSObject().apply {
+                        put("tUs", candidate.geometry.getLong("timestampNs") / 1000)
+                        put("geometry", candidate.geometry)
+                    })
                 }
-                val camera = shutter ?: return@runOnUiThread invoke.reject("请重新打开取景")
-                val output = ImageCapture.OutputFileOptions.Builder(targetFile).build()
-                view?.display?.let { camera.targetRotation = it.rotation }
-                val rotationDeg = (view?.display?.rotation ?: 0) * 90
-                val timestamp = SystemClock.elapsedRealtimeNanos() / 1000
-                takingPhoto = true
-                val direction = guide?.direction()
-                camera.takePicture(output, main, object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                        if (token != generation) {
-                            targetFile.delete()
-                            invoke.reject("CAMERA_INTERRUPTED: 拍摄过程被中断，未计入完成数")
-                            return
-                        }
-                        takingPhoto = false
-                        previewSample?.set(null)
-                        guide?.markShot(direction)
-                        val meta = currentCameraMeta(rotationDeg, timestamp)
-                        invoke.resolve(JSObject().apply {
-                            put("tUs", timestamp)
-                            put("metadata", meta)
-                        })
-                    }
-                    override fun onError(error: ImageCaptureException) {
-                        targetFile.delete()
-                        if (token == generation) takingPhoto = false
-                        invoke.reject("拍照失败: " + error.message)
-                    }
-                })
-            } catch (error: Exception) {
-                takingPhoto = false
-                invoke.reject(error.message)
             }
         }
     }

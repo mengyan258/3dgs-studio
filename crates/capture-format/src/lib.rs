@@ -24,7 +24,7 @@ mod write;
 pub use error::Error;
 pub use jpeg::{extract_focal_length_px, strip_trailing_after_primary_eoi, ImageInfo};
 pub use limits::{LimitKind, Limits};
-pub use manifest::{Frame, Manifest, Session, SCHEMA_VERSION};
+pub use manifest::{ArCorePose, Frame, FrameGeometry, Manifest, Session, SCHEMA_VERSION};
 pub use read::{
     read_directory, read_package, read_package_observed, Extractor, FileInfo, FileKind, NoObserve,
     Package, ReadObserver, Stats, CHECKSUMS_PATH, MANIFEST_PATH, SUPPORTED_FEATURES,

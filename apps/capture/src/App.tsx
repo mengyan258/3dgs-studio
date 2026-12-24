@@ -26,7 +26,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { ScanCamera, scenes } from "./components/ScanCamera";
+import { ScanCamera, scenes, type ScanPhase } from "./components/ScanCamera";
 import { ScenePreview } from "./components/ScenePreview";
 import { createCaptureBridge } from "./platform/captureBridge";
 import { RoutePlannerPanel, SCENE_OPTIONS } from "./components/RoutePlannerPanel";
@@ -221,25 +221,38 @@ export const App: React.FC = () => {
   const [cameraScene, setCameraScene] = useState<SceneKind>("object");
   const [previewMode, setPreviewMode] = useState<"ar" | "visual">("visual");
   const [supportsAuto, setSupportsAuto] = useState(false);
-  const [autoSavedCount, setAutoSavedCount] = useState(0);
   const [settingsFrom, setSettingsFrom] = useState<Screen>("home");
   const [arEnabled, setArEnabled] = useState(() => localStorage.getItem("capture_ar") === "1");
   const [visualOnly, setVisualOnly] = useState(true);
+  const [ghostEnabled, setGhostEnabled] = useState(false);
+  const [ghostSource, setGhostSource] = useState<"last" | "link">("last");
+  const [pinnedLinkRef, setPinnedLinkRef] = useState<{ sessionId: string; frameId: string; label: string } | null>(null);
+  const [linkAnchorCount, setLinkAnchorCount] = useState(0);
   const [liveGuidance, setLiveGuidance] = useState<LiveGuidance | null>(null);
   const [segmentStartCount, setSegmentStartCount] = useState(0);
   const [reviewChecklist, setReviewChecklist] = useState<LeaveAreaChecklist | null>(null);
   const [reviewQuality, setReviewQuality] = useState<SessionQualitySummary | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
   const capturePending = useRef(false);
-  const autoShutter = useRef<() => void>(() => {});
+  const keyframeJob = useRef<Promise<void> | null>(null);
+  const scanPhaseRef = useRef<ScanPhase>("ready");
+  const [scanPhase, setScanPhase] = useState<ScanPhase>("ready");
+  const collectKeyframe = useRef<() => Promise<void>>(async () => {});
+  const collectionControl = useRef(Promise.resolve());
   const [aeLocked, setAeLocked] = useState(false);
   const [awbLocked, setAwbLocked] = useState(false);
-  const [autoCaptureEnabled, setAutoCaptureEnabled] = useState(false);
   const [noticeKind, setNoticeKind] = useState<"info" | "warn" | "error">("info");
   const [busy, setBusy] = useState(false);
+  const [shutterBusy, setShutterBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const finder = useRef<HTMLDivElement>(null);
   const backBlocked = busy || exporting || lanSending;
+
+  const changeScanPhase = (phase: ScanPhase) => {
+    scanPhaseRef.current = phase;
+    setScanPhase(phase);
+    setLiveGuidance(null);
+  };
 
   const goBack = () => {
     if (backBlocked || capturePending.current) return;
@@ -250,9 +263,7 @@ export const App: React.FC = () => {
 
     setEditingName(null);
     if (screen === "camera") {
-      // Guidance may still be waiting on a native frame until preview cleanup runs.
-      setAutoCaptureEnabled(false);
-      autoShutter.current = () => {};
+      changeScanPhase("ready");
       setNotice(null);
     }
     switch (screen) {
@@ -283,6 +294,12 @@ export const App: React.FC = () => {
     window.addEventListener("capture:back", onAndroidBack);
     return () => window.removeEventListener("capture:back", onAndroidBack);
   });
+
+  useLayoutEffect(() => {
+    if (screen !== "camera") return;
+    document.documentElement.classList.add("capture-preview");
+    return () => document.documentElement.classList.remove("capture-preview");
+  }, [screen]);
 
   const showNotice = (msg: string | null, kind: "info" | "warn" | "error" = "info") => {
     setNotice(msg);
@@ -349,6 +366,30 @@ export const App: React.FC = () => {
       void bridge.stopPreview().catch((err) => setNotice(String(err)));
     };
   }, [bridge, screen, cameraScene, visualOnly]);
+
+  // Lock space capture sessions to landscape; restore default orientation when leaving.
+  useEffect(() => {
+    if (!bridge.setScreenOrientation) return;
+    if (screen === "camera" && cameraScene !== "object") {
+      void bridge.setScreenOrientation("landscape").catch(() => {});
+    } else {
+      void bridge.setScreenOrientation("unspecified").catch(() => {});
+    }
+    return () => {
+      if (screen === "camera" && cameraScene !== "object") {
+        void bridge.setScreenOrientation?.("unspecified").catch(() => {});
+      }
+    };
+  }, [bridge, screen, cameraScene]);
+
+  // Never leave AR mode enabled on devices that do not support ARCore.
+  useEffect(() => {
+    if (caps && !caps.spatialTracking.available && arEnabled) {
+      localStorage.setItem("capture_ar", "0");
+      setArEnabled(false);
+      setVisualOnly(true);
+    }
+  }, [caps, arEnabled]);
 
   useEffect(() => {
     if (!bridge.isTauriBackend) {
@@ -458,6 +499,44 @@ export const App: React.FC = () => {
     };
   }, [bridge]);
 
+  // Subscribe to background frame verification events from Rust.
+  useEffect(() => {
+    if (!bridge.onFrameStatus) return;
+    let dispose: (() => void) | undefined;
+    let stopped = false;
+    void bridge.onFrameStatus((ev) => {
+      if (stopped) return;
+      if (ev.error) showNotice(`照片校验失败：${ev.error}`, "warn");
+      const verified: CaptureFrameItem = { ...ev.frame, state: ev.state };
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (!p.sessions.some((s) => s.sessionId === ev.sessionId)) return p;
+          return {
+            ...p,
+            updatedAt: new Date().toISOString(),
+            sessions: p.sessions.map((s) => {
+              if (s.sessionId !== ev.sessionId) return s;
+              const exists = s.frames.some((f) => f.frameId === ev.frameId);
+              return {
+                ...s,
+                frames: exists
+                  ? s.frames.map((f) => f.frameId === ev.frameId ? verified : f)
+                  : [...s.frames, verified],
+              };
+            }),
+          };
+        })
+      );
+    }).then((fn) => {
+      if (stopped) fn();
+      else dispose = fn;
+    });
+    return () => {
+      stopped = true;
+      if (dispose) dispose();
+    };
+  }, [bridge]);
+
   // Preselect active or first project when entering LAN screen.
   useEffect(() => {
     if (screen !== "lan") return;
@@ -489,7 +568,34 @@ export const App: React.FC = () => {
 
   const defaultName = scenes[sceneKind].title + " · " + stamp(new Date().toISOString());
   const tabPage = screen === "home" || screen === "library" || screen === "lan";
-  const lastShot = activeSession?.frames.at(-1);
+  const lastShot = activeSession?.frames.filter((f) => f.state === "committed").at(-1);
+  const committedShotCount = activeSession?.frames.filter((f) => f.state === "committed").length ?? 0;
+  const pendingShotCount = activeSession?.frames.filter((f) => f.state === "pending").length ?? 0;
+
+  // Sync non-AR native ghost overlay image (above PreviewView in Android).
+  useEffect(() => {
+    if (!bridge.setGhostOverlay) return;
+    if (screen !== "camera" || !ready || previewMode === "ar" || !ghostEnabled) {
+      void bridge.setGhostOverlay({ visible: false }).catch(() => {});
+      return;
+    }
+    const target = ghostSource === "link" && pinnedLinkRef ? pinnedLinkRef : lastShot;
+    if (!target) {
+      void bridge.setGhostOverlay({ visible: false }).catch(() => {});
+      return;
+    }
+    void bridge
+      .setGhostOverlay({
+        visible: true,
+        sessionId: target.sessionId,
+        frameId: target.frameId,
+        alpha: 0.35,
+      })
+      .catch((err) => {
+        setGhostEnabled(false);
+        showNotice(String(err), "warn");
+      });
+  }, [bridge, screen, ready, previewMode, ghostEnabled, ghostSource, lastShot, pinnedLinkRef]);
   const createProjectAndStart = async () => {
     const label = newProjectName.trim() || defaultName;
     let project: CaptureProjectItem;
@@ -578,7 +684,6 @@ export const App: React.FC = () => {
     }
     const route = await bridge.getRoutePlan?.(project.projectId);
     const next = resumeStep ?? (await bridge.getNextViewpoint?.(project.projectId)) ?? null;
-    await bridge.resetGuidance?.();
     let session: CaptureSessionItem;
     if (bridge.createSession) {
       try {
@@ -601,6 +706,8 @@ export const App: React.FC = () => {
         frames: [],
       };
     }
+    await bridge.resetGuidance?.(session.sessionId);
+    changeScanPhase("ready");
     setProjects((prev) =>
       prev.map((p) =>
         p.projectId === project.projectId
@@ -613,10 +720,17 @@ export const App: React.FC = () => {
     setLiveGuidance(null);
     setCameraPlan(route ?? null);
     setCameraScene(route?.sceneKind ?? sceneKind);
-    setVisualOnly(!arEnabled || !updatedCaps.spatialTracking.available);
+    const allowAr = arEnabled && updatedCaps.spatialTracking.available;
+    if (arEnabled && !updatedCaps.spatialTracking.available) {
+      localStorage.setItem("capture_ar", "0");
+      setArEnabled(false);
+    }
+    setVisualOnly(!allowAr);
+    setGhostEnabled(false);
+    setGhostSource("last");
+    setPinnedLinkRef(null);
+    setLinkAnchorCount(0);
     setSegmentStartCount(0);
-    setAutoSavedCount(0);
-    setAutoCaptureEnabled(Boolean(bridge.pollGuidance));
     setSupportsAuto(false);
     setAeLocked(false);
     setAwbLocked(false);
@@ -624,10 +738,11 @@ export const App: React.FC = () => {
     setScreen("camera");
   };
 
-  const handleCaptureShot = async (automatic: boolean) => {
+  const handleCaptureShot = async () => {
     if (!activeProject || !activeSession) return;
-    const shot = await bridge.capturePhoto(activeSession.sessionId, activeProject.projectId);
-    if (automatic) setAutoSavedCount((count) => count + 1);
+    const shot = await bridge.takeKeyframe(activeSession.sessionId, activeProject.projectId);
+    if (!shot) return;
+    const frameState = shot.state ?? "committed";
     void bridge.getAvailableSpaceBytes().then(setFreeBytes).catch(() => setFreeBytes(null));
     setProjects((prev) =>
       prev.map((p) => {
@@ -635,50 +750,103 @@ export const App: React.FC = () => {
         return {
           ...p,
           updatedAt: new Date().toISOString(),
-          sessions: p.sessions.map((s) =>
-            s.sessionId !== activeSession.sessionId
-              ? s
-              : {
-                  ...s,
-                  frames: [
-                    ...s.frames,
-                    {
-                      frameId: shot.frameId,
-                      sessionId: s.sessionId,
-                      tUs: shot.tUs,
-                      width: shot.width,
-                      height: shot.height,
-                      byteLen: shot.byteLen,
-                      selected: true,
-                      blurHint: false,
-                      duplicateHint: false,
-                      state: "committed",
-                    },
-                  ],
-                }
-          ),
+          sessions: p.sessions.map((s) => {
+            if (s.sessionId !== activeSession.sessionId) return s;
+            // Background event may have already upgraded this frame to `committed`.
+            const existing = s.frames.find((f) => f.frameId === shot.frameId);
+            if (existing) return s;
+            return {
+              ...s,
+              frames: [
+                ...s.frames,
+                {
+                  frameId: shot.frameId,
+                  sessionId: s.sessionId,
+                  tUs: shot.tUs,
+                  width: shot.width,
+                  height: shot.height,
+                  byteLen: shot.byteLen,
+                  selected: true,
+                  blurHint: false,
+                  duplicateHint: false,
+                  state: frameState,
+                },
+              ],
+            };
+          }),
         };
       })
     );
   };
 
-  const takeShot = async (automatic = false) => {
-    if (capturePending.current || busy || !ready || isLowStorageBlocked || document.hidden) return;
+  const takeShot = async () => {
+    if (scanPhaseRef.current !== "scanning" || capturePending.current || busy || !ready || isLowStorageBlocked || document.hidden) return;
     capturePending.current = true;
+    const job = handleCaptureShot();
+    keyframeJob.current = job;
     try {
-      setNotice(null);
-      await runAction(() => handleCaptureShot(automatic));
+      await job;
+    } catch (error) {
+      const msg = String(error);
+      if (msg.includes("QUEUE_FULL")) {
+        showNotice("后台校验队列已满，请稍候片刻再拍。", "warn");
+      } else if (msg.includes("NO_SPACE")) {
+        showNotice("剩余存储空间不足，已停止操作以保护已保存照片。", "error");
+      } else if (msg.includes("PERMISSION_REVOKED")) {
+        showNotice("相机权限被撤回，请重新授权或打开系统设置。已保存照片不受影响。", "warn");
+      } else {
+        showNotice(msg, "error");
+      }
+      if (screen === "camera" && /NO_SPACE|PERMISSION_REVOKED|CAMERA_INTERRUPTED/.test(msg)) {
+        setScreen("project");
+      }
     } finally {
       capturePending.current = false;
+      if (keyframeJob.current === job) keyframeJob.current = null;
     }
   };
-  autoShutter.current = () => {
-    if (autoCaptureEnabled && screen === "camera") void takeShot(true);
+  collectKeyframe.current = takeShot;
+
+  const toggleScan = () => {
+    if (scanPhaseRef.current === "scanning") {
+      changeScanPhase("paused");
+      return;
+    }
+    setNotice(null);
+    changeScanPhase("scanning");
   };
 
   useEffect(() => {
+    if (screen !== "camera" || scanPhase !== "scanning" || !ready || isLowStorageBlocked) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const collect = async () => {
+      if (cancelled) return;
+      await collectKeyframe.current();
+      if (!cancelled) timer = window.setTimeout(collect, 220);
+    };
+    collectionControl.current = collectionControl.current
+      .then(async () => {
+        if (!cancelled) await bridge.setKeyframeCollection?.(true);
+      })
+      .then(() => { if (!cancelled) void collect(); })
+      .catch((error) => {
+        if (cancelled) return;
+        changeScanPhase("paused");
+        showNotice(`无法开始采集：${String(error)}`, "error");
+      });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      collectionControl.current = collectionControl.current
+        .then(() => bridge.setKeyframeCollection?.(false))
+        .catch(() => {});
+    };
+  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen]);
+
+  useEffect(() => {
     const poll = bridge.pollGuidance;
-    if (screen !== "camera" || !ready || busy || !poll || !supportsAuto) return;
+    if (screen !== "camera" || scanPhase !== "scanning" || !ready || !poll || !supportsAuto) return;
     let cancelled = false;
     let timer: number | undefined;
     let elapsed: number | undefined;
@@ -690,12 +858,10 @@ export const App: React.FC = () => {
       try {
         const advice = await poll({ lowStorage: isLowStorageBlocked, analysisElapsedMs: elapsed });
         elapsed = performance.now() - start;
-        if (cancelled) return;
+        if (cancelled || scanPhaseRef.current !== "scanning") return;
         if (advice) {
           errors = 0;
           setLiveGuidance(advice);
-          if (advice.autoDegraded) setAutoCaptureEnabled(false);
-          else if (advice.autoTriggerShutter) autoShutter.current();
           fps = advice.recommendedFps;
         }
       } catch (error) {
@@ -709,8 +875,7 @@ export const App: React.FC = () => {
         }
         if (++errors >= 3) {
           setSupportsAuto(false);
-          setAutoCaptureEnabled(false);
-          showNotice("实时分析中断，请使用手动快门", "warn");
+          showNotice("画面引导暂时不可用，仍在采集视角", "warn");
           return;
         }
         fps = 1;
@@ -722,13 +887,13 @@ export const App: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [bridge, busy, isLowStorageBlocked, ready, screen, supportsAuto]);
+  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen, supportsAuto]);
 
   const markRouteSegment = async () => {
     if (!activeProject || !activeSession || !nextViewpoint?.stepId || !bridge.updateRouteStep) return;
-    if (activeSession.frames.length <= segmentStartCount) return;
+    if (committedShotCount <= segmentStartCount) return;
     setCameraPlan(await bridge.updateRouteStep(activeProject.projectId, nextViewpoint.stepId, "captured_pending_verify", lastShot?.frameId));
-    setSegmentStartCount(activeSession.frames.length);
+    setSegmentStartCount(committedShotCount);
     setNextViewpoint((await bridge.getNextViewpoint?.(activeProject.projectId)) ?? null);
     if (screen === "review") {
       setReviewChecklist((await bridge.getLeaveAreaChecklist?.(activeProject.projectId)) ?? null);
@@ -736,24 +901,30 @@ export const App: React.FC = () => {
   };
 
   const finishCapture = async () => {
-    if (!activeProject || !activeSession || capturePending.current) return;
+    if (!activeProject || !activeSession || shutterBusy) return;
+    setShutterBusy(true);
+    changeScanPhase("ready");
     setNotice(null);
-    setScreen("review");
     setReviewChecklist(null);
     setReviewQuality(null);
     setReviewLoading(true);
     try {
-      // Run the quality check first so the checklist can include newly flagged photos.
-      if (activeSession.frames.length > 0) {
-        const quality = await bridge.analyzeSessionQuality?.(activeSession.sessionId);
-        setReviewQuality(quality ?? null);
-        if (quality && bridge.listProjects) setProjects(await bridge.listProjects());
+      await keyframeJob.current?.catch(() => {});
+      // Ensure any queued background verification finishes before quality checks & review.
+      if (bridge.flushPendingFrames) {
+        await bridge.flushPendingFrames();
       }
+      setScreen("review");
+      // Run the quality check first so the checklist can include newly flagged photos.
+      const quality = await bridge.analyzeSessionQuality?.(activeSession.sessionId);
+      setReviewQuality(quality ?? null);
+      if (quality && bridge.listProjects) setProjects(await bridge.listProjects());
       setReviewChecklist((await bridge.getLeaveAreaChecklist?.(activeProject.projectId)) ?? null);
     } catch (err) {
       showNotice(`检查未完成：${String(err)}`, "warn");
     } finally {
       setReviewLoading(false);
+      setShutterBusy(false);
     }
   };
 
@@ -1224,7 +1395,7 @@ export const App: React.FC = () => {
           </label>
           <button className="cap-primary scan-start" disabled={busy || !caps || isLowStorageBlocked}
             onClick={() => void runAction(createProjectAndStart)}>
-            <ScanLine size={22}/> {busy ? "准备中…" : "开始扫描"}
+            <ScanLine size={22}/> {busy ? "准备中…" : "打开取景"}
           </button>
         </div>}
 
@@ -1465,19 +1636,43 @@ export const App: React.FC = () => {
         {screen === "camera" && activeProject && activeSession && (
           <ScanCamera scene={cameraScene} finder={finder} simulator={!!caps?.isSimulator}
             ar={previewMode === "ar"} ready={ready} busy={busy}
+            shutterBusy={shutterBusy} pendingCount={pendingShotCount}
             storageBlocked={isLowStorageBlocked} storageLow={isLowStorageWarn}
-            notice={notice} advice={liveGuidance} count={activeSession.frames.length}
-            plan={cameraPlan} step={nextViewpoint} canAdvance={activeSession.frames.length > segmentStartCount}
-            auto={autoCaptureEnabled && supportsAuto} locked={aeLocked && awbLocked}
-            thumbnail={lastShot && bridge.thumbnail &&
-              <Thumbnail load={bridge.thumbnail} sessionId={lastShot.sessionId} frameId={lastShot.frameId}/>}
+            notice={notice} advice={liveGuidance} count={committedShotCount}
+            plan={cameraPlan} step={nextViewpoint} canAdvance={committedShotCount > segmentStartCount}
+            phase={scanPhase} locked={aeLocked && awbLocked}
+            ghostEnabled={ghostEnabled}
+            ghostSource={ghostSource}
+            hasPinnedLink={Boolean(pinnedLinkRef)}
+            linkAnchorCount={linkAnchorCount}
+            onToggleGhost={previewMode !== "ar" && bridge.setGhostOverlay ? () => {
+              setGhostEnabled((v) => !v);
+            } : undefined}
+            onToggleGhostSource={previewMode !== "ar" && bridge.setGhostOverlay && pinnedLinkRef ? () => {
+              setGhostSource((s) => (s === "link" ? "last" : "link"));
+              setGhostEnabled(true);
+            } : undefined}
+            onMarkLink={previewMode === "ar" && cameraScene !== "object" && bridge.placeLinkAnchor ? () => {
+              const nextIdx = linkAnchorCount + 1;
+              void bridge.placeLinkAnchor!(`连接${nextIdx}`).then(() => {
+                setLinkAnchorCount(nextIdx);
+                showNotice(`已放置 AR 锚点「连接${nextIdx}」`);
+              }).catch((err) => showNotice(String(err), "warn"));
+            } : previewMode !== "ar" ? () => {
+              if (!lastShot) return;
+              setPinnedLinkRef({
+                sessionId: lastShot.sessionId,
+                frameId: lastShot.frameId,
+                label: `连接点 #${committedShotCount}`,
+              });
+              setGhostSource("link");
+              setGhostEnabled(true);
+              showNotice(`已将当前照片标记为连接点参考图`);
+            } : undefined}
             onBack={goBack}
             onAdvance={() => void runAction(markRouteSegment)}
-            onFinish={() => void finishCapture()} onShoot={() => void takeShot()}
-            onToggleAuto={bridge.setAutoCapture && supportsAuto ? () => void runAction(async () => {
-              setAutoCaptureEnabled(await bridge.setAutoCapture!(!autoCaptureEnabled));
-              setNotice(null);
-            }) : undefined}
+            onFinish={() => void finishCapture()}
+            onToggleScan={toggleScan}
             onToggleLock={bridge.setCaptureLocks && previewMode !== "ar" ? () => void runAction(async () => {
               const lock = !(aeLocked && awbLocked);
               const result = await bridge.setCaptureLocks!(lock, lock);
@@ -1490,7 +1685,7 @@ export const App: React.FC = () => {
           <div className="cap-stack review">
             <section className="review-summary">
               <div className="review-total"><b>{activeSession.frames.filter(f => f.state === "committed").length}</b> 张已保存</div>
-              <p className="cap-muted">{activeProject.name}{autoSavedCount > 0 && " · 自动拍摄 " + autoSavedCount + " 张"}</p>
+              <p className="cap-muted">{activeProject.name}</p>
               {bridge.thumbnail && activeSession.frames.length > 0 && <div className="review-strip">
                 {activeSession.frames.filter(f => f.state === "committed").slice(-6).map(f =>
                   <button key={f.frameId} aria-label="查看照片" onClick={() => {
@@ -1968,14 +2163,44 @@ export const App: React.FC = () => {
           <div className="cap-stack">
             <section className="cap-card">
               <h2>相机</h2>
-              {caps?.spatialTracking.available && <label className="cap-check-row">
-                <input type="checkbox" checked={arEnabled} onChange={e => {
-                  localStorage.setItem("capture_ar", e.target.checked ? "1" : "0");
-                  setArEnabled(e.target.checked);
-                }}/>
-                <span>使用 AR 空间引导<small className="cap-muted">需切换相机模式，照片分辨率可能变化</small></span>
-              </label>}
-              <p className="cap-muted">默认使用标准相机。支持实时分析时可自动拍摄，随时可按快门。</p>
+              <label className="cap-check-row" style={{ opacity: caps?.spatialTracking.available ? 1 : 0.6 }}>
+                <input
+                  type="checkbox"
+                  disabled={!caps?.spatialTracking.available}
+                  checked={arEnabled && Boolean(caps?.spatialTracking.available)}
+                  onChange={async (e) => {
+                    const want = e.target.checked;
+                    if (!want) {
+                      localStorage.setItem("capture_ar", "0");
+                      setArEnabled(false);
+                      return;
+                    }
+                    try {
+                      const fresh = await bridge.getCapabilities();
+                      setCaps(fresh);
+                      if (!fresh.spatialTracking.available) {
+                        localStorage.setItem("capture_ar", "0");
+                        setArEnabled(false);
+                        showNotice(fresh.spatialTracking.reason ?? "当前设备不支持 ARCore，无法开启。", "warn");
+                        return;
+                      }
+                      localStorage.setItem("capture_ar", "1");
+                      setArEnabled(true);
+                    } catch (err) {
+                      showNotice(`检测 ARCore 支持失败：${String(err)}`, "warn");
+                    }
+                  }}
+                />
+                <span>
+                  使用 AR 空间引导
+                  <small className="cap-muted" style={{ display: "block" }}>
+                    {caps?.spatialTracking.available
+                      ? "支持空间轨迹、连接点锚点与闭合提示；需切换相机模式，照片分辨率可能变化"
+                      : (caps?.spatialTracking.reason ?? "正在检测 ARCore 支持状态…")}
+                  </small>
+                </span>
+              </label>
+              <p className="cap-muted">默认使用标准相机。空间场景（室内 / 建筑 / 路线）拍摄时自动切换为横屏。</p>
               <details><summary>设备详情</summary>
               {caps ? (
                 <ul className="cap-cap-list">
