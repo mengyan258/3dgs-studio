@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use brush_async::Actor;
+use burn::tensor::StreamId;
 use brush_process::message::{ProcessMessage, TrainMessage};
 use brush_process::{DataSource, ProcessDevice, RunningProcess, burn_init_setup, create_process_with_device};
 use tokio::sync::{Notify, mpsc};
@@ -66,6 +67,8 @@ pub type EventSink = Arc<dyn Fn(EngineEvent) + Send + Sync>;
 
 struct EngineInner {
     actor: Actor,
+    // The device is process-wide, but failed runs must not reuse a dirty stream.
+    stream: Mutex<StreamId>,
     active: Mutex<Option<ActiveSession>>,
     device: Mutex<Option<(ProcessDevice, NativeDeviceInfo)>>,
     sink: EventSink,
@@ -87,6 +90,7 @@ impl BrushEngine {
         Self {
             inner: Arc::new(EngineInner {
                 actor: Actor::new("brush-native-trainer"),
+                stream: Mutex::new(StreamId::allocate()),
                 active: Mutex::new(None),
                 device: Mutex::new(None),
                 sink,
@@ -441,7 +445,12 @@ async fn supervise_session(
     sid: &str,
     session: impl std::future::Future<Output = ()> + 'static,
 ) {
-    if let Err(error) = tokio::task::spawn_local(session).await {
+    let stream = *inner.stream.lock().unwrap();
+    // A scoped stream override is thread-local. Restore it around every poll
+    // rather than holding it across an await on the shared local executor.
+    let mut session = Box::pin(session);
+    let pinned = std::future::poll_fn(move |cx| stream.executes(|| session.as_mut().poll(cx)));
+    if let Err(error) = tokio::task::spawn_local(pinned).await {
         let message = if error.is_panic() {
             let payload = error.into_panic();
             payload.downcast_ref::<String>().cloned()
@@ -452,13 +461,9 @@ async fn supervise_session(
         };
         // A worker may still be encoding the last good model. Do not touch failed GPU tensors.
         finish_checkpoint(inner, sid, true).await;
-        finish_with_error(inner, sid, "training_panic", format!("原生训练任务异常退出: {message}"));
-        // All session tensors have unwound. Return unused cached pages so a
-        // subsequent checkpoint restart does not inherit this run's memory peak.
-        let device = inner.device.lock().unwrap().as_ref().map(|(device, _)| device.clone());
-        if let Some(device) = device {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.memory_cleanup()));
-        }
+        stream.executes(|| {
+            finish_with_error(inner, sid, "training_panic", format!("原生训练任务异常退出: {message}"));
+        });
     }
 }
 
@@ -679,6 +684,9 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
 
         match item {
             Ok(msg) => {
+                let eval_progress = matches!(
+                    &msg, ProcessMessage::TrainMessage(TrainMessage::EvalProgress { .. })
+                );
                 if let ProcessMessage::TrainMessage(TrainMessage::TrainConfig { config }) = &msg {
                     checkpoint_total = (config.train_config.lod_levels == 0)
                         .then_some(config.train_config.total_train_iters);
@@ -706,6 +714,11 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                     break;
                 }
                 finish_checkpoint(&inner, &sid, false).await;
+                // Evaluation views all share one completed model. Don't read it
+                // back for preview on every view while reporting progress.
+                if eval_progress {
+                    continue;
+                }
                 if let Some(step) = save_step
                     && step == process.splat_view.completed_step()
                     && let Some(splats) = process.splat_view.latest()
@@ -722,7 +735,10 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
                             inner.active.lock().unwrap().as_mut().unwrap().pending_checkpoint =
                                 Some((step, path, job));
                         }
-                        Err(err) => emit_log(&inner, &sid, "stderr", &format!("第 {step} 步自动保存失败: {err}")),
+                        Err(err) => {
+                            record_gpu_failure(&inner, &sid, "checkpoint", &err.to_string());
+                            emit_log(&inner, &sid, "stderr", &format!("第 {step} 步自动保存失败: {err}"));
+                        }
                     }
                 } else {
                     update_preview_if_due(&inner, &sid, &process, &mut preview_cache, false).await;
@@ -816,7 +832,6 @@ async fn run_session_on_actor(inner: Arc<EngineInner>, req: TrainRequest) {
     if let Some(err_msg) = stream_err {
         drop(process);
         preview_cache.clear();
-        device.memory_cleanup();
         finish_with_error(&inner, &sid, "train", err_msg);
         return;
     }
@@ -1299,6 +1314,7 @@ fn handle_process_message_with_telemetry(
     telemetry: &mut TelemetryTracker,
     session_start: Instant,
 ) -> bool {
+    let previous_samples = telemetry.stage_samples.len();
     match &msg {
         ProcessMessage::SplatsUpdated { num_splats, .. } => {
             telemetry.current_splat_count = *num_splats;
@@ -1352,6 +1368,29 @@ fn handle_process_message_with_telemetry(
             telemetry.eval_ssim = Some(*avg_ssim);
         }
         _ => {}
+    }
+    if let Some(sample) = telemetry.stage_samples.get(previous_samples) {
+        let step = match &msg {
+            ProcessMessage::TrainMessage(TrainMessage::TrainStep { iter, .. }
+                | TrainMessage::RefineStep { iter, .. }) => *iter,
+            _ => inner.active.lock().unwrap().as_ref().map_or(0, |a| a.resume_step),
+        };
+        let line = format!(
+            "[brush-native GPU @ {step}] stage={} splats={} in_use={} reserved={} peak_in_use={} peak_reserved={}",
+            sample.stage, sample.splat_count, mib(sample.cubecl_in_use_bytes),
+            mib(sample.cubecl_reserved_bytes), mib(telemetry.cubecl_peak_in_use_bytes),
+            mib(telemetry.cubecl_peak_reserved_bytes),
+        );
+        if let Some(active) = inner.active.lock().unwrap().as_mut()
+            && active.snapshot.session_id == sid
+        {
+            active.last_memory_sample = Some(line.clone());
+            let metrics = &mut active.snapshot.metrics;
+            metrics.gpu_in_use_bytes = sample.cubecl_in_use_bytes;
+            metrics.gpu_reserved_bytes = sample.cubecl_reserved_bytes;
+            metrics.gpu_peak_in_use_bytes = telemetry.cubecl_peak_in_use_bytes;
+        }
+        emit_log(inner, sid, "system", &line);
     }
     handle_process_message(inner, sid, msg)
 }
@@ -1430,6 +1469,7 @@ fn handle_process_message(inner: &Arc<EngineInner>, sid: &str, msg: ProcessMessa
         }
         ProcessMessage::Warning { error } => {
             let text = format!("{error:#}");
+            record_gpu_failure(inner, sid, "process", &text);
             let seq = next_seq(inner, sid);
             if let Some(event_seq) = seq {
                 (inner.sink)(EngineEvent::Warning {
@@ -1570,10 +1610,46 @@ fn handle_process_message(inner: &Arc<EngineInner>, sid: &str, msg: ProcessMessa
                 });
                 false
             }
+            TrainMessage::EvalProgress { iter, view, total } => {
+                let state = {
+                    let mut guard = inner.active.lock().unwrap();
+                    let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) else {
+                        return false;
+                    };
+                    if active.pause_requested || active.cancel_requested {
+                        return false;
+                    }
+                    let now = Instant::now();
+                    if view != 1 && view != total && active.last_progress_emit
+                        .is_some_and(|prev| now.duration_since(prev) < PROGRESS_EMIT_INTERVAL)
+                    {
+                        return false;
+                    }
+                    // The step is complete before evaluation. Publish a transient
+                    // label and force the next step to restore the training UI,
+                    // including when evaluation ends with a recoverable warning.
+                    active.last_progress_emit = (view != total).then_some(now);
+                    active.next_seq_string();
+                    let mut state = active.snapshot.clone();
+                    state.phase_label = format!("正在评估 {view}/{total}");
+                    state.metrics.iter = iter;
+                    state.metrics.percent = (100.0 * f64::from(iter)
+                        / f64::from(state.metrics.total_iters.max(1))).min(100.0);
+                    state.metrics.elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+                    state
+                };
+                (inner.sink)(EngineEvent::Progress { state });
+                false
+            }
             TrainMessage::EvalResult {
                 iter,
                 avg_psnr,
                 avg_ssim,
+                cache_hits,
+                views,
+                prepare_time,
+                metrics_time,
+                total_time,
             } => {
                 let seq = {
                     let mut guard = inner.active.lock().unwrap();
@@ -1599,7 +1675,8 @@ fn handle_process_message(inner: &Arc<EngineInner>, sid: &str, msg: ProcessMessa
                     sid,
                     "stdout",
                     &format!(
-                        "[brush-native Eval @ {iter}] PSNR={avg_psnr:.2} dB, SSIM={avg_ssim:.3}"
+                        "[brush-native Eval @ {iter}] PSNR={avg_psnr:.2} dB, SSIM={avg_ssim:.3}, cache={cache_hits}/{views}, prepare={}ms, metrics={}ms, total={}ms",
+                        prepare_time.as_millis(), metrics_time.as_millis(), total_time.as_millis()
                     ),
                 );
                 false
@@ -1660,7 +1737,7 @@ async fn update_preview_if_due(
         )
     };
 
-    let (splats, cfg, next_seq, iter, scene_scale, up_axis) = params;
+    let (splats, cfg, preview_seq, iter, scene_scale, up_axis) = params;
     // Finish the bounded gather/readback before polling more training work. A
     // detached preview keeps the full SH/optimizer input buffers alive across
     // subsequent steps/refines, forcing extra full-model allocations (~540 MiB
@@ -1671,7 +1748,7 @@ async fn update_preview_if_due(
             preview_cache,
             &cfg,
             sid,
-            next_seq,
+            preview_seq,
             iter,
             scene_scale,
             up_axis,
@@ -1694,8 +1771,9 @@ async fn update_preview_if_due(
                     Ok(None) => {}
                     Err(err_msg) => {
                         active.preview.last_generated_at = Some(Instant::now());
-                        let seq = active.next_seq_string();
                         drop(guard);
+                        record_gpu_failure(inner, sid, "preview", &err_msg);
+                        let Some(seq) = next_seq(inner, sid) else { return };
                         (inner.sink)(EngineEvent::Warning {
                             session_id: sid.to_owned(),
                             event_seq: seq,
@@ -1765,7 +1843,80 @@ fn finish_cancelled(inner: &Arc<EngineInner>, sid: &str, msg: &str) {
     done.notify_waiters();
 }
 
+fn mib(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "n/a".into(), |n| format!("{:.1}MiB", n as f64 / 1048576.0))
+}
+
+// Only explicit allocation failures qualify for automatic OOM recovery.
+fn gpu_failure_stage(message: &str) -> Option<&'static str> {
+    let text = message.to_ascii_lowercase();
+    if ["out of device memory", "outofmemory", "gpu out of memory", "error_out_of_device_memory"]
+        .iter().any(|s| text.contains(s))
+    {
+        Some("gpu_memory")
+    } else if ["device lost", "device was lost", "devicelost", "device_lost", "device poisoned"]
+        .iter().any(|s| text.contains(s))
+    {
+        Some("gpu_device_lost")
+    } else if ["memory location was never initialized", "the bytes were never written",
+               "couldn't find resource for that handle", "failed to read counts"]
+        .iter().any(|s| text.contains(s))
+    {
+        Some("gpu_execution")
+    } else {
+        None
+    }
+}
+
+fn record_gpu_failure(inner: &Arc<EngineInner>, sid: &str, source: &str, error: &str) {
+    let Some(kind) = gpu_failure_stage(error) else { return };
+    let line = {
+        let mut guard = inner.active.lock().unwrap();
+        let Some(active) = guard.as_mut().filter(|a| a.snapshot.session_id == sid) else { return };
+        if active.first_gpu_failure.is_some() { return; }
+        let metrics = &active.snapshot.metrics;
+        let line = format!(
+            "[brush-native GPU first error] source={source} kind={kind} last_step={} splats={} preview={} {} error={error}",
+            metrics.iter.max(active.resume_step), metrics.splat_count, active.preview.config.enabled,
+            active.last_memory_sample.as_deref().unwrap_or("memory=n/a"),
+        );
+        active.first_gpu_failure = Some(line.clone());
+        line
+    };
+    emit_log(inner, sid, "stderr", &line);
+}
+
+// Run after the process and preview tensors are dropped, before releasing the
+// training slot. Never re-register the process-wide CubeCL device or reset a GPU
+// owned by another consumer. An already lost device may require an app restart.
+fn reset_training_stream(inner: &Arc<EngineInner>, sid: &str) -> bool {
+    let device = inner.device.lock().unwrap().as_ref().map(|(d, _)| d.clone());
+    let mut healthy = true;
+    if let Some(device) = device {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let sync = catch_unwind(AssertUnwindSafe(|| device.sync()));
+        let cleanup = catch_unwind(AssertUnwindSafe(|| device.memory_cleanup()));
+        healthy = matches!(sync, Ok(Ok(()))) && cleanup.is_ok();
+        if !healthy {
+            emit_log(inner, sid, "stderr", &format!(
+                "[brush-native GPU cleanup] sync={sync:?} cleanup_ok={}", cleanup.is_ok()
+            ));
+        }
+    }
+    let new_stream = StreamId::allocate();
+    let old = std::mem::replace(&mut *inner.stream.lock().unwrap(), new_stream);
+    emit_log(inner, sid, "system", &format!(
+        "[brush-native GPU reset] stream={} next_stream={} cleanup_ok={healthy}",
+        old.value, new_stream.value,
+    ));
+    healthy
+}
+
 fn finish_with_error(inner: &Arc<EngineInner>, sid: &str, stage: &str, err: String) {
+    let kind = gpu_failure_stage(&err);
+    record_gpu_failure(inner, sid, stage, &err);
+    let reset = kind.is_some() || matches!(stage, "training_panic" | "train");
+    let cleanup_ok = !reset || reset_training_stream(inner, sid);
     let (snap, done) = {
         let mut guard = inner.active.lock().unwrap();
         let Some(active) = guard.as_mut() else {
@@ -1776,21 +1927,23 @@ fn finish_with_error(inner: &Arc<EngineInner>, sid: &str, stage: &str, err: Stri
         }
         active.snapshot.status = EngineStatus::Failed;
         active.snapshot.phase_label = "训练失败".to_string();
-        let lower = err.to_ascii_lowercase();
-        let oom = lower.contains("out of device memory") || lower.contains("outofmemory");
-        active.snapshot.error_stage = Some(if oom { "gpu_memory" } else { stage }.to_string());
+        active.snapshot.error_stage = Some(kind.unwrap_or(stage).to_string());
         let saved = active.last_checkpoint.as_ref().map_or(active.resume_step, |(step, _)| *step);
         let recovery = if saved > 0 {
             format!("可在“选择版本继续训练”中从第 {saved} 步恢复。")
         } else {
             "本次训练尚无可恢复的检查点。".to_string()
         };
-        let reason = if oom {
-            "GPU 显存不足，训练已停止。请限制高斯点数、降低分辨率或关闭预览。"
-        } else {
-            ""
+        let reason = match kind {
+            Some("gpu_memory") => "GPU 显存不足，训练已停止。请限制高斯点数、降低分辨率或关闭预览。",
+            Some("gpu_execution") => "GPU 计算失败，详细信息已写入训练日志。可尝试降低分辨率或关闭预览。",
+            Some("gpu_device_lost") => "GPU 设备连接已丢失。",
+            _ => "",
         };
-        active.snapshot.message = format!("{reason}{recovery}\n{err}");
+        let restart = if !cleanup_ok || kind == Some("gpu_device_lost") {
+            "请先重启 Studio。"
+        } else { "" };
+        active.snapshot.message = format!("{reason}{restart}{recovery}\n{err}");
         active.preview.latest_frame = None;
         active.preview.config.enabled = false;
         active.sync_preview_fields_to_snapshot();
@@ -1837,6 +1990,113 @@ mod tests {
         assert_eq!(steps, [100, 1100, 2100]);
     }
 
+    #[test]
+    fn unwritten_buffers_are_not_proof_of_oom() {
+        let err = "Failed to read counts: The bytes were never written; Memory location was never initialized";
+        assert_eq!(gpu_failure_stage(err), Some("gpu_execution"));
+        assert_eq!(gpu_failure_stage(&format!("{err}: out of device memory")), Some("gpu_memory"));
+        assert_eq!(gpu_failure_stage(&format!("{err}: device lost")), Some("gpu_device_lost"));
+        assert_eq!(gpu_failure_stage("permission denied writing model"), None);
+    }
+
+    #[tokio::test]
+    async fn eval_batches_share_budget_but_never_training_pixels() {
+        use brush_dataset::{scene::{LoadImage, Scene, SceneView}, scene_loader::SceneLoader};
+        let dir = std::env::temp_dir().join(format!("brush_eval_cache_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (name, color) in [("train.png", 12), ("eval.png", 81), ("other.png", 150)] {
+            write_minimal_rgb_png(&dir.join(name), 16, 8, &[color; 16 * 8 * 3]);
+        }
+        let vfs = DataSource::Path(dir.to_string_lossy().into_owned()).into_vfs().await.unwrap();
+        let view = |name: &str| SceneView {
+            image: LoadImage::new(vfs.clone(), name.into(), None, 16, None, false),
+            camera: Default::default(),
+        };
+        let train = Scene::new(vec![view("train.png")]);
+        let eval = Scene::new(vec![view("eval.png"), view("other.png")]);
+        for budget in [0, 2 * 16 * 8 * 4] {
+            let mut config = TrainStreamConfig::default().load_config;
+            config.max_scene_batch_cache_size = budget;
+            let mut loader = SceneLoader::with_eval(&train, Some(eval.clone()), 42, &config);
+            let train_batch = loader.next_batch().await;
+            let (first, hit) = loader.eval_batch(0).await.unwrap();
+            assert!(!hit);
+            assert_eq!(first.img_size(), [8, 16]);
+            assert_ne!(train_batch.img_packed.as_bytes(), first.img_packed.as_bytes());
+            let (second, hit) = loader.eval_batch(0).await.unwrap();
+            assert_eq!(hit, budget != 0);
+            assert_eq!(first.img_packed.as_bytes(), second.img_packed.as_bytes());
+            if hit {
+                assert_eq!(first.img_packed.as_bytes().as_ptr(), second.img_packed.as_bytes().as_ptr());
+            }
+            for _ in 0..2 {
+                let (other, hit) = loader.eval_batch(1).await.unwrap();
+                assert!(!hit, "training + first validation image fill the budget");
+                assert_ne!(first.img_packed.as_bytes(), other.img_packed.as_bytes());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Compare the image and packed paths against a fixed exported model without
+    /// modifying its training run. Set BRUSH_EVAL_MODEL_DIR to a version directory.
+    #[tokio::test]
+    #[ignore = "Requires an exported Studio model, its frozen dataset and a GPU"]
+    async fn replay_eval_cache_on_exported_model() {
+        use brush_dataset::scene_loader::SceneLoader;
+        use brush_train::eval::{eval_batch, eval_stats};
+
+        let dir = PathBuf::from(std::env::var_os("BRUSH_EVAL_MODEL_DIR").unwrap());
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("train_config.json")).unwrap(),
+        ).unwrap();
+        let config: TrainStreamConfig =
+            serde_json::from_value(meta["resolvedBrushConfig"].clone()).unwrap();
+        let vfs = DataSource::Path(dir.join("input-dataset").to_string_lossy().into_owned())
+            .into_vfs().await.unwrap();
+        let dataset = brush_dataset::load_dataset(vfs, &config.load_config).await.unwrap().dataset;
+        let (engine, _) = BrushEngine::with_channel();
+        let (device, _) = ensure_actor_device(&engine.inner).await.unwrap();
+        let ply = std::fs::read(dir.join("point_cloud.ply")).unwrap();
+        let parsed = load_splat_from_ply(Cursor::new(ply), None).await.unwrap();
+        let mode = parsed.meta.render_mode.unwrap_or(SplatRenderMode::Default);
+        let splats = parsed.data.into_splats(&device, mode);
+        let loader = SceneLoader::with_eval(
+            &dataset.train, dataset.eval, config.process_config.seed, &config.load_config,
+        );
+        let views = &loader.eval_scene().expect("validation split required").views;
+        let mut reference = Vec::new();
+        for pass in ["uncached", "cold", "warm"] {
+            let start = Instant::now();
+            let mut hits = 0;
+            let mut scores = Vec::new();
+            for (i, view) in views.iter().enumerate() {
+                let sample = if pass == "uncached" {
+                    eval_stats(
+                        splats.clone(), &view.camera, view.image.load().await.unwrap(),
+                        view.image.alpha_mode(), &device,
+                    ).await.unwrap()
+                } else {
+                    let (batch, hit) = loader.eval_batch(i).await.unwrap();
+                    hits += usize::from(hit);
+                    eval_batch(splats.clone(), batch, &device).await.unwrap()
+                };
+                scores.push((
+                    sample.psnr.into_scalar_async::<f32>().await.unwrap(),
+                    sample.ssim.into_scalar_async::<f32>().await.unwrap(),
+                ));
+            }
+            eprintln!("{pass}: {:?}, hits={hits}/{}", start.elapsed(), views.len());
+            if pass == "uncached" {
+                reference = scores;
+            } else {
+                for ((psnr, ssim), &(p, s)) in scores.iter().zip(&reference) {
+                    assert!((psnr - p).abs() < 1e-3 && (ssim - s).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_training_panic_releases_session_and_reports_original_error() {
         let (engine, mut events) = BrushEngine::with_channel();
@@ -1861,6 +2121,7 @@ mod tests {
         assert!(!state.status.occupies_slot());
         assert!(state.message.contains("refine regression: original failure"));
         assert_eq!(state.error_stage.as_deref(), Some("training_panic"));
+        assert!(matches!(events.recv().await, Some(EngineEvent::Log { line, .. }) if line.contains("GPU reset")));
         assert!(matches!(events.recv().await, Some(EngineEvent::StateChanged { .. })));
         assert_eq!(engine.cancel("panic_regression", "stop").await.unwrap().status, EngineStatus::Failed);
 
@@ -2195,7 +2456,7 @@ mod tests {
             resume_config: None,
             start_iter: 0,
             eval_dataset_dir: None,
-            sample_memory_every: None,
+            sample_memory_every: Some(100),
             preserve_checkpoints: false,
             checkpoint_interval: None,
         };
@@ -2207,15 +2468,28 @@ mod tests {
         assert!(matches!(engine.start(req.clone()), Err(EngineError::SessionBusy)));
 
         let mut saw_progress = false;
+        let mut saw_memory = false;
+        let mut eval_steps = Vec::new();
+        let mut eval_logs = Vec::new();
         let mut resolved = None;
         let mut final_state: Option<EngineStateSnapshot> = None;
         while let Some(ev) = rx.recv().await {
             match ev {
                 EngineEvent::ConfigResolved { resolved_config, .. } => resolved = Some(resolved_config),
                 EngineEvent::Progress { state } => {
+                    if state.phase_label == "正在评估 1/1" {
+                        eval_steps.push(state.metrics.iter);
+                    }
                     if state.metrics.iter > 0 {
                         saw_progress = true;
                     }
+                }
+                EngineEvent::Log { line, .. } if line.starts_with("[brush-native Eval @") => {
+                    eval_logs.push(line);
+                }
+                EngineEvent::Log { line, .. } if line.starts_with("[brush-native GPU @ 100]") => {
+                    assert!(line.contains("peak_reserved=") && line.contains("in_use="));
+                    saw_memory = true;
                 }
                 EngineEvent::StateChanged { state } if state.status.is_terminal() => {
                     final_state = Some(state);
@@ -2233,12 +2507,54 @@ mod tests {
             final_state.message
         );
         assert!(saw_progress, "expected progress updates during 100 iters");
+        assert!(saw_memory);
+        assert_eq!(eval_steps, [50, 100, 105]);
+        assert_eq!(eval_logs.len(), 3);
+        assert!(eval_logs[0].contains("cache=0/1"));
+        assert!(eval_logs[1..].iter().all(|line| line.contains("cache=1/1")));
+        assert!(final_state.metrics.last_psnr.is_some_and(f32::is_finite));
+        assert!(final_state.metrics.last_ssim.is_some_and(f32::is_finite));
         assert!(out_ply.is_file(), "exported PLY missing");
         let autosave = std::fs::read(ckpt_dir.join("export_100.ply")).unwrap();
         let saved = load_splat_from_ply(Cursor::new(autosave), None).await.unwrap();
         assert!(saved.data.num_splats() > 0);
         assert_eq!(saved.data.sh_coeffs.as_ref().unwrap().len(), saved.data.num_splats() * 48);
         assert_eq!(std::fs::read_dir(&ckpt_dir).unwrap().count(), 1);
+
+        // Exercise real GPU cleanup and the new stream on the same device. The
+        // failure itself is injected, so no live adapter needs to be exhausted.
+        let previous_stream = *engine.inner.stream.lock().unwrap();
+        let mut interrupted = ActiveSession::new(&req, None);
+        interrupted.last_checkpoint = Some((100, ckpt_dir.join("export_100.ply")));
+        interrupted.last_memory_sample = Some("reserved=42MiB".into());
+        *engine.inner.active.lock().unwrap() = Some(interrupted);
+        let inner = engine.inner.clone();
+        engine.inner.actor.run(move || async move {
+            record_gpu_failure(&inner, "stage_b_001", "preview", "The bytes were never written");
+            supervise_session(&inner, "stage_b_001", async {
+                panic!("Failed to read counts: Memory location was never initialized");
+            }).await;
+        }).await;
+        assert_ne!(*engine.inner.stream.lock().unwrap(), previous_stream);
+        let mut failures = Vec::new();
+        let mut reset = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                EngineEvent::Log { line, .. } if line.contains("GPU first error") => failures.push(line),
+                EngineEvent::Log { line, .. } if line.contains("GPU reset") => {
+                    reset = line.contains("cleanup_ok=true");
+                }
+                EngineEvent::StateChanged { state } if state.status == EngineStatus::Failed => {
+                    assert!(reset, "stream cleanup must precede the terminal event");
+                    assert_eq!(state.error_stage.as_deref(), Some("gpu_execution"));
+                    assert!(state.message.contains("第 100 步恢复"));
+                }
+                _ => {}
+            }
+        }
+        assert!(reset);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("source=preview") && failures[0].contains("reserved=42MiB"));
 
         // Resume the rolling checkpoint, pause in memory, then cross a refinement.
         std::fs::copy(ckpt_dir.join("export_100.ply"), req.dataset_dir.join("init.ply")).unwrap();

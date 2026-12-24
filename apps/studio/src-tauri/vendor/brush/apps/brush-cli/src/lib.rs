@@ -258,10 +258,14 @@ pub async fn run_cli_ui(
                     stats_spinner.set_message(format!("Current splat count {cur_splat_count}"));
                     log::info!("Refine iter {iter}, {cur_splat_count} splats.");
                 }
+                TrainMessage::EvalProgress { iter, view, total } => {
+                    eval_spinner.set_message(format!("Eval iter {iter}: view {view}/{total}"));
+                }
                 TrainMessage::EvalResult {
                     iter,
                     avg_psnr,
                     avg_ssim,
+                    ..
                 } => {
                     log::info!("Eval iter {iter}: PSNR {avg_psnr}, ssim {avg_ssim}");
 

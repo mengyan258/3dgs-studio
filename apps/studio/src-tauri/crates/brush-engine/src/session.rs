@@ -170,6 +170,9 @@ pub struct ActiveSession {
     pub(crate) last_checkpoint: Option<(u32, PathBuf)>,
     pub preserve_checkpoints: bool,
     pub(crate) resume_step: u32,
+    // Keep these outside the training future so panic unwinding cannot erase them.
+    pub(crate) last_memory_sample: Option<String>,
+    pub(crate) first_gpu_failure: Option<String>,
     pub started_at: Instant,
     pub last_progress_emit: Option<Instant>,
     pub last_perf_sample_at: Option<Instant>,
@@ -214,6 +217,8 @@ impl ActiveSession {
             last_checkpoint: None,
             preserve_checkpoints: req.preserve_checkpoints,
             resume_step: req.start_iter,
+            last_memory_sample: None,
+            first_gpu_failure: None,
             started_at: Instant::now(),
             last_progress_emit: None,
             last_perf_sample_at: None,

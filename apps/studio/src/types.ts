@@ -733,6 +733,9 @@ export interface TrainingStateEvent {
   totalIters: number;
   percent: number;
   splatCount: number;
+  gpuInUseBytes: number | null;
+  gpuReservedBytes: number | null;
+  gpuPeakInUseBytes: number | null;
   shDegree: number;
   sceneScale: number | null;
   upAxis: [number, number, number] | null;

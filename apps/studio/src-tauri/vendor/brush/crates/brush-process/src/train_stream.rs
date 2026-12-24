@@ -5,12 +5,12 @@ use crate::{
     slot::SlotSender,
 };
 use anyhow::Context;
-use brush_dataset::{load_dataset, scene::Scene, scene_loader::SceneLoader};
+use brush_dataset::{load_dataset, scene_loader::SceneLoader};
 use brush_render::gaussian_splats::{SplatRenderMode, Splats};
 use brush_rerun::visualize_tools::VisualizeTools;
 use brush_train::{
     RandomSplatsConfig, create_random_splats,
-    eval::eval_stats,
+    eval::{eval_batch, eval_stats},
     lod::{compute_pup_scores, decimate_to_count},
     msg::RefineStats,
     to_init_splats,
@@ -160,11 +160,10 @@ pub(crate) async fn train_stream(
     // Start with memory cleared out.
     device.memory_cleanup();
 
-    let mut eval_scene = dataset.eval;
-
     let mut train_duration = Duration::from_secs(0);
-    let mut dataloader = SceneLoader::new(
+    let mut dataloader = SceneLoader::with_eval(
         &dataset.train,
+        dataset.eval,
         process_config.seed,
         &train_stream_config.load_config,
     );
@@ -365,7 +364,6 @@ pub(crate) async fn train_stream(
         // revisit this.
         if current_lod == 0
             && (iter % process_config.eval_every == 0 || iter == training_steps)
-            && let Some(eval_scene) = eval_scene.as_mut()
         {
             let save_path = train_stream_config
                 .process_config
@@ -378,9 +376,9 @@ pub(crate) async fn train_stream(
                 &visualize,
                 splats.clone(),
                 iter,
-                eval_scene,
+                &dataloader,
                 save_path,
-                train_stream_config.rerun_config.rerun_max_img_size,
+                &train_stream_config.rerun_config,
             )
             .await
             .with_context(|| format!("Failed evaluation at iteration {iter}"));
@@ -575,36 +573,62 @@ async fn run_eval(
     visualize: &VisualizeTools,
     splats: Splats,
     iter: u32,
-    eval_scene: &Scene,
+    loader: &SceneLoader,
     save_path: Option<PathBuf>,
-    rerun_max_img_size: u32,
+    rerun: &brush_rerun::RerunConfig,
 ) -> Result<(), anyhow::Error> {
+    let Some(eval_scene) = loader.eval_scene() else {
+        return Ok(());
+    };
     if eval_scene.views.is_empty() {
         return Ok(());
     }
 
     let mut psnr = 0.0;
     let mut ssim = 0.0;
-    let mut count = 0;
+    let views = eval_scene.views.len();
+    let mut cache_hits = 0;
+    let start = Instant::now();
+    let mut prepare_time = Duration::ZERO;
+    let mut metrics_time = Duration::ZERO;
     log::info!("Running evaluation for iteration {iter}");
 
     for (i, view) in eval_scene.views.iter().enumerate() {
+        emitter
+            .emit(ProcessMessage::TrainMessage(TrainMessage::EvalProgress {
+                iter,
+                view: i + 1,
+                total: views,
+            }))
+            .await;
         brush_async::yield_now().await;
 
-        let eval_img = view.image.load().await?;
-        let sample = eval_stats(
-            splats.clone(),
-            &view.camera,
-            eval_img,
-            view.image.alpha_mode(),
-            device,
-        )
-        .await
+        let prepare = Instant::now();
+        let metrics;
+        let sample = if cfg!(feature = "rerun") && rerun.rerun_enabled {
+            // Rerun logs the original, unpremultiplied reference image.
+            let img = view.image.load().await?;
+            prepare_time += prepare.elapsed();
+            metrics = Instant::now();
+            eval_stats(
+                splats.clone(),
+                &view.camera,
+                img,
+                view.image.alpha_mode(),
+                device,
+            )
+            .await
+        } else {
+            let (batch, hit) = loader.eval_batch(i).await?;
+            cache_hits += usize::from(hit);
+            prepare_time += prepare.elapsed();
+            metrics = Instant::now();
+            eval_batch(splats.clone(), batch, device).await
+        }
         .context("Failed to run eval for sample.")?;
-
-        count += 1;
         psnr += sample.psnr.clone().into_scalar_async::<f32>().await?;
         ssim += sample.ssim.clone().into_scalar_async::<f32>().await?;
+        metrics_time += metrics.elapsed();
 
         #[cfg(not(target_family = "wasm"))]
         if let Some(path) = &save_path {
@@ -624,17 +648,22 @@ async fn run_eval(
         let _ = save_path;
 
         visualize
-            .log_eval_sample(iter, i as u32, sample, rerun_max_img_size)
+            .log_eval_sample(iter, i as u32, sample, rerun.rerun_max_img_size)
             .await?;
     }
-    psnr /= count as f32;
-    ssim /= count as f32;
+    psnr /= views as f32;
+    ssim /= views as f32;
     visualize.log_eval_stats(iter, psnr, ssim)?;
     emitter
         .emit(ProcessMessage::TrainMessage(TrainMessage::EvalResult {
             iter,
             avg_psnr: psnr,
             avg_ssim: ssim,
+            cache_hits,
+            views,
+            prepare_time,
+            metrics_time,
+            total_time: start.elapsed(),
         }))
         .await;
 

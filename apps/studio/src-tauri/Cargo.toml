@@ -100,3 +100,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
+
+# Keep JPEG decode, Lanczos resize and pixel packing fast in Studio dev builds.
+[profile.dev.package.jpeg-decoder]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.brush-dataset]
+opt-level = 3

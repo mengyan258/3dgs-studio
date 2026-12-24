@@ -28,12 +28,23 @@ pub enum TrainMessage {
         cur_splat_count: u32,
         iter: u32,
     },
+    /// One-based view index, emitted before loading the reference image.
+    EvalProgress {
+        iter: u32,
+        view: usize,
+        total: usize,
+    },
     /// Eval was run successfully with these results.
     #[allow(unused)]
     EvalResult {
         iter: u32,
         avg_psnr: f32,
         avg_ssim: f32,
+        cache_hits: usize,
+        views: usize,
+        prepare_time: web_time::Duration,
+        metrics_time: web_time::Duration,
+        total_time: web_time::Duration,
     },
     DoneTraining,
 }

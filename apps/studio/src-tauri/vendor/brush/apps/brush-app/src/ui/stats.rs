@@ -134,10 +134,12 @@ impl AppPane for StatsPanel {
                             .map_or(0, |eval| eval.views.len() as u32),
                     );
                 }
+                TrainMessage::EvalProgress { .. } => {}
                 TrainMessage::EvalResult {
                     iter: _,
                     avg_psnr,
                     avg_ssim,
+                    ..
                 } => {
                     self.last_eval = Some(format!("{avg_psnr:.2} PSNR, {avg_ssim:.3} SSIM"));
                 }

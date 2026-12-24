@@ -396,8 +396,8 @@ mod visualize_tools_impl {
                 let mut logged = self.gt_logged.lock().expect("gt_logged poisoned");
                 logged.insert(index)
             };
-            if first_gt {
-                let gt_rgb = eval.gt_img.into_rgb8();
+            if let Some(gt) = eval.gt_img.filter(|_| first_gt) {
+                let gt_rgb = gt.into_rgb8();
                 let gt_img = resize_to_max(gt_rgb, max_img_size);
                 let gw = gt_img.width();
                 let gh = gt_img.height();

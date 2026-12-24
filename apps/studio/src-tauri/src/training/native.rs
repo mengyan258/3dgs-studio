@@ -325,7 +325,8 @@ impl NativeTrainingCoordinator {
             resume_config,
             start_iter,
             eval_dataset_dir: None,
-            sample_memory_every: None,
+            // Sample the allocator without reading model tensors back to the CPU.
+            sample_memory_every: Some(100),
             preserve_checkpoints: false,
             checkpoint_interval: None,
         };
@@ -1237,6 +1238,9 @@ fn map_snapshot_to_dto(
         total_iters: snap.metrics.total_iters,
         percent: snap.metrics.percent,
         splat_count: snap.metrics.splat_count,
+        gpu_in_use_bytes: snap.metrics.gpu_in_use_bytes,
+        gpu_reserved_bytes: snap.metrics.gpu_reserved_bytes,
+        gpu_peak_in_use_bytes: snap.metrics.gpu_peak_in_use_bytes,
         sh_degree: snap.metrics.sh_degree,
         scene_scale: snap.metrics.scene_scale,
         up_axis: snap.metrics.up_axis,

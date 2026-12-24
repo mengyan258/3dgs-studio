@@ -27,6 +27,9 @@ export interface LiveBrushState {
   versionId: string | null;
   versionName: string | null;
   splatCount: number;
+  gpuInUseBytes: number | null;
+  gpuReservedBytes: number | null;
+  gpuPeakInUseBytes: number | null;
   shDegree: number;
   sceneScale: number | null;
   upAxis: [number, number, number] | null;
@@ -96,6 +99,9 @@ export const IDLE_BRUSH_STATE: LiveBrushState = {
   versionId: null,
   versionName: null,
   splatCount: 0,
+  gpuInUseBytes: null,
+  gpuReservedBytes: null,
+  gpuPeakInUseBytes: null,
   shDegree: 3,
   sceneScale: null,
   upAxis: null,
@@ -224,6 +230,9 @@ class NativeTrainerController {
       versionId: ev.versionId,
       versionName: ev.versionName,
       splatCount: ev.splatCount,
+      gpuInUseBytes: ev.gpuInUseBytes ?? null,
+      gpuReservedBytes: ev.gpuReservedBytes ?? null,
+      gpuPeakInUseBytes: ev.gpuPeakInUseBytes ?? null,
       shDegree: ev.shDegree,
       sceneScale: ev.sceneScale,
       upAxis: ev.upAxis,

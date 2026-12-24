@@ -74,6 +74,10 @@ pub struct ErrorGraph {
 #[derive(Debug)]
 struct Failure {
     error: ServerError,
+    // Studio diagnostics: keep the failing operation separate from downstream
+    // skips. Never retain a buffer handle or allocate strings on successful work.
+    origin: Option<Box<str>>,
+    first_skip: Option<Box<str>>,
     /// How many slices carry this id. The node lives while this is non-zero.
     tagged: u32,
     /// What this failure stopped, newest last, capped to the most recent —
@@ -130,12 +134,23 @@ impl ErrorGraph {
             id,
             Failure {
                 error,
+                origin: None,
+                first_skip: None,
                 tagged: 0,
                 skipped: Vec::new(),
                 skipped_total: 0,
             },
         );
         id
+    }
+
+    pub(crate) fn record_origin(&mut self, failure: FailureId, kernel: &KernelId, stream: u64) {
+        if let Some(node) = self.nodes.get_mut(&failure) {
+            node.origin.get_or_insert_with(|| {
+                alloc::format!("failed kernel `{}` on stream {stream}", kernel.short_name())
+                    .into_boxed_str()
+            });
+        }
     }
 
     /// Record a launch `failure` stopped — see [`Skipped`]. Keeps the newest
@@ -146,7 +161,14 @@ impl ErrorGraph {
         };
         node.skipped_total += 1;
         if node.skipped.len() == Self::MAX_SKIPPED {
-            node.skipped.remove(0);
+            let oldest = node.skipped.remove(0);
+            node.first_skip.get_or_insert_with(|| {
+                alloc::format!(
+                    "first skipped kernel `{}` needed {:?}",
+                    oldest.kernel.short_name(),
+                    oldest.needed,
+                ).into_boxed_str()
+            });
         }
         node.skipped.push(record);
     }
@@ -158,6 +180,12 @@ impl ErrorGraph {
         let node = self.nodes.get(&failure)?;
 
         let mut chain = Vec::new();
+        if let Some(origin) = &node.origin {
+            chain.push(alloc::string::String::from(origin.as_ref()));
+        }
+        if let Some(first) = &node.first_skip {
+            chain.push(alloc::string::String::from(first.as_ref()));
+        }
         let mut target = memory;
         let mut upper = node.skipped.len();
         while let Some(found) = node.skipped[..upper]
@@ -495,16 +523,20 @@ mod tests {
         let failure = graph.insert(error("root"));
         graph.tag(failure);
 
+        graph.record_origin(failure, &KernelId::new::<Matmul>(), 42);
         for i in 0..(ErrorGraph::MAX_SKIPPED + 4) {
             graph.skipped(
                 failure,
-                skip(KernelId::new::<Fill>(), memory_id(i), &[memory_id(i + 1)]),
+                skip(if i == 0 { KernelId::new::<Gelu>() } else { KernelId::new::<Fill>() },
+                    memory_id(i), &[memory_id(i + 1)]),
             );
         }
 
         let newest = memory_id(ErrorGraph::MAX_SKIPPED + 4);
         let report = graph.report(failure, newest).unwrap();
         let text = alloc::format!("{report}");
+        assert!(text.contains("failed kernel `Matmul` on stream 42"), "{text}");
+        assert!(text.contains("first skipped kernel `Gelu`"), "{text}");
         assert!(
             text.contains("Fill"),
             "the newest buffer still has an entry to walk from: {text}"

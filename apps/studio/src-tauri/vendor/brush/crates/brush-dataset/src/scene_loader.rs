@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     config::LoadDatasetConfig,
-    scene::{Scene, SceneBatch, view_to_packed_data_with_weight_sum},
+    scene::{Scene, SceneBatch, SceneView, view_to_packed_data_with_weight_sum},
 };
 
 /// Shared cache of GPU-ready scene batches. Each slot holds at most one
@@ -44,7 +44,7 @@ impl BatchCache {
     /// Tracks exact bytes: rounding to whole MB let sub-MB images slip in
     /// for free and bypass the budget entirely.
     fn admits(&self, index: usize, batch: &SceneBatch) -> bool {
-        self.slots[index].is_none() && self.used_bytes + batch.packed_bytes() < self.budget_bytes
+        self.slots[index].is_none() && batch.packed_bytes() <= self.budget_bytes - self.used_bytes
     }
 
     fn insert(&mut self, index: usize, batch: Arc<SceneBatch>) {
@@ -58,6 +58,9 @@ impl BatchCache {
 
 pub struct SceneLoader {
     rx: mpsc::Receiver<SceneBatch>,
+    cache: Arc<Mutex<BatchCache>>,
+    eval: Option<Scene>,
+    eval_offset: usize,
     // Owns the loader actor threads. Dropping cancels them; their
     // senders then drop, the channel closes, and `next_batch` returns.
     _actors: Vec<Actor>,
@@ -65,6 +68,17 @@ pub struct SceneLoader {
 
 impl SceneLoader {
     pub fn new(scene: &Scene, seed: u64, config: &LoadDatasetConfig) -> Self {
+        Self::with_eval(scene, None, seed, config)
+    }
+
+    /// Give validation its own slots under the same host memory limit. Training
+    /// workers still draw exclusively from the training views.
+    pub fn with_eval(
+        scene: &Scene,
+        eval: Option<Scene>,
+        seed: u64,
+        config: &LoadDatasetConfig,
+    ) -> Self {
         // Prefetch buffer: at most 4 batches ahead of the trainer.
         // Two tasks per actor share this buffer so one task's I/O can
         // overlap with the other's decode + GPU upload.
@@ -82,7 +96,7 @@ impl SceneLoader {
 
         let views = scene.views.clone();
         let cache = Arc::new(Mutex::new(BatchCache::new(
-            views.len(),
+            views.len() + eval.as_ref().map_or(0, |s| s.views.len()),
             config.max_scene_batch_cache_size,
         )));
 
@@ -106,8 +120,24 @@ impl SceneLoader {
 
         Self {
             rx,
+            cache,
+            eval,
+            eval_offset: views.len(),
             _actors: actors,
         }
+    }
+
+    pub fn eval_scene(&self) -> Option<&Scene> {
+        self.eval.as_ref()
+    }
+
+    /// Load in validation order. A hit shares the packed pixels, not a GPU tensor.
+    pub async fn eval_batch(&self, index: usize) -> image::ImageResult<(SceneBatch, bool)> {
+        let view = self
+            .eval_scene()
+            .and_then(|scene| scene.views.get(index))
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        load_batch(view, &self.cache, self.eval_offset + index).await
     }
 
     pub async fn next_batch(&mut self) -> SceneBatch {
@@ -116,6 +146,33 @@ impl SceneLoader {
             .await
             .expect("Scene loader channel closed unexpectedly")
     }
+}
+
+async fn load_batch(
+    view: &SceneView,
+    cache: &Mutex<BatchCache>,
+    index: usize,
+) -> image::ImageResult<(SceneBatch, bool)> {
+    if let Some(cached) = cache.lock().await.get(index) {
+        return Ok((cached.as_ref().clone(), true));
+    }
+    let raw = view.image.load().await?;
+    let alpha_mode = view.image.alpha_mode();
+    let (img_packed, has_alpha, alpha_weight_sum) =
+        view_to_packed_data_with_weight_sum(raw, alpha_mode);
+    let mut batch = SceneBatch {
+        img_packed,
+        has_alpha,
+        alpha_mode,
+        alpha_weight_sum,
+        camera: view.camera,
+    };
+    let mut cache = cache.lock().await;
+    if cache.admits(index, &batch) {
+        batch.img_packed = share_packed(batch.img_packed);
+        cache.insert(index, Arc::new(batch.clone()));
+    }
+    Ok((batch, false))
 }
 
 async fn run_loader(
@@ -135,37 +192,9 @@ async fn run_loader(
         let index = shuffled.pop().expect("Need at least one view in dataset");
         let view = &views[index];
 
-        let cached = cache.lock().await.get(index);
-
-        let batch = if let Some(batch) = cached {
-            // The cached buffer is refcounted, so this is a pointer bump
-            // rather than a copy of the whole image.
-            batch.as_ref().clone()
-        } else {
-            let raw = view
-                .image
-                .load()
-                .await
-                .expect("Scene loader failed to load an image");
-            let (img_packed, has_alpha, alpha_weight_sum) =
-                view_to_packed_data_with_weight_sum(raw, view.image.alpha_mode());
-            let mut batch = SceneBatch {
-                img_packed,
-                has_alpha,
-                alpha_mode: view.image.alpha_mode(),
-                alpha_weight_sum,
-                camera: view.camera,
-            };
-
-            let mut cache = cache.lock().await;
-            if cache.admits(index, &batch) {
-                // Share the pixels before caching: this hand-off and every
-                // later hit then costs a refcount instead of a full copy.
-                batch.img_packed = share_packed(batch.img_packed);
-                cache.insert(index, Arc::new(batch.clone()));
-            }
-            batch
-        };
+        let (batch, _) = load_batch(view, &cache, index)
+            .await
+            .expect("Scene loader failed to load an image");
 
         if tx.send(batch).await.is_err() {
             break;

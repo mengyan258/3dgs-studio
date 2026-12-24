@@ -523,6 +523,19 @@ export const TrainLiveViewport: React.FC<TrainLiveViewportProps> = ({
             </strong>
           </div>
         </div>
+        {showLiveWebGpu && liveBrushState.gpuInUseBytes != null && (
+          <div
+            className="q-label"
+            style={{ marginTop: 8, fontVariantNumeric: "tabular-nums" }}
+            title="CubeCL 分配器采样，仅统计训练后端。预留包含已用，采样峰值可能低于瞬时峰值。"
+          >
+            训练显存 {(liveBrushState.gpuInUseBytes / 2 ** 30).toFixed(2)} GiB
+            {liveBrushState.gpuReservedBytes != null &&
+              ` · 预留 ${(liveBrushState.gpuReservedBytes / 2 ** 30).toFixed(2)} GiB`}
+            {liveBrushState.gpuPeakInUseBytes != null &&
+              ` · 已用峰值 ${(liveBrushState.gpuPeakInUseBytes / 2 ** 30).toFixed(2)} GiB`}
+          </div>
+        )}
       </div>
 
       {/* Top-Right Compact Controls */}

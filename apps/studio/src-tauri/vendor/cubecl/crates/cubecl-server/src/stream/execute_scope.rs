@@ -155,6 +155,7 @@ pub struct ExecuteScope<'a, S: WriteScoped> {
     server: &'a mut S,
     /// The stream this work is for, which is what a failure has to name.
     stream: StreamId,
+    kernel: Option<KernelId>,
     opened: Opened,
 }
 
@@ -168,6 +169,7 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
         Self {
             server,
             stream,
+            kernel: None,
             opened: Opened::Entered {
                 provisional,
                 written,
@@ -192,7 +194,9 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
         written: Vec<BufferBinding>,
     ) -> Self {
         let Some(found) = server.write_streams().read_failure(reads) else {
-            return Self::over(server, stream, written);
+            let mut scope = Self::over(server, stream, written);
+            scope.kernel = Some(kernel);
+            return scope;
         };
         server.on_failure(stream, &found.error);
         // A skip inside a recording window dooms it: the recording is missing
@@ -204,6 +208,7 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
         Self {
             server,
             stream,
+            kernel: None,
             opened: Opened::Skipped(found.error),
         }
     }
@@ -233,6 +238,10 @@ impl<'a, S: WriteScoped> ExecuteScope<'a, S> {
         };
 
         let result = body(self.server);
+        if let (Err(_), Some(id), Some(kernel)) = (&result, provisional, &self.kernel) {
+            let (_, failures) = self.server.write_streams().split();
+            failures.graph_mut().record_origin(id, kernel, self.stream.value);
+        }
         // The recording window hears the exit before the claim settles, from
         // the one place that always knows how the work ended. A clean exit
         // hands it the write set — what the graph will write is what a scope
