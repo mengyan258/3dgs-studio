@@ -63,6 +63,7 @@ fn keyframe_geometry_travels_with_the_exported_image() {
         &project.project_id, &session.session_id, &make_sharp_jpeg(10), 1_000_000,
     ).unwrap();
     let geometry = capture_format::FrameGeometry {
+        metadata: None,
         timestamp_ns: 1_000_000_000,
         width: 256,
         height: 256,
@@ -85,6 +86,69 @@ fn keyframe_geometry_travels_with_the_exported_image() {
     assert_eq!(frame.t_us, 0);
     assert_eq!(frame.geometry.as_ref(), Some(&geometry));
     assert_eq!(frame.focal_length_px, Some(221.0));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensor_keyframes_roundtrip_reselection_lan_and_photo_only() {
+    use capture_app_lib::{commands::CaptureBackend, lan::LanSenderJob};
+    let root = temp_dir("sensors");
+    let backend = CaptureBackend::open(root.join("data")).unwrap();
+    let store = backend.store();
+    let pid = store.create_project("传感器").unwrap().project_id;
+    let sid = store.create_session(&pid, None, "capture").unwrap().session_id;
+    backend.dispatch("capture_reset_guidance", serde_json::json!({"sessionId":sid})).unwrap();
+    let mut bytes = vec![0u8; 40];
+    bytes[0] = 5;
+    bytes[20] = 6;
+    bytes.extend([0xe8, 3, 0, 0, 255, 0]); // 1000 mm, invalid, confidence
+    let geometry: capture_format::FrameGeometry = serde_json::from_value(serde_json::json!({
+        "width":256, "height":256, "rotationDegrees":0, "timestampNs":10,
+        "metadata":{
+            "exposureNs":1000000, "iso":100, "cameraRealtime":true,
+            "route":{"scene":"indoor","stepId":"door"},
+            "samples":{"accelCount":1,"gyroCount":1,"imuTruncated":false,
+                "depth":{"width":2,"height":1,"timestampNs":9,"uv":[0,0,1,0,0,1,1,1]}}
+        }
+    })).unwrap();
+    let jpeg = root.join("camera.jpg");
+    let packet = root.join("camera.bin");
+    fs::write(&jpeg, make_sharp_jpeg(7)).unwrap();
+    fs::write(&packet, &bytes).unwrap();
+    let staged = backend.stage_photo_file(&pid, &sid, &jpeg, 100).unwrap();
+    store.record_staged_capture(&staged, &geometry, &packet).unwrap();
+    let (saved, _) = backend.commit_staged_photo(&staged).unwrap();
+    store.mark_link(&sid, &saved.frame_id).unwrap();
+    let ids = std::slice::from_ref(&sid);
+    let estimate = estimate_export(store, &pid, ids, &Limits::DEFAULT).unwrap();
+    assert_eq!((estimate.imu_frames, estimate.depth_frames), (1, 1));
+    let sender = LanSenderJob::default();
+    let lan = sender.prepare_package(store, &Limits::DEFAULT, &root, &pid, ids, |_| {}).unwrap();
+    let pkg = read_package(&mut File::open(lan.package_path).unwrap(), &Limits::DEFAULT).unwrap();
+    assert_eq!(pkg.stats.image_count, 1);
+    assert_eq!(pkg.stats.entry_count, 4);
+    let f = &pkg.session(&sid).unwrap().frames[0];
+    let m = f.geometry.as_ref().unwrap().metadata.as_ref().unwrap();
+    assert_eq!(m.iso, Some(100));
+    assert!(m.route.as_ref().unwrap().is_link);
+    assert!(m.quality.as_ref().unwrap().sharpness > 0.0);
+    assert_eq!(pkg.file(&f.sensor_path(&sid).unwrap()).unwrap().size, bytes.len() as u64);
+    let stripped = root.join("photos.gsCapture");
+    capture_app_lib::exporter::export_with_progress_and_delivery(
+        store, &pid, ids, &stripped, true, &Limits::DEFAULT, &|| false, &|_| {}, |_| Ok(()),
+    ).unwrap();
+    let photos = read_package(&mut File::open(stripped).unwrap(), &Limits::DEFAULT).unwrap();
+    assert_eq!(photos.stats.entry_count, 3);
+    assert!(photos.manifest.required_features.is_empty());
+    assert!(photos.manifest.sessions[0].frames[0].geometry.is_none());
+    assert_ne!(photos.manifest.sessions[0].session_id, sid);
+    let branch = store.branch_reselection_session(&pid, &sid, &[saved.frame_id]).unwrap();
+    let full = root.join("copy.gsCapture");
+    export_sessions_v1(store, &pid, &[branch.session_id], &full, &Limits::DEFAULT, &|| false).unwrap();
+    let copy = read_package(&mut File::open(full).unwrap(), &Limits::DEFAULT).unwrap();
+    assert_eq!(copy.stats.entry_count, 4);
+    let m = copy.manifest.sessions[0].frames[0].geometry.as_ref().unwrap().metadata.as_ref().unwrap();
+    assert_eq!(m.route.as_ref().unwrap().source_session_id.as_ref(), Some(&sid));
     let _ = fs::remove_dir_all(root);
 }
 

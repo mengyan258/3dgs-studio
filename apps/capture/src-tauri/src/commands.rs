@@ -314,9 +314,19 @@ impl CaptureBackend {
         let raw = gray_full.as_raw();
         let luma = resize_square_luma_bilinear(raw, w, x0, y0, side, 120);
         if let Ok(gf) = GrayFrame::new(120, 120, luma, t_us) {
-            if let Ok(mut g) = self.guidance.lock() {
-                if g.session_id.as_deref() == Some(session_id) {
-                    g.on_capture_committed(frame_id.to_string(), gf);
+            let quality = self.guidance.lock().ok().and_then(|mut g| {
+                if g.session_id.as_deref() != Some(session_id) { return None; }
+                let quality = g.keyframe_quality(&gf);
+                g.on_capture_committed(frame_id.to_string(), gf);
+                Some(quality)
+            });
+            if let Some(quality) = quality {
+                if let (Ok(conn), Ok(json)) = (self.store.conn(), serde_json::to_string(&quality)) {
+                    let _ = conn.execute(
+                        "UPDATE frame_geometry SET geometry_json=json_set(geometry_json, '$.metadata.quality', json(?3))
+                         WHERE session_id=?1 AND frame_id=?2",
+                        rusqlite::params![session_id, frame_id, json],
+                    );
                 }
             }
         }
@@ -525,6 +535,12 @@ impl CaptureBackend {
                     self.analyze_session_quality(&req.session_id)?,
                 ))
             }
+            "capture_mark_link" => {
+                let sid = payload["sessionId"].as_str().ok_or("缺少会话")?;
+                let fid = payload["frameId"].as_str().ok_or("缺少帧号")?;
+                self.store.mark_link(sid, fid)?;
+                Ok(Value::Null)
+            }
             "capture_estimate_export" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -544,12 +560,15 @@ impl CaptureBackend {
                     project_id: String,
                     session_ids: Vec<String>,
                     output_path: String,
+                    #[serde(default)]
+                    photos_only: bool,
                 }
                 let req: Req = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-                to_val(serde_json::to_value(self.export_sessions_v1(
-                    &req.project_id,
-                    &req.session_ids,
-                    &PathBuf::from(req.output_path),
+                self.reset_cancel_export();
+                to_val(serde_json::to_value(exporter::export_with_progress_and_delivery(
+                    &self.store, &req.project_id, &req.session_ids, Path::new(&req.output_path),
+                    req.photos_only, &self.limits, &|| self.cancel_export.load(Ordering::SeqCst),
+                    &|_| {}, |_| Ok(()),
                 )?))
             }
             "capture_cancel_export" => {

@@ -700,6 +700,60 @@ pub fn check_incremental_prior_compatibility(
     Ok(())
 }
 
+/// Add long-range matches to sequential reconstruction. ARCore world space is
+/// local to one tracking segment. Never replace COLMAP's geometric checks.
+pub fn capture_match_pairs(
+    manifest: &InputManifest,
+    priors: &HashMap<i64, CaptureFramePrior>,
+) -> Vec<String> {
+    type Entry<'a> = (&'a str, &'a capture_format::ArCorePose);
+    let mut groups: BTreeMap<_, Vec<Entry<'_>>> = BTreeMap::new();
+    let mut names = HashMap::new();
+    let mut links = Vec::new();
+    let mut pairs = std::collections::BTreeSet::new();
+    for image in &manifest.images {
+        let Some(p) = priors.get(&image.media_id) else { continue };
+        let Some(g) = p.geometry.as_ref().filter(|g| g.is_valid()) else { continue };
+        let name = image.dataset_file_name.as_str();
+        if name.contains(char::is_whitespace) || name.is_empty() || image.sha256 != p.sha256 {
+            continue;
+        }
+        let key = (p.project_id.as_str(), p.session_id.as_str());
+        names.insert((key, p.frame_id.as_str()), name);
+        if let Some(link) = g.metadata.as_ref().and_then(|m| m.route.as_ref())
+            .and_then(|r| r.link_frame_id.as_deref()) {
+            links.push((key, link, name));
+        }
+        if let Some(pose) = &g.arcore_pose {
+            groups.entry((key, pose.tracking_segment)).or_default().push((name, pose));
+        }
+    }
+    for (key, id, name) in links {
+        if let Some(&other) = names.get(&(key, id)) {
+            if other != name { pairs.insert((name.min(other), name.max(other))); }
+        }
+    }
+    // Compare camera optical axes, independent of device roll.
+    let axis = |[w,x,y,z]: [f64;4]| [2.0*(x*z+w*y), 2.0*(y*z-w*x), 1.0-2.0*(x*x+y*y)];
+    for group in groups.values() {
+        for (i, &(name, pose)) in group.iter().enumerate() {
+            let a = axis(pose.quaternion_wxyz);
+            let mut nearby = Vec::new();
+            for &(other, candidate) in &group[..i.saturating_sub(10)] {
+                let b = axis(candidate.quaternion_wxyz);
+                if (0..3).map(|k| a[k]*b[k]).sum::<f64>() < 0.7 { continue; }
+                let dist = (0..3).map(|k| (pose.translation_m[k] - candidate.translation_m[k]).powi(2)).sum::<f64>();
+                if (0.0004..=4.0).contains(&dist) { nearby.push((dist, other)); }
+            }
+            nearby.sort_unstable_by(|a,b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+            for (_, other) in nearby.into_iter().take(4) {
+                pairs.insert((name.min(other), name.max(other)));
+            }
+        }
+    }
+    pairs.into_iter().map(|(a,b)| format!("{a} {b}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,12 +791,37 @@ mod tests {
             session_id: session.to_string(),
             frame_id: frame.to_string(),
             focal_length_px: f,
+            geometry: None,
             ref_width: rw,
             ref_height: rh,
             sha256: format!("hash_{id}"),
             source: "capture_manifest_focal_length_px".to_string(),
             warning: None,
         }
+    }
+
+    #[test]
+    fn pose_pairs_do_not_cross_tracking_resets_or_sessions() {
+        let manifest = manifest_of((0..12).map(|id| img(id, &format!("{id}.jpg"), "a", 640, 480)).collect());
+        let mut priors = HashMap::new();
+        for id in 0..12 {
+            let mut p = prior(id, "s", &id.to_string(), None, 640, 480);
+            p.geometry = Some(serde_json::from_value(serde_json::json!({
+                "width": 640, "height": 480, "timestampNs": id+1, "rotationDegrees": 0,
+                "intrinsicsFxFyCxCy": [500,500,320,240],
+                "arcorePose": {"trackingSegment":1, "translationM":[id as f64 / 10.0,0,0],
+                    "quaternionWxyz":[1,0,0,0]}
+            })).unwrap());
+            priors.insert(id, p);
+        }
+        assert_eq!(capture_match_pairs(&manifest, &priors), vec!["a_0.jpg a_11.jpg"]);
+        let last = priors.get_mut(&11).unwrap();
+        last.geometry.as_mut().unwrap().arcore_pose.as_mut().unwrap().tracking_segment = 2;
+        assert!(capture_match_pairs(&manifest, &priors).is_empty());
+        let last = priors.get_mut(&11).unwrap();
+        last.geometry.as_mut().unwrap().arcore_pose.as_mut().unwrap().tracking_segment = 1;
+        last.session_id = "other".into();
+        assert!(capture_match_pairs(&manifest, &priors).is_empty());
     }
 
     fn manifest_of(images: Vec<InputManifestImage>) -> InputManifest {

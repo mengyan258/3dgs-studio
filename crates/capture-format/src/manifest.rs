@@ -80,6 +80,8 @@ pub struct FrameGeometry {
     pub intrinsics_fx_fy_cx_cy: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arcore_pose: Option<ArCorePose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<crate::CaptureMetadata>,
 }
 
 /// ARCore camera-to-world transform, right/up/back camera coordinates.
@@ -93,7 +95,9 @@ pub struct ArCorePose {
 
 impl FrameGeometry {
     pub fn is_valid(&self) -> bool {
-        self.timestamp_ns > 0 && self.width > 0 && self.height > 0
+        self.metadata.as_ref().is_none_or(crate::CaptureMetadata::is_valid)
+            && (self.arcore_pose.is_some() || self.metadata.as_ref().is_none_or(|m| m.link_index.is_none()))
+            && self.timestamp_ns > 0 && self.width > 0 && self.height > 0
             && matches!(self.rotation_degrees, 0 | 90 | 180 | 270)
             && self.intrinsics_fx_fy_cx_cy.is_none_or(|[fx, fy, cx, cy]| {
                 [fx, fy, cx, cy].iter().all(|value| value.is_finite())
@@ -184,6 +188,9 @@ impl Manifest {
                     }
                 }
                 previous_us = Some(frame.t_us);
+                if frame.samples().is_some() && !self.required_features.iter().any(|s| s == crate::SENSOR_FEATURE) {
+                    return Err(Error::Manifest("sensor payload missing required feature".into()));
+                }
                 if frame.geometry.as_ref().is_some_and(|geometry| !geometry.is_valid()) {
                     return Err(Error::Manifest(format!("invalid geometry for frame `{}/{}`", session.session_id, frame.frame_id)));
                 }
@@ -205,7 +212,7 @@ impl Manifest {
         2 + self
             .sessions
             .iter()
-            .map(|session| session.frames.len())
+            .map(|session| session.frames.len() + session.frames.iter().filter(|f| f.samples().is_some()).count())
             .sum::<usize>()
     }
 

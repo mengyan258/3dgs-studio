@@ -36,10 +36,13 @@ internal class ArCaptureView private constructor(
     private val session: Session,
     private val orbit: Boolean,
     private val keyframes: KeyframeSelector,
+    val depthEnabled: Boolean,
 ) : GLSurfaceView(host), GLSurfaceView.Renderer {
+    val cameraId: String = session.cameraConfig.cameraId
+
     companion object {
         private val trackingSegments = java.util.concurrent.atomic.AtomicInteger()
-        fun open(host: Activity, scene: String, keyframes: KeyframeSelector): ArCaptureView? {
+        fun open(host: Activity, scene: String, keyframes: KeyframeSelector, depth: Boolean): ArCaptureView? {
             val apk = ArCoreApk.getInstance()
             if (apk.checkAvailability(host) != ArCoreApk.Availability.SUPPORTED_INSTALLED) return null
             if (apk.requestInstall(host, false) != ArCoreApk.InstallStatus.INSTALLED) return null
@@ -53,12 +56,23 @@ internal class ArCaptureView private constructor(
                     return null
                 }
                 session.cameraConfig = camera
-                session.configure(Config(session).apply {
+                val useDepth = depth && session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)
+                val config = Config(session).apply {
+                    if (useDepth) depthMode = Config.DepthMode.RAW_DEPTH_ONLY
                     focusMode = Config.FocusMode.AUTO
                     planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                })
+                }
+                val depthEnabled = try {
+                    session.configure(config)
+                    useDepth
+                } catch (error: Exception) {
+                    if (!useDepth) throw error
+                    config.depthMode = Config.DepthMode.DISABLED
+                    session.configure(config)
+                    false
+                }
                 session.resume()
-                return ArCaptureView(host, session, scene == "object", keyframes)
+                return ArCaptureView(host, session, scene == "object", keyframes, depthEnabled)
             } catch (error: Exception) {
                 session.close()
                 throw error
@@ -67,7 +81,8 @@ internal class ArCaptureView private constructor(
     }
 
     private data class ProjectedMarker(val x: Float, val y: Float, val inView: Boolean)
-    private data class LinkAnchor(val anchor: Anchor, val label: String)
+    private data class LinkAnchor(val anchor: Anchor, val label: String, val index: Int)
+    private var nextLink = 0
     private data class LinkRequest(val label: String, val complete: (String?) -> Unit)
     private data class ProjectedLink(val marker: ProjectedMarker, val label: String)
     private data class Overlay(
@@ -352,10 +367,16 @@ internal class ArCaptureView private constructor(
             try {
                 frame.acquireCameraImage().use { image ->
                     val imageRotation = imageRotation(frame)
+                    val synced = frame.androidCameraTimestamp == image.timestamp
+                    val depth = if (depthEnabled && synced && tracking) {
+                        { DepthPacket.acquire(frame, image.width, image.height) }
+                    } else null
                     keyframes.offer(image.timestamp, image.width, image.height, imageRotation, image.planes.map {
                         KeyframeSelector.Plane(it.buffer, it.rowStride, it.pixelStride)
-                    }) {
+                    }, depth) {
                         val geometry = JSObject()
+                        val metadata = if (synced) arExposure(frame) else JSObject()
+                        geometry.put("metadata", metadata)
                         val intrinsics = camera.imageIntrinsics
                         val dimensions = intrinsics.imageDimensions
                         val focal = intrinsics.focalLength
@@ -366,7 +387,16 @@ internal class ArCaptureView private constructor(
                             principal[1] >= 0 && principal[1] < image.height
                         ) {
                             geometry.put("intrinsicsFxFyCxCy", org.json.JSONArray(focal.toList() + principal.toList()))
-                            if (tracking && frame.androidCameraTimestamp == image.timestamp) {
+                            if (tracking && synced) {
+                                synchronized(linkAnchors) {
+                                    linkAnchors.lastOrNull()?.takeIf { it.anchor.trackingState == TrackingState.TRACKING }?.let {
+                                        val xyz = it.anchor.pose.translation
+                                        if (xyz.all { v -> v.isFinite() }) {
+                                            metadata.putVector("linkTranslationM", xyz, 3)
+                                            metadata.put("linkIndex", it.index)
+                                        }
+                                    }
+                                }
                                 val q = camera.pose.rotationQuaternion
                                 geometry.put("arcorePose", JSObject().apply {
                                     put("trackingSegment", trackingSegment)
@@ -459,7 +489,7 @@ internal class ArCaptureView private constructor(
                     if (linkAnchors.size >= 12) {
                         runCatching { linkAnchors.removeAt(0).anchor.detach() }
                     }
-                    linkAnchors.add(LinkAnchor(placed, request.label))
+                    linkAnchors.add(LinkAnchor(placed, request.label, ++nextLink))
                 }
             }
             host.runOnUiThread {

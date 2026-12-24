@@ -440,6 +440,7 @@ impl ProcessManager {
             matcher_type: req.matcher_type,
             use_gpu_colmap: Some(req.use_gpu_colmap),
             use_capture_priors: Some(true),
+            use_capture_pairs: Some(false),
             use_ba: None,
             max_frames: None,
             seed: None,

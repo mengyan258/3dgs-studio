@@ -172,6 +172,7 @@ impl Drop for PendingFile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Photo {
+    route: Option<capture_format::RouteContext>,
     project_id: String,
     session_id: String,
 }
@@ -179,6 +180,8 @@ struct Photo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Export {
+    #[serde(default)]
+    photos_only: bool,
     project_id: String,
     session_ids: Vec<String>,
 }
@@ -332,6 +335,7 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
             let backend = &host.backend;
             let name = format!("{}.jpg", Uuid::new_v4());
             let file = PendingFile(host.cache.join(&name));
+            let packet = PendingFile(file.0.with_extension("bin"));
             // The camera stream keeps running while the selected buffer is encoded.
             let result = native("takeKeyframe", json!({ "fileName": name }))?;
             if result.is_null() {
@@ -345,8 +349,14 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
                     return Err(msg);
                 }
             };
-            let geometry: capture_format::FrameGeometry =
+            let mut geometry: capture_format::FrameGeometry =
                 serde_json::from_value(result["geometry"].clone()).map_err(|error| error.to_string())?;
+            let metadata = geometry.metadata.get_or_insert_with(Default::default);
+            metadata.route = req.route.map(|mut route| {
+                // Use the anchor tracked at exposure time, even if the UI has since advanced.
+                route.anchor_index = metadata.link_index;
+                route
+            });
             if !geometry.is_valid() {
                 return Err("相机返回无效关键帧几何".into());
             }
@@ -360,9 +370,7 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
                     }
                 }
             };
-            let geometry_result = backend.store().record_frame_geometry(
-                &req.session_id, &staged.frame.frame_id, &geometry,
-            );
+            backend.store().record_staged_capture(&staged, &geometry, &packet.0)?;
             if let Some(pose) = &geometry.arcore_pose {
                 let _ = native("commitArCapture", json!(pose));
             }
@@ -375,7 +383,6 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
                 // Fail safe: commit synchronously rather than dropping a staged frame.
                 process_commit_task(&fallback_task, &host.decode_lock, &host.commit_queue.pending);
             }
-            geometry_result?;
             return Ok(json!(staged_frame));
         }
         _ => {}
@@ -412,6 +419,7 @@ fn dispatch(app: AppHandle, command: String, payload: Value) -> Result<Value, St
                 &req.project_id,
                 &req.session_ids,
                 &file.0,
+                req.photos_only,
                 &capture_format::Limits::default(),
                 &move || cancel_flag.load(Ordering::SeqCst),
                 &move |progress| {

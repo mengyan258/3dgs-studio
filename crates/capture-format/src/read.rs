@@ -18,7 +18,7 @@ pub const MANIFEST_PATH: &str = "manifest.json";
 /// Package path of the checksum list.
 pub const CHECKSUMS_PATH: &str = "checksums.json";
 /// Optional features this reader understands. Basic v1 has none.
-pub const SUPPORTED_FEATURES: &[&str] = &[];
+pub const SUPPORTED_FEATURES: &[&str] = &[crate::SENSOR_FEATURE];
 const READ_BUFFER: usize = 64 * 1024;
 
 /// Role of a file inside the package.
@@ -30,6 +30,7 @@ pub enum FileKind {
     Checksums,
     /// One frame image.
     Image,
+    Sensors,
 }
 
 /// One validated file of a package.
@@ -227,6 +228,10 @@ impl Package {
                 hasher.update(format!("focal:{focal:.3}\n"));
             }
             if let Some(geometry) = &frame.geometry {
+                if let Some(path) = frame.sensor_path(session_id) {
+                    hasher.update(b"sensors:");
+                    hasher.update(self.file(&path)?.sha256.as_bytes());
+                }
                 hasher.update(b"geometry:");
                 hasher.update(serde_json::to_vec(geometry).ok()?);
                 hasher.update(b"\n");
@@ -598,7 +603,10 @@ fn verify<S: EntrySource>(
     // the feature check tells an outdated reader from a malformed manifest.
     manifest.validate()?;
     manifest::check_required_features(&manifest.required_features)?;
-    let declared: Vec<&str> = manifest.frame_paths().collect();
+    let sensors: BTreeMap<_, _> = manifest.sessions.iter().flat_map(|session| {
+        session.frames.iter().filter_map(|f| Some((f.sensor_path(&session.session_id)?, f.samples()?)))
+    }).collect();
+    let declared: Vec<&str> = manifest.frame_paths().chain(sensors.keys().map(String::as_str)).collect();
     let declared_set: HashSet<&str> = declared.iter().copied().collect();
     let geometry_dimensions: HashMap<&str, (u32, u32)> = manifest.sessions.iter()
         .flat_map(|session| &session.frames)
@@ -648,7 +656,8 @@ fn verify<S: EntrySource>(
     let mut infos: Vec<FileInfo> = Vec::with_capacity(files.len());
     let mut file_bytes = 0u64;
     let order: Vec<(&str, FileKind)> = std::iter::once((MANIFEST_PATH, FileKind::Manifest))
-        .chain(declared.iter().map(|path| (*path, FileKind::Image)))
+        .chain(manifest.frame_paths().map(|path| (path, FileKind::Image)))
+        .chain(sensors.keys().map(|path| (path.as_str(), FileKind::Sensors)))
         .chain(std::iter::once((CHECKSUMS_PATH, FileKind::Checksums)))
         .collect();
     for (done, (path, kind)) in order.iter().copied().enumerate() {
@@ -657,8 +666,11 @@ fn verify<S: EntrySource>(
             return Err(Error::Cancelled);
         }
         let declared_size = size_of(path).expect("checked above");
+        if kind == FileKind::Sensors && sensors[path].byte_len().map(|n| n as u64) != Some(declared_size) {
+            return Err(Error::Manifest(format!("invalid sensor length: {path}")));
+        }
         let (size, digest, data) =
-            hash_entry(source, path, declared_size, kind == FileKind::Image)?;
+            hash_entry(source, path, declared_size, matches!(kind, FileKind::Image | FileKind::Sensors))?;
         file_bytes += size;
         // `checksums.json` is the only file without a checksum of its own.
         if let Some(expected) = checksums.get(path) {
@@ -671,6 +683,10 @@ fn verify<S: EntrySource>(
             }
         }
         let image = match kind {
+            FileKind::Sensors => {
+                sensors[path].validate_bytes(data.as_deref().expect("kept for sensors"))?;
+                None
+            }
             FileKind::Image => {
                 let data = data.expect("kept for images");
                 let info = jpeg::inspect(&data).map_err(|err| err.into_error(path, limits))?;
@@ -699,7 +715,7 @@ fn verify<S: EntrySource>(
             image,
         });
     }
-    let image_count = declared.len();
+    let image_count = declared.len() - sensors.len();
     let session_count = manifest.sessions.len();
     Ok(Package {
         manifest,

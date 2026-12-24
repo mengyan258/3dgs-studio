@@ -49,6 +49,7 @@ fn make_sample_package(path: &PathBuf, pkg_id: &str) {
                 path: "images/s01/000001.jpg".to_string(),
                 t_us: 0,
                 focal_length_px: None,
+                geometry: None,
             }],
         }],
     };

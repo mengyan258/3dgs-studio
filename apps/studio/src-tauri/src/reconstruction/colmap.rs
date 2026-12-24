@@ -61,6 +61,9 @@ pub async fn execute_colmap_run(
     let colmap = tool.executable.as_path();
     let use_gpu = req.use_gpu_colmap.unwrap_or(true);
     let use_capture_priors = req.use_capture_priors.unwrap_or(true);
+    let use_capture_pairs = req.use_capture_pairs.unwrap_or(false)
+        && req.base_geometry_run_id.is_none()
+        && req.matcher_type.as_deref().unwrap_or("sequential") == "sequential";
     let camera_type = req.camera_type.as_deref().unwrap_or("perspective");
     let config_val = serde_json::json!({
         "engine": "colmap",
@@ -69,6 +72,7 @@ pub async fn execute_colmap_run(
         "useGpuColmap": use_gpu,
         "effectiveUseGpuColmap": use_gpu,
         "useCapturePriors": use_capture_priors,
+        "useCapturePairs": use_capture_pairs,
         "colmapGpuCompatibility": gpu_decision,
         "selectedMediaIds": req.selected_media_ids,
         "cameraSharing": "capture_prior_groups_or_uniform_dimensions",
@@ -419,7 +423,7 @@ pub async fn execute_colmap_run(
         colmap,
         &match_args,
         cancel_rx,
-        Some(match_ctx),
+        Some(match_ctx.clone()),
     )
     .await };
     match match_result {
@@ -434,6 +438,34 @@ pub async fn execute_colmap_run(
             emit_stage_log(app, "colmap", failure);
             update_geometry_run_status(project_dir, &run_id, "failed", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
             return Err(e);
+        }
+    }
+
+    if use_capture_pairs && matcher_cmd == "sequential_matcher" {
+        let pairs = super::priors::capture_match_pairs(&manifest, &capture_priors);
+        if pairs.is_empty() {
+            emit_stage_log(app, "colmap", "[Studio] 未找到可补充的手机采集匹配对，保留顺序匹配结果".to_string());
+        } else {
+            let path = run_dir.join("capture-pairs.txt");
+            emit_stage_log(app, "colmap", format!("[Studio] 由手机位姿与连接点补充 {} 对候选匹配", pairs.len()));
+            let result = match std::fs::write(&path, pairs.join("\n") + "\n") {
+                Ok(()) => {
+                    let mut args = match_args.clone();
+                    args[0] = "matches_importer".into();
+                    args.extend(["--match_type".into(), "pairs".into(), "--match_list_path".into(),
+                        path.to_string_lossy().into_owned()]);
+                    run_step_command_with_colmap(manager, app, "colmap", colmap, &args, cancel_rx, Some(match_ctx)).await
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            match result {
+                Ok(true) => {}
+                Ok(false) => {
+                    update_geometry_run_status(project_dir, &run_id, "cancelled", img_count, 0, 0, Some(&manifest.manifest_sha256), None, None);
+                    return Ok(None);
+                }
+                Err(e) => emit_stage_log(app, "colmap", format!("[Studio] 补充匹配不可用，继续使用顺序匹配结果：{e}")),
+            }
         }
     }
 

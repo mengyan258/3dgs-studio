@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use capture_format::Limits;
 use capture_lan::{send_package_observed, PairingOffer, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::exporter::stage_package_v1;
@@ -61,6 +62,7 @@ pub struct PreparedLanPackage {
     pub project_id: String,
     pub project_name: String,
     pub sorted_session_ids: Vec<String>,
+    selection_digest: [u8; 32],
     pub package_id: String,
     pub package_path: PathBuf,
     pub total_bytes: u64,
@@ -142,11 +144,25 @@ impl LanSenderJob {
         sorted.sort();
         sorted.dedup();
 
+        // Frame selection and sensor metadata can change without changing the
+        // session ID. Never resume a package containing a deselected frame.
+        let mut digest = Sha256::new();
+        for sid in &sorted {
+            let geometry = store.frame_geometry(sid)?;
+            for f in store.list_frames(sid)?.into_iter().filter(|f| f.selected
+                && f.state == crate::store::FrameState::Committed && f.project_id == project_id) {
+                digest.update(serde_json::to_vec(&(sid, &f.frame_id, f.t_us, &f.sha256,
+                    geometry.get(&f.frame_id))).map_err(|e| e.to_string())?);
+            }
+        }
+        let selection_digest: [u8; 32] = digest.finalize().into();
+
         // Reuse identical staged package to allow seamless prefix resume on retry.
         if let Ok(g) = self.cached.lock() {
             if let Some(existing) = g.as_ref() {
                 if existing.project_id == project_id
                     && existing.sorted_session_ids == sorted
+                    && existing.selection_digest == selection_digest
                     && existing.package_path.is_file()
                 {
                     return Ok(existing.clone());
@@ -184,6 +200,7 @@ impl LanSenderJob {
             project_id: project_id.to_string(),
             project_name,
             sorted_session_ids: sorted,
+            selection_digest,
             package_id,
             package_path,
             total_bytes,

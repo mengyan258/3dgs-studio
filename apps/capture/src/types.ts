@@ -105,6 +105,9 @@ export interface RecoveryReport {
 }
 
 export interface ExportEstimate {
+  imuFrames?: number;
+  depthFrames?: number;
+  poseFrames?: number;
   projectId: string;
   sessionIds: string[];
   frameCount: number;

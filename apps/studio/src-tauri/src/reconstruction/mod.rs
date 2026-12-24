@@ -36,6 +36,8 @@ pub struct GeometryRunRequest {
     pub use_gpu_colmap: Option<bool>,
     #[serde(default)]
     pub use_capture_priors: Option<bool>,
+    #[serde(default)]
+    pub use_capture_pairs: Option<bool>,
     // VGGT options
     pub use_ba: Option<bool>,
     pub max_frames: Option<usize>,

@@ -28,6 +28,9 @@ pub struct ExportEstimate {
     pub session_ids: Vec<String>,
     pub frame_count: usize,
     pub estimated_bytes: u64,
+    pub imu_frames: usize,
+    pub depth_frames: usize,
+    pub pose_frames: usize,
     pub recommended_free_bytes: u64,
     pub exceeds_limits: bool,
     pub limit_reason: Option<String>,
@@ -74,6 +77,9 @@ impl PayloadSource for FramePathSource<'_> {
         let abs = self.paths.get(path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing payload `{path}`"))
         })?;
+        if path.starts_with("sensors/") {
+            return Ok(Box::new(File::open(abs)?));
+        }
         // Strip trailing MPF / Ultra HDR gain-map containers after the primary
         // JPEG EOI marker so real smartphone photos always satisfy v1 format.
         let bytes = fs::read(abs)?;
@@ -153,19 +159,30 @@ pub fn estimate_export(
 ) -> Result<ExportEstimate, String> {
     let mut frame_count = 0usize;
     let mut estimated_bytes = 0u64;
+    let (mut imu_frames, mut depth_frames, mut pose_frames, mut packets) = (0, 0, 0, 0);
 
     for sid in session_ids {
         let frames = store.list_frames(sid)?;
+        let geometry = store.frame_geometry(sid)?;
         for f in frames
             .into_iter()
             .filter(|f| f.project_id == project_id && f.state == FrameState::Committed && f.selected)
         {
             frame_count += 1;
+            if let Some(g) = geometry.get(&f.frame_id) {
+                pose_frames += usize::from(g.arcore_pose.is_some());
+                if let Some(layout) = g.metadata.as_ref().and_then(|m| m.samples.as_ref()) {
+                    estimated_bytes += layout.byte_len().unwrap_or_default() as u64;
+                    imu_frames += usize::from(layout.accel_count > 0 || layout.gyro_count > 0);
+                    depth_frames += usize::from(layout.depth.is_some());
+                    packets += 1;
+                }
+            }
             estimated_bytes = estimated_bytes.saturating_add(f.byte_len);
         }
     }
 
-    let entry_count = frame_count + 2;
+    let entry_count = frame_count + packets + 2;
     let (exceeds_limits, limit_reason) = if entry_count > limits.max_entries {
         (
             true,
@@ -196,6 +213,7 @@ pub fn estimate_export(
         session_ids: session_ids.to_vec(),
         frame_count,
         estimated_bytes,
+        imu_frames, depth_frames, pose_frames,
         recommended_free_bytes,
         exceeds_limits,
         limit_reason,
@@ -232,6 +250,7 @@ pub(crate) fn export_with_delivery(
         project_id,
         session_ids,
         output_path,
+        false,
         limits,
         is_cancelled,
         &|_| {},
@@ -239,13 +258,61 @@ pub(crate) fn export_with_delivery(
     )
 }
 
+type FrameSources = (Vec<Session>, BTreeMap<String, PathBuf>, usize);
+
+/// Both delivery paths must package the same selected frames and attachments.
+fn collect_frames(
+    store: &CaptureStore, project_id: &str, session_ids: &[String], photos_only: bool,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<FrameSources, String> {
+    let mut sessions = Vec::new();
+    let mut paths = BTreeMap::new();
+    let mut total = 0;
+    for sid in session_ids {
+        let mut geometry = if photos_only { Default::default() } else { store.frame_geometry(sid)? };
+        let mut frames = Vec::new();
+        let mut origin = None;
+        let mut previous = 0;
+        // A stripped copy has different content and must not conflict with the full session.
+        let session_id = if photos_only { format!("photos_{sid}") } else { sid.clone() };
+        for f in store.list_frames(sid)?.into_iter()
+            .filter(|f| f.project_id == project_id && f.state == FrameState::Committed && f.selected)
+        {
+            if is_cancelled() { return Err("EXPORT_CANCELLED: 导出已取消".into()); }
+            let start = *origin.get_or_insert(if !photos_only && geometry.is_empty() { 0 } else { f.t_us });
+            previous = f.t_us.saturating_sub(start).max(previous);
+            let abs = store.abs_path(&f.rel_path);
+            let geometry = geometry.remove(&f.frame_id);
+            let focal_length_px = if photos_only { None } else {
+                geometry.as_ref().and_then(|g| g.intrinsics_fx_fy_cx_cy)
+                    .map(|[fx, fy, _, _]| (fx + fy) * 0.5)
+                    .or_else(|| fs::read(&abs).ok().and_then(|bytes| extract_focal_length_px(&bytes)))
+            };
+            let frame = Frame {
+                path: format!("images/{session_id}/{}.jpg", f.frame_id),
+                frame_id: f.frame_id, t_us: previous, focal_length_px, geometry,
+            };
+            if let Some(path) = frame.sensor_path(&session_id) {
+                paths.insert(path, abs.with_extension("bin"));
+            }
+            paths.insert(frame.path.clone(), abs);
+            frames.push(frame);
+            total += 1;
+        }
+        if frames.is_empty() { return Err(format!("会话 {sid} 没有可导出的已选照片")); }
+        sessions.push(Session { session_id, frames });
+    }
+    Ok((sessions, paths, total))
+}
+
 /// Full export pipeline with stage/frame progress callbacks and cooperative cancellation.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn export_with_progress_and_delivery(
+pub fn export_with_progress_and_delivery(
     store: &CaptureStore,
     project_id: &str,
     session_ids: &[String],
     output_path: &Path,
+    photos_only: bool,
     limits: &Limits,
     is_cancelled: &dyn Fn() -> bool,
     on_progress: &dyn Fn(ExportProgress),
@@ -267,51 +334,9 @@ pub(crate) fn export_with_progress_and_delivery(
         .find(|p| p.project_id == project_id)
         .ok_or_else(|| "项目不存在".to_string())?;
 
-    let mut sessions = Vec::new();
-    let mut source_paths = BTreeMap::new();
-    let mut total_frames = 0usize;
-
-    for sid in session_ids {
-        let frames = store.list_frames(sid)?;
-        let selected: Vec<_> = frames
-            .into_iter()
-            .filter(|f| f.project_id == project_id && f.state == FrameState::Committed && f.selected)
-            .collect();
-        if selected.is_empty() {
-            return Err(format!("会话 {sid} 没有可导出的已选照片"));
-        }
-        let mut manifest_frames = Vec::with_capacity(selected.len());
-        let mut geometry = store.frame_geometry(sid)?;
-        let time_origin = if geometry.is_empty() { 0 } else { selected[0].t_us };
-        let mut prev_t = 0u64;
-        for f in selected {
-            if is_cancelled() {
-                return Err("EXPORT_CANCELLED: 导出已取消".to_string());
-            }
-            let rel_zip = format!("images/{sid}/{}.jpg", f.frame_id);
-            let t_us = f.t_us.saturating_sub(time_origin).max(prev_t);
-            prev_t = t_us;
-            let abs = store.abs_path(&f.rel_path);
-            let frame_geometry = geometry.remove(&f.frame_id);
-            let focal_length_px = frame_geometry.as_ref()
-                .and_then(|geometry| geometry.intrinsics_fx_fy_cx_cy)
-                .map(|[fx, fy, _, _]| (fx + fy) * 0.5)
-                .or_else(|| fs::read(&abs).ok().and_then(|bytes| extract_focal_length_px(&bytes)));
-            source_paths.insert(rel_zip.clone(), abs);
-            manifest_frames.push(Frame {
-                geometry: frame_geometry,
-                frame_id: f.frame_id,
-                path: rel_zip,
-                t_us,
-                focal_length_px,
-            });
-            total_frames += 1;
-        }
-        sessions.push(Session {
-            session_id: sid.clone(),
-            frames: manifest_frames,
-        });
-    }
+    let (sessions, source_paths, total_frames) = collect_frames(
+        store, project_id, session_ids, photos_only, is_cancelled,
+    )?;
 
     if is_cancelled() {
         return Err("EXPORT_CANCELLED: 导出已取消".to_string());
@@ -326,7 +351,9 @@ pub(crate) fn export_with_progress_and_delivery(
         project_id: project.project_id.clone(),
         project_name: project.name.clone(),
         created_at: created_at.clone(),
-        required_features: vec![],
+        required_features: if source_paths.len() > total_frames {
+            vec![capture_format::SENSOR_FEATURE.to_owned()]
+        } else { vec![] },
         sessions,
     };
 
@@ -529,51 +556,9 @@ pub(crate) fn stage_package_v1(
         .find(|p| p.project_id == project_id)
         .ok_or_else(|| "项目不存在".to_string())?;
 
-    let mut sessions = Vec::new();
-    let mut source_paths = BTreeMap::new();
-    let mut total_frames = 0usize;
-
-    for sid in session_ids {
-        let frames = store.list_frames(sid)?;
-        let selected: Vec<_> = frames
-            .into_iter()
-            .filter(|f| f.project_id == project_id && f.state == FrameState::Committed && f.selected)
-            .collect();
-        if selected.is_empty() {
-            return Err(format!("会话 {sid} 没有可发送的已选照片"));
-        }
-        let mut manifest_frames = Vec::with_capacity(selected.len());
-        let mut geometry = store.frame_geometry(sid)?;
-        let time_origin = if geometry.is_empty() { 0 } else { selected[0].t_us };
-        let mut prev_t = 0u64;
-        for f in selected {
-            if is_cancelled() {
-                return Err("LAN_CANCELLED: 传输已取消".to_string());
-            }
-            let rel_zip = format!("images/{sid}/{}.jpg", f.frame_id);
-            let t_us = f.t_us.saturating_sub(time_origin).max(prev_t);
-            prev_t = t_us;
-            let abs = store.abs_path(&f.rel_path);
-            let frame_geometry = geometry.remove(&f.frame_id);
-            let focal_length_px = frame_geometry.as_ref()
-                .and_then(|geometry| geometry.intrinsics_fx_fy_cx_cy)
-                .map(|[fx, fy, _, _]| (fx + fy) * 0.5)
-                .or_else(|| fs::read(&abs).ok().and_then(|bytes| extract_focal_length_px(&bytes)));
-            source_paths.insert(rel_zip.clone(), abs);
-            manifest_frames.push(Frame {
-                geometry: frame_geometry,
-                frame_id: f.frame_id,
-                path: rel_zip,
-                t_us,
-                focal_length_px,
-            });
-            total_frames += 1;
-        }
-        sessions.push(Session {
-            session_id: sid.clone(),
-            frames: manifest_frames,
-        });
-    }
+    let (sessions, source_paths, total_frames) = collect_frames(
+        store, project_id, session_ids, false, is_cancelled,
+    )?;
 
     let package_id = format!("pkg_{}", &Uuid::new_v4().simple().to_string()[..16]);
     let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -583,7 +568,9 @@ pub(crate) fn stage_package_v1(
         project_id: project.project_id.clone(),
         project_name: project.name.clone(),
         created_at,
-        required_features: vec![],
+        required_features: if source_paths.len() > total_frames {
+            vec![capture_format::SENSOR_FEATURE.to_owned()]
+        } else { vec![] },
         sessions,
     };
 

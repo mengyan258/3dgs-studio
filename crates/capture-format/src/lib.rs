@@ -19,6 +19,8 @@ mod json;
 mod limits;
 mod manifest;
 mod read;
+mod sensors;
+pub use sensors::*;
 mod write;
 
 pub use error::Error;

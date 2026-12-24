@@ -29,7 +29,7 @@ pub fn is_package_file_name(name: &str) -> bool {
     }
 }
 
-/// Supplies the JPEG bytes for every frame the manifest declares.
+/// Supplies JPEGs and any declared per-frame sensor packets.
 pub trait PayloadSource {
     /// Opens the payload for a manifest path. Return
     /// [`io::ErrorKind::NotFound`] when there is none.
@@ -123,8 +123,15 @@ where
     let mut checksums: BTreeMap<String, String> = BTreeMap::new();
     let mut total = 0u64;
 
-    let manifest_bytes =
-        serde_json::to_vec_pretty(manifest).map_err(|err| Error::Manifest(err.to_string()))?;
+    // Preserve the original v1 serialization for basic packages. Compact
+    // sensor metadata to stay within the existing JSON limit on long scans.
+    let enriched = manifest.sessions.iter().flat_map(|s| &s.frames)
+        .any(|f| f.geometry.as_ref().is_some_and(|g| g.metadata.is_some()));
+    let manifest_bytes = if enriched {
+        serde_json::to_vec(manifest)
+    } else {
+        serde_json::to_vec_pretty(manifest)
+    }.map_err(|err| Error::Manifest(err.to_string()))?;
     account_json(&manifest_bytes, &mut total, limits)?;
     write_entry(&mut zip, MANIFEST_PATH, &manifest_bytes, entry_options)?;
     checksums.insert(
@@ -177,6 +184,22 @@ where
             account(&clean, &mut total, limits)?;
             write_entry(&mut zip, &frame.path, &clean, entry_options)?;
             checksums.insert(frame.path.clone(), to_hex(&Sha256::digest(&clean)));
+            if let Some(layout) = frame.samples() {
+                let path = frame.sensor_path(&session.session_id).unwrap();
+                let size = layout.byte_len().expect("validated sensor layout") as u64;
+                if path.len() > limits.max_path_bytes {
+                    return Err(exceeded(LimitKind::PathBytes, limits.max_path_bytes as u64, path.len() as u64));
+                }
+                if size > limits.max_entry_bytes {
+                    return Err(exceeded(LimitKind::EntryBytes, limits.max_entry_bytes, size));
+                }
+                let mut packet = Vec::new();
+                source.open(&path)?.take(size + 1).read_to_end(&mut packet)?;
+                layout.validate_bytes(&packet)?;
+                account(&packet, &mut total, limits)?;
+                write_entry(&mut zip, &path, &packet, entry_options)?;
+                checksums.insert(path, to_hex(&Sha256::digest(&packet)));
+            }
         }
     }
 

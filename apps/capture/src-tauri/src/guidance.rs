@@ -307,6 +307,27 @@ impl CaptureGuidanceEngine {
         self.prev_preview = None;
     }
 
+    /// Measure the actual encoded keyframe, never a nearby live preview.
+    pub fn keyframe_quality(&self, frame: &GrayFrame) -> capture_format::FrameQuality {
+        let (sharpness, highlight_ratio, shadow_ratio, _, _) = compute_frame_stats(frame);
+        let mut quality = capture_format::FrameQuality {
+            sharpness, highlight_ratio, shadow_ratio, reference_frame_id: None,
+            matched_features: 0, shared_feature_ratio: None, parallax_residual_px: None,
+        };
+        if let Some(reference) = &self.primary_ref {
+            let track = track_keypoints_bidirectional(&reference.frame, &reference.keypoints, frame);
+            quality.reference_frame_id = Some(reference.frame_id.clone());
+            quality.matched_features = track.matched_count;
+            if track.ref_count > 0 {
+                quality.shared_feature_ratio = Some(track.matched_count as f64 / track.ref_count as f64);
+            }
+            if track.matched_count >= 4 {
+                quality.parallax_residual_px = Some(track.parallax_residual_px);
+            }
+        }
+        quality
+    }
+
     /// Commits a verified saved frame as the new primary reference anchor.
     /// Keeps up to 2 older anchors to help recover overlap.
     pub fn on_capture_committed(&mut self, frame_id: String, frame: GrayFrame) {

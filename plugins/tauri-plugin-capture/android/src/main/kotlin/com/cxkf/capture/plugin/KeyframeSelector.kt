@@ -21,6 +21,8 @@ internal class KeyframeSelector {
         val nv21: ByteArray,
         val luma: IntArray,
         val score: Double,
+        val receivedNs: Long,
+        val depth: DepthPacket?,
     ) {
         fun writeJpeg(target: File) {
             target.outputStream().use { stream ->
@@ -69,9 +71,11 @@ internal class KeyframeSelector {
         height: Int,
         rotation: Int,
         planes: List<Plane>,
+        depth: (() -> DepthPacket?)? = null,
         calibration: () -> JSObject,
     ) {
         if (!collecting || timestampNs <= 0 || timestampNs - lastOfferedNs < 95_000_000L) return
+        val receivedNs = android.os.SystemClock.elapsedRealtimeNanos()
         lastOfferedNs = timestampNs
         if (width % 2 != 0 || height % 2 != 0 || planes.size != 3) return
         val y = planes[0]
@@ -113,7 +117,7 @@ internal class KeyframeSelector {
         }
         val bytes = copyNv21(width, height, planes)
         if (best == null) firstCandidateNs = timestampNs
-        best = Candidate(width, height, rotation, geometry, bytes, luma, score)
+        best = Candidate(width, height, rotation, geometry, bytes, luma, score, receivedNs, depth?.invoke())
     }
 
     @Synchronized

@@ -438,6 +438,44 @@ impl CaptureStore {
         .map_err(|e| format!("读取元数据失败: {e}"))
     }
 
+    /// Keep large sensor data beside its JPEG. The database declares the
+    /// attachment only after the complete, bounded packet has been validated.
+    pub fn record_staged_capture(
+        &self, staged: &StagedFrame, geometry: &capture_format::FrameGeometry, packet: &Path,
+    ) -> Result<(), String> {
+        let frame = &staged.frame;
+        let target = staged.final_path.with_extension("bin");
+        let result = (|| {
+            if let Some(layout) = geometry.metadata.as_ref().and_then(|m| m.samples.as_ref()) {
+                let size = fs::metadata(packet).map_err(|e| e.to_string())?.len();
+                if Some(size) != layout.byte_len().map(|n| n as u64) {
+                    return Err("传感器附件长度错误".into());
+                }
+                let bytes = fs::read(packet).map_err(|e| e.to_string())?;
+                layout.validate_bytes(&bytes).map_err(|e| e.to_string())?;
+                move_file_with_fallback(packet, &target).map_err(|e| format_write_error(&e))?;
+            }
+            self.record_frame_geometry(&frame.session_id, &frame.frame_id, geometry)
+        })();
+        if let Err(error) = &result {
+            let _ = fs::remove_file(target);
+            let _ = fs::remove_file(&staged.tmp_path);
+            self.mark_quarantined(&self.conn()?, &frame.session_id, &frame.frame_id, error);
+        }
+        result
+    }
+
+    pub fn mark_link(&self, session_id: &str, frame_id: &str) -> Result<(), String> {
+        let n = self.conn()?.execute(
+            "UPDATE frame_geometry SET geometry_json = json_set(geometry_json, '$.metadata.route.isLink', json('true'))
+             WHERE session_id=?1 AND frame_id=?2 AND json_type(geometry_json,'$.metadata.route')='object'
+             AND EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND exported_at IS NULL AND closed_at IS NULL)",
+            params![session_id, frame_id],
+        ).map_err(|e| e.to_string())?;
+        if n != 1 { return Err("当前帧无法标记连接点".into()); }
+        Ok(())
+    }
+
     pub fn record_frame_geometry(
         &self,
         session_id: &str,
@@ -755,6 +793,7 @@ impl CaptureStore {
         let new_session = self.create_session(project_id, Some(source_session_id), "reselection")?;
         let source_frames = self.list_frames(source_session_id)?;
         let source_geometry = self.frame_geometry(source_session_id)?;
+        let mut remap = std::collections::HashMap::new();
         let mut t_offset = 0u64;
         for (idx, frame) in source_frames
             .iter()
@@ -773,7 +812,28 @@ impl CaptureStore {
                 frame.t_us.saturating_sub(t_offset),
             )?;
             if let Some(geometry) = source_geometry.get(&frame.frame_id) {
-                self.record_frame_geometry(&new_session.session_id, &copied.frame_id, geometry)?;
+                remap.insert(frame.frame_id.clone(), copied.frame_id.clone());
+                let mut geometry = geometry.clone();
+                if let Some(m) = geometry.metadata.as_mut() {
+                    if let Some(route) = m.route.as_mut() {
+                        route.source_session_id = Some(source_session_id.to_owned());
+                        route.link_frame_id = route.link_frame_id.as_ref().and_then(|id| remap.get(id).cloned());
+                    }
+                    if let Some(q) = m.quality.as_mut() {
+                        q.reference_frame_id = q.reference_frame_id.as_ref().and_then(|id| remap.get(id).cloned());
+                        if q.reference_frame_id.is_none() {
+                            q.matched_features = 0;
+                            q.parallax_residual_px = None;
+                            q.shared_feature_ratio = None;
+                        }
+                    }
+                    if m.samples.is_some() {
+                        fs::copy(self.abs_path(&frame.rel_path).with_extension("bin"),
+                                 self.abs_path(&copied.rel_path).with_extension("bin"))
+                            .map_err(|e| format!("复制传感器附件失败: {e}"))?;
+                    }
+                }
+                self.record_frame_geometry(&new_session.session_id, &copied.frame_id, &geometry)?;
             }
         }
         let refreshed = self

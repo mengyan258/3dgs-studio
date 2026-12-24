@@ -218,6 +218,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
   const [matcherType, setMatcherType] = useState("sequential");
   const [useGpuColmap, setUseGpuColmap] = useState(true);
   const [useCapturePriors, setUseCapturePriors] = useState(true);
+  const [useCapturePairs, setUseCapturePairs] = useState(false);
   const [colmapMode, setColmapMode] = useState<"new" | "continue">("new");
   const [baseRunId, setBaseRunId] = useState("");
   const [startingGeometry, setStartingGeometry] = useState(false);
@@ -984,6 +985,7 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
           matcherType,
           useGpuColmap,
           useCapturePriors,
+          useCapturePairs: useCapturePairs && colmapMode !== "continue" && matcherType === "sequential",
         },
       });
     } catch (err) {
@@ -2018,6 +2020,16 @@ export const ProjectWorkspace: React.FC<ProjectWorkspaceProps> = ({
                           />
                           使用手机采集包焦距先验（仅对含 focalLengthPx 的采集帧生效）
                         </label>
+                        {colmapMode !== "continue" && matcherType === "sequential" && (
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              checked={useCapturePairs}
+                              onChange={(e) => setUseCapturePairs(e.target.checked)}
+                            />
+                            使用手机位姿和连接点补充匹配对（实验性）
+                          </label>
+                        )}
                         <button
                           className="primary-btn full-width"
                           disabled={

@@ -244,6 +244,7 @@ fn cap_p1_04_dual_import_comparison() {
             path: zip_rel,
             t_us: (idx as u64) * 500_000,
             focal_length_px,
+            geometry: None,
         });
     }
     println!(

@@ -203,6 +203,8 @@ pub struct CaptureFramePrior {
     pub session_id: String,
     pub frame_id: String,
     pub focal_length_px: Option<f64>,
+    #[serde(default)]
+    pub geometry: Option<capture_format::FrameGeometry>,
     pub ref_width: u32,
     pub ref_height: u32,
     pub sha256: String,
@@ -299,6 +301,7 @@ pub fn lookup_capture_priors_for_media(
                 Ok(manifest)
             });
 
+        let mut geometry = None;
         let (focal, source, warning) = match parsed {
             Err(err) => (None, "capture_manifest_unreadable".to_string(), Some(err.clone())),
             Ok(manifest) if manifest.project_id != row.project_id => (
@@ -315,6 +318,7 @@ pub fn lookup_capture_priors_for_media(
                     .iter()
                     .find(|s| s.session_id == row.session_id)
                     .and_then(|s| s.frames.iter().find(|f| f.frame_id == row.frame_id));
+                geometry = frame_opt.and_then(|f| f.geometry.as_ref()).filter(|g| g.is_valid()).cloned();
                 match frame_opt {
                     None => (
                         None,
@@ -350,6 +354,7 @@ pub fn lookup_capture_priors_for_media(
                 session_id: row.session_id,
                 frame_id: row.frame_id,
                 focal_length_px: focal,
+                geometry,
                 ref_width: row.width,
                 ref_height: row.height,
                 sha256: row.sha256,
@@ -667,6 +672,8 @@ struct SourceFrame {
     /// Optional non-sensitive focal length prior in pixels copied from manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focal_length_px: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sensor_file: Option<String>,
 }
 
 struct VerifyObserver<'a> {
@@ -832,8 +839,11 @@ fn session_bytes(package: &Package, session_index: usize) -> u64 {
     session
         .frames
         .iter()
-        .filter_map(|frame| package.frame_image(&session.session_id, &frame.frame_id))
-        .map(|info| info.size)
+        .map(|frame| {
+            let image = package.frame_image(&session.session_id, &frame.frame_id);
+            let packet = frame.sensor_path(&session.session_id).and_then(|path| package.file(&path));
+            image.map_or(0, |f| f.size) + packet.map_or(0, |f| f.size)
+        })
         .sum()
 }
 
@@ -1150,7 +1160,9 @@ fn stage_files<'a>(
     let file = fs::File::open(package_path).map_err(|e| format!("无法打开采集包：{e}"))?;
     let mut extractor = Extractor::new(package, BufReader::new(file))
         .map_err(|e| format!("打开采集包失败: {e}"))?;
-    let total = selection.frame_count + 3;
+    let packet_count = batches.iter().map(|(index, _)| package.manifest.sessions[*index]
+        .frames.iter().filter(|f| f.samples().is_some()).count()).sum::<usize>();
+    let total = selection.frame_count + packet_count + 3;
     let mut step = 0usize;
     let mut written_bytes = RECORD_MARGIN;
     let mut targets: Vec<RecordedTarget> = Vec::new();
@@ -1222,6 +1234,18 @@ fn stage_files<'a>(
             .file(path)
             .ok_or_else(|| format!("{ERR_CHANGED}:采集包缺少 {path}"))?;
         files.push(copy!(info, name, captures.join(name)));
+    }
+    // Flat, generated filenames keep sensor packets out of the image dataset
+    // and under the same rollback journal as the archived manifest.
+    for (index, batch_id) in &batches {
+        let session = &package.manifest.sessions[*index];
+        for frame in &session.frames {
+            if let Some(path) = frame.sensor_path(&session.session_id) {
+                let info = package.file(&path).ok_or_else(|| format!("{ERR_CHANGED}:缺少 {path}"))?;
+                let name = format!("{batch_id}_{}.bin", frame.frame_id);
+                files.push(copy!(info, name, captures.join(&name)));
+            }
+        }
     }
     let record = source_record(operation, package, &batches);
     let text =
@@ -1316,6 +1340,9 @@ fn source_record(
                                 width: image.width,
                                 height: image.height,
                                 file: format!("{IMAGE_TARGET}/{batch_id}/{}.jpg", frame.frame_id),
+                                sensor_file: frame.samples().map(|_| format!(
+                                    "{CAPTURE_TARGET}/{}/{batch_id}_{}.bin", operation.id, frame.frame_id
+                                )),
                                 focal_length_px: frame
                                     .focal_length_px
                                     .filter(|f| f.is_finite() && *f > 0.0),
@@ -1985,6 +2012,32 @@ mod tests {
             CaptureImportPhase::Registering => 2,
             CaptureImportPhase::Completed => 3,
         }
+    }
+
+    #[test]
+    fn sensor_packet_is_archived_and_participates_in_session_identity() {
+        let fixture = Fixture::new("sensor_packet");
+        let project = fixture.project("project");
+        let mut m = manifest("proj_a", "pkg_a", vec![session("s01", &[("000001", 0)])]);
+        m.required_features.push(capture_format::SENSOR_FEATURE.into());
+        let mut data = payload(&m);
+        let frame = &mut m.sessions[0].frames[0];
+        data.insert(frame.path.clone(), jpeg(40, 24, [12, 34, 56]));
+        frame.geometry = Some(serde_json::from_value(serde_json::json!({
+            "timestampNs": 100, "width": 40, "height": 24, "rotationDegrees": 0,
+            "metadata": {"samples": {"accelCount": 1, "gyroCount": 0, "imuTruncated": false}}
+        })).unwrap());
+        let path = frame.sensor_path("s01").unwrap();
+        let mut bytes = vec![0; 20];
+        bytes[0] = 90;
+        data.insert(path.clone(), bytes.clone());
+        let pkg = package_file(&fixture.0, "a.gsCapture", &m, &data);
+        let opts = CaptureImportOptions::default();
+        import_capture_package(&project, &pkg, &opts, |_| {}).unwrap();
+        assert_eq!(fs::read(project.join(CAPTURE_TARGET).join("cap_001/batch_001_000001.bin")).unwrap(), bytes);
+        data.get_mut(&path).unwrap()[0] += 1;
+        let changed = package_file(&fixture.0, "b.gsCapture", &m, &data);
+        assert!(import_capture_package(&project, &changed, &opts, |_| {}).unwrap_err().contains(ERR_CONFLICT));
     }
 
     #[test]

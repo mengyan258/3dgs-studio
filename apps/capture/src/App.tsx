@@ -222,6 +222,9 @@ export const App: React.FC = () => {
   const [previewMode, setPreviewMode] = useState<"ar" | "visual">("visual");
   const [supportsAuto, setSupportsAuto] = useState(false);
   const [settingsFrom, setSettingsFrom] = useState<Screen>("home");
+  const [imuEnabled, setImuEnabled] = useState(() => localStorage.getItem("capture_imu") === "1");
+  const [depthEnabled, setDepthEnabled] = useState(() => localStorage.getItem("capture_depth") === "1");
+  const [photosOnly, setPhotosOnly] = useState(false);
   const [arEnabled, setArEnabled] = useState(() => localStorage.getItem("capture_ar") === "1");
   const [visualOnly, setVisualOnly] = useState(true);
   const [ghostEnabled, setGhostEnabled] = useState(false);
@@ -339,9 +342,12 @@ export const App: React.FC = () => {
         void bridge.stopPreview().catch(() => {});
         return;
       }
-      void bridge.startPreview(element.getBoundingClientRect(), cameraScene, visualOnly).then((preview) => {
+      void bridge.startPreview(element.getBoundingClientRect(), cameraScene, visualOnly, depthEnabled && !visualOnly).then((preview) => {
         if (token === generation) {
           setPreviewMode(preview.mode);
+          if (depthEnabled && !visualOnly && preview.depthEnabled === false) {
+            showNotice("当前相机无法提供原始深度，仍可正常采集照片。", "warn");
+          }
           setSupportsAuto(preview.supportsAuto && Boolean(bridge.pollGuidance));
           setReady(true);
         }
@@ -365,7 +371,7 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", refresh);
       void bridge.stopPreview().catch((err) => setNotice(String(err)));
     };
-  }, [bridge, screen, cameraScene, visualOnly]);
+  }, [bridge, screen, cameraScene, visualOnly, depthEnabled]);
 
   // Lock space capture sessions to landscape; restore default orientation when leaving.
   useEffect(() => {
@@ -740,7 +746,12 @@ export const App: React.FC = () => {
 
   const handleCaptureShot = async () => {
     if (!activeProject || !activeSession) return;
-    const shot = await bridge.takeKeyframe(activeSession.sessionId, activeProject.projectId);
+    const shot = await bridge.takeKeyframe(activeSession.sessionId, activeProject.projectId, {
+      scene: cameraScene,
+      stepId: nextViewpoint?.stepId,
+      linkFrameId: pinnedLinkRef?.frameId,
+      sourceSessionId: activeSession.parentSessionId,
+    });
     if (!shot) return;
     const frameState = shot.state ?? "committed";
     void bridge.getAvailableSpaceBytes().then(setFreeBytes).catch(() => setFreeBytes(null));
@@ -827,7 +838,7 @@ export const App: React.FC = () => {
     };
     collectionControl.current = collectionControl.current
       .then(async () => {
-        if (!cancelled) await bridge.setKeyframeCollection?.(true);
+        if (!cancelled) await bridge.setKeyframeCollection?.(true, imuEnabled);
       })
       .then(() => { if (!cancelled) void collect(); })
       .catch((error) => {
@@ -842,7 +853,7 @@ export const App: React.FC = () => {
         .then(() => bridge.setKeyframeCollection?.(false))
         .catch(() => {});
     };
-  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen]);
+  }, [bridge, isLowStorageBlocked, ready, scanPhase, screen, imuEnabled]);
 
   useEffect(() => {
     const poll = bridge.pollGuidance;
@@ -934,6 +945,7 @@ export const App: React.FC = () => {
     ).map((s) => s.sessionId)));
     setExportResult(null);
     setExportProgress(null);
+    setPhotosOnly(false);
     setScreen("export");
   };
 
@@ -1184,6 +1196,11 @@ export const App: React.FC = () => {
       message: "正在准备发送任务…",
     });
     try {
+      const estimate = await bridge.estimateExport?.(proj.projectId, Array.from(lanSessionIds));
+      if (estimate && (estimate.imuFrames || estimate.depthFrames || estimate.poseFrames)) {
+        const summary = `发送的采集包包含位姿 ${estimate.poseFrames ?? 0} 帧、IMU ${estimate.imuFrames ?? 0} 帧、深度 ${estimate.depthFrames ?? 0} 帧。确认发送到已配对的电脑？`;
+        if (!window.confirm(summary)) return;
+      }
       const res = await bridge.sendLanPackage({
         projectId: proj.projectId,
         sessionIds: Array.from(lanSessionIds),
@@ -1220,7 +1237,7 @@ export const App: React.FC = () => {
 
   const handleExport = async () => {
     if (!activeProject || exporting) return;
-    if (exportEstimate?.exceedsLimits) {
+    if (!photosOnly && exportEstimate?.exceedsLimits) {
       showNotice(exportEstimate.limitReason ?? "所选内容超过 v1 格式上限，请按会话拆分导出。", "error");
       return;
     }
@@ -1253,7 +1270,8 @@ export const App: React.FC = () => {
         activeProject.name,
         ids,
         frameCount,
-        estimatedBytes
+        estimatedBytes,
+        photosOnly
       );
       setExportResult(res);
       if (res.status === "succeeded") {
@@ -1656,10 +1674,14 @@ export const App: React.FC = () => {
               const nextIdx = linkAnchorCount + 1;
               void bridge.placeLinkAnchor!(`连接${nextIdx}`).then(() => {
                 setLinkAnchorCount(nextIdx);
+                if (lastShot) void bridge.markLink?.(lastShot.sessionId, lastShot.frameId)
+                  .catch((err) => showNotice(String(err), "warn"));
                 showNotice(`已放置 AR 锚点「连接${nextIdx}」`);
               }).catch((err) => showNotice(String(err), "warn"));
             } : previewMode !== "ar" ? () => {
               if (!lastShot) return;
+              void bridge.markLink?.(lastShot.sessionId, lastShot.frameId)
+                .catch((err) => showNotice(String(err), "warn"));
               setPinnedLinkRef({
                 sessionId: lastShot.sessionId,
                 frameId: lastShot.frameId,
@@ -1797,18 +1819,24 @@ export const App: React.FC = () => {
                   );
                 })}
               </div>
-              {exportEstimate && (
+              <label className="cap-check-row">
+                <input type="checkbox" checked={photosOnly} disabled={exporting}
+                  onChange={(ev) => { setPhotosOnly(ev.target.checked); setExportResult(null); }}/>
+                <span>仅导出照片<small>保留照片顺序与相对时间，移除相机、路线和传感器数据，兼容旧版 Studio。</small></span>
+              </label>
+              {exportEstimate && !photosOnly && (
                 <div className="cap-banner info" style={{ margin: "12px 0 0" }}>
+                  含位姿 {exportEstimate.poseFrames ?? 0} 帧 · IMU {exportEstimate.imuFrames ?? 0} 帧 · 深度 {exportEstimate.depthFrames ?? 0} 帧<br/>
                   预计导出 {exportEstimate.frameCount} 张 · 约 {formatBytes(exportEstimate.estimatedBytes)}
                   {freeBytes != null ? `（当前可用 ${formatBytes(freeBytes)}）` : ""}
                 </div>
               )}
-              {exportEstimate?.exceedsLimits && (
+              {!photosOnly && exportEstimate?.exceedsLimits && (
                 <div className="cap-banner error" style={{ margin: "8px 0 0" }}>
                   <AlertTriangle size={14} /> {exportEstimate.limitReason}
                 </div>
               )}
-              {exportEstimate &&
+              {!photosOnly && exportEstimate &&
                 freeBytes != null &&
                 freeBytes < exportEstimate.recommendedFreeBytes && (
                   <div className="cap-banner warn" style={{ margin: "8px 0 0" }}>
@@ -1823,7 +1851,7 @@ export const App: React.FC = () => {
                   disabled={
                     exporting ||
                     selectedExportSessions.size === 0 ||
-                    Boolean(exportEstimate?.exceedsLimits)
+                    Boolean(!photosOnly && exportEstimate?.exceedsLimits)
                   }
                   onClick={() => void handleExport()}
                 >
@@ -1831,7 +1859,7 @@ export const App: React.FC = () => {
                     ? "导出中…"
                     : exportResult && exportResult.status !== "succeeded"
                       ? "重试导出"
-                      : "导出照片"}
+                      : "导出采集包"}
                 </button>
                 {exporting && bridge.cancelExport && (
                   <button
@@ -2200,6 +2228,20 @@ export const App: React.FC = () => {
                   </small>
                 </span>
               </label>
+              <label className="cap-check-row">
+                <input type="checkbox" checked={imuEnabled} onChange={(ev) => {
+                  setImuEnabled(ev.target.checked);
+                  localStorage.setItem("capture_imu", ev.target.checked ? "1" : "0");
+                }}/>
+                <span>记录 IMU 运动数据<small>扫描期间记录可用的加速度计和陀螺仪读数，随关键帧保存。暂停时停止记录。</small></span>
+              </label>
+              <label className="cap-check-row">
+                <input type="checkbox" disabled={!arEnabled} checked={arEnabled && depthEnabled} onChange={(ev) => {
+                  setDepthEnabled(ev.target.checked);
+                  localStorage.setItem("capture_depth", ev.target.checked ? "1" : "0");
+                }}/>
+                <span>记录原始深度和置信度<small>需要 AR 空间引导和设备支持。会增加耗电与存储占用，深度缺失时仍可拍照。</small></span>
+              </label>
               <p className="cap-muted">默认使用标准相机。空间场景（室内 / 建筑 / 路线）拍摄时自动切换为横屏。</p>
               <details><summary>设备详情</summary>
               {caps ? (
@@ -2209,7 +2251,9 @@ export const App: React.FC = () => {
                   <li>相机权限：{caps.cameraPermission}</li>
                   <li>基础拍照：{caps.photoCapture.available ? "可用" : caps.photoCapture.reason}</li>
                   <li>内参元数据：{caps.cameraIntrinsics.available ? "可读取" : caps.cameraIntrinsics.reason}</li>
-                  <li>惯性传感器 (IMU)：{caps.imu.available ? "可用" : caps.imu.reason}</li>
+                  <li>惯性传感器 (IMU)：{caps.hardwareProfile
+                    ? [caps.hardwareProfile.hasAccelerometer && "加速度计", caps.hardwareProfile.hasGyroscope && "陀螺仪"].filter(Boolean).join("、") || "不可用"
+                    : caps.imu.available ? "可用" : caps.imu.reason}</li>
                   {caps.spatialTracking.available && <li>空间追踪可用</li>}
                   <li>深度：{caps.depth.available ? "可用" : caps.depth.reason}</li>
                   {caps.hardwareProfile && (

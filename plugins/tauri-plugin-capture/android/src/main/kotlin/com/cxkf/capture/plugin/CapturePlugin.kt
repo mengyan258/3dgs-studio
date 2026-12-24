@@ -80,6 +80,13 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     private var provider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
     private val keyframes = KeyframeSelector()
+    private val motion = MotionRecorder(host)
+    private var exposures: ExposureResults? = null
+    private var lens: LensCalibration? = null
+
+    private fun readLens(id: String): LensCalibration? = runCatching {
+        LensCalibration((host.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(id))
+    }.getOrNull()
     private var selectedCameraId: String? = null
     private var aeLocked: Boolean = false
     private var awbLocked: Boolean = false
@@ -208,7 +215,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
         }
         val flags = mapOf(
             "intrinsics" to anyIntrinsics,
-            "imu" to (hasAccel && hasGyro),
+            "imu" to (hasAccel || hasGyro),
             "depth" to anyDepthOutput,
             "arcore" to (arcoreAvailability == ArCoreApk.Availability.SUPPORTED_INSTALLED),
         )
@@ -216,7 +223,10 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     }
 
     private fun keyframeCalibration(image: ImageProxy, calibration: FloatArray?): JSObject {
-        val result = JSObject()
+        val metadata = JSObject().apply {
+            putVector("sensorToBuffer", FloatArray(9).also { image.imageInfo.sensorToBufferTransformMatrix.getValues(it) }, 9)
+        }
+        val result = JSObject().apply { put("metadata", metadata) }
         if (calibration == null || calibration.size < 5 || kotlin.math.abs(calibration[4]) > 0.001f) return result
         val cx = calibration[2]
         val cy = calibration[3]
@@ -258,7 +268,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                 "imu",
                 capability(
                     flags["imu"] == true,
-                    "设备缺少加速度计或陀螺仪"
+                    "设备未提供加速度计或陀螺仪"
                 )
             )
             put(
@@ -273,8 +283,8 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
             put(
                 "depth",
                 capability(
-                    flags["depth"] == true,
-                    "未检测到已验证的深度输出能力"
+                    arView?.depthEnabled == true,
+                    if (flags["arcore"] == true) "开启深度后在 AR 取景时检测" else "需要 ARCore"
                 )
             )
             put("fileExport", capability(true, ""))
@@ -400,6 +410,9 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
 
     private fun releaseCamera() {
         generation++
+        motion.enable(false)
+        exposures = null
+        lens = null
         keyframes.setCollecting(false, reset = true)
         boundCamera = null
         arView?.let {
@@ -449,6 +462,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     }
 
     // The camera is underneath the transparent scanner page; the WebView owns all controls.
+    @OptIn(ExperimentalCamera2Interop::class)
     @Command
     fun startPreview(invoke: Invoke) {
         host.runOnUiThread {
@@ -491,9 +505,10 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                     ArCoreApk.getInstance().checkAvailability(host) == ArCoreApk.Availability.SUPPORTED_INSTALLED
                 }.getOrDefault(false)
                 if (supported) {
-                    val ar = runCatching { ArCaptureView.open(host, args.optString("sceneKind"), keyframes) }.getOrNull()
+                    val ar = runCatching { ArCaptureView.open(host, args.optString("sceneKind"), keyframes, args.optBoolean("depth")) }.getOrNull()
                     if (ar != null) {
                         arView = ar
+                        lens = readLens(ar.cameraId)
                         layer.addView(ar, bounds)
                         layer.addView(ar.markers, FrameLayout.LayoutParams(bounds))
                         return@runOnUiThread invoke.resolve(previewStatus("ar", true))
@@ -527,7 +542,12 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                     }.also { layer.addView(it, FrameLayout.LayoutParams(bounds)) }
                     val preview = Preview.Builder().build()
                     preview.setSurfaceProvider(finder.surfaceProvider)
-                    val analysis = ImageAnalysis.Builder()
+                    val analysisBuilder = ImageAnalysis.Builder()
+                    val results = ExposureResults()
+                    androidx.camera.camera2.interop.Camera2Interop.Extender(analysisBuilder)
+                        .setSessionCaptureCallback(results)
+                    exposures = results
+                    val analysis = analysisBuilder
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .setTargetRotation(browser.display?.rotation ?: 0)
                         .setResolutionSelector(ResolutionSelector.Builder()
@@ -559,10 +579,11 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
                         }
                     }
                     boundCamera = cameras.bindToLifecycle(host as LifecycleOwner, selector, preview, analysis)
-                    calibration.set(boundCamera?.let {
-                        Camera2CameraInfo.from(it.cameraInfo)
-                            .getCameraCharacteristic(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
-                    })
+                    boundCamera?.let {
+                        val info = Camera2CameraInfo.from(it.cameraInfo)
+                        lens = readLens(info.cameraId)
+                        calibration.set(lens?.intrinsics)
+                    }
                     invoke.resolve(previewStatus("visual", true))
                 } catch (error: Exception) {
                     releaseCamera()
@@ -575,6 +596,7 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     private fun previewStatus(mode: String, supportsAuto: Boolean) = JSObject().apply {
         put("mode", mode)
         put("supportsAuto", supportsAuto)
+        put("depthEnabled", arView?.depthEnabled == true)
     }
 
     @Command
@@ -626,7 +648,9 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun setKeyframeCollection(invoke: Invoke) {
         host.runOnUiThread {
-            keyframes.setCollecting(invoke.getArgs().getBoolean("enabled"))
+            val enabled = invoke.getArgs().getBoolean("enabled")
+            motion.enable(enabled && invoke.getArgs().optBoolean("imu"))
+            keyframes.setCollecting(enabled)
             invoke.resolve()
         }
     }
@@ -646,14 +670,31 @@ class CapturePlugin(private val host: Activity) : Plugin(host) {
             if (candidate == null) return@runOnUiThread invoke.resolve()
             val target = cacheFile(invoke, ".jpg")
             val token = generation
+            val metadata = candidate.geometry.optJSONObject("metadata") as? JSObject
+                ?: JSObject().also { candidate.geometry.put("metadata", it) }
+            val timestamp = candidate.geometry.getLong("timestampNs")
+            runCatching { lens?.attach(metadata) }
+            runCatching { exposures?.attach(timestamp, metadata) }
+            val cutoff = if (metadata.optBoolean("cameraRealtime")) timestamp else candidate.receivedNs
+            metadata.put("receivedElapsedNs", candidate.receivedNs)
+            val packet = motion.drain(cutoff, candidate.depth)
+            val attachment = File(target.parentFile, target.nameWithoutExtension + ".bin")
             encodingKeyframe = true
 
             thread(name = "CaptureKeyframe") {
-                val encoded = runCatching { candidate.writeJpeg(target) }
+                val encoded = runCatching {
+                    candidate.writeJpeg(target)
+                    if (packet != null) {
+                        runCatching { packet.write(attachment) }
+                            .onSuccess { metadata.put("samples", packet.layout) }
+                            .onFailure { attachment.delete() }
+                    }
+                }
                 host.runOnUiThread completed@ {
                     encodingKeyframe = false
                     if (token != generation || encoded.isFailure) {
                         target.delete()
+                        attachment.delete()
                         invoke.reject(encoded.exceptionOrNull()?.message ?: "CAMERA_INTERRUPTED: 取景已中断")
                         return@completed
                     }

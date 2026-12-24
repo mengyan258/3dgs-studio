@@ -33,12 +33,17 @@ export interface CapturePlatformBridge {
   readonly isTauriBackend: boolean;
   getCapabilities(): Promise<DeviceCapabilities>;
   requestCameraPermission(): Promise<DeviceCapabilities["cameraPermission"]>;
-  startPreview(bounds: DOMRect, sceneKind: SceneKind, visualOnly: boolean): Promise<{
+  startPreview(bounds: DOMRect, sceneKind: SceneKind, visualOnly: boolean, depth?: boolean): Promise<{
     mode: "ar" | "visual";
     supportsAuto: boolean;
+    depthEnabled?: boolean;
   }>;
   stopPreview(): Promise<void>;
-  takeKeyframe(sessionId: string, projectId: string): Promise<{
+  markLink?(sessionId: string, frameId: string): Promise<void>;
+  takeKeyframe(sessionId: string, projectId: string, route?: {
+    scene: SceneKind; stepId?: string | null; linkFrameId?: string;
+    sourceSessionId?: string | null;
+  }): Promise<{
     frameId: string;
     width: number;
     height: number;
@@ -54,7 +59,8 @@ export interface CapturePlatformBridge {
     projectName: string,
     sessionIds: string[],
     frameCount: number,
-    estimatedBytes: number
+    estimatedBytes: number,
+    photosOnly?: boolean
   ): Promise<ExportResult>;
   getAvailableSpaceBytes(): Promise<number | null>;
   // Real Rust backend hooks (used when running inside Tauri host).
@@ -93,7 +99,7 @@ export interface CapturePlatformBridge {
   }): Promise<void>;
   resetGuidance?(sessionId: string): Promise<void>;
   requestArService?(): Promise<string>;
-  setKeyframeCollection?(enabled: boolean): Promise<void>;
+  setKeyframeCollection?(enabled: boolean, imu?: boolean): Promise<void>;
   pollGuidance?(flags: { lowStorage: boolean; analysisElapsedMs?: number }): Promise<LiveGuidance | null>;
   getRoutePlan?(projectId: string, sceneKind?: SceneKind, expectedViewNote?: string): Promise<CaptureRoutePlan>;
   updateRouteStep?(
@@ -140,7 +146,7 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async requestCameraPermission() {
       return invoke<DeviceCapabilities["cameraPermission"]>("capture_request_camera_permission");
     },
-    async startPreview(bounds, sceneKind, visualOnly) {
+    async startPreview(bounds, sceneKind, visualOnly, depth) {
       return invoke<{ mode: "ar" | "visual"; supportsAuto: boolean }>("capture_start_preview", {
         top: bounds.top / window.innerHeight,
         left: bounds.left / window.innerWidth,
@@ -148,13 +154,17 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
         height: bounds.height / window.innerHeight,
         sceneKind,
         visualOnly,
+        depth,
       });
     },
     async stopPreview() {
       await invoke("capture_stop_preview");
     },
-    async takeKeyframe(sessionId, projectId) {
-      return invoke("capture_take_keyframe", { sessionId, projectId });
+    async markLink(sessionId, frameId) {
+      await invoke("capture_mark_link", { sessionId, frameId });
+    },
+    async takeKeyframe(sessionId, projectId, route) {
+      return invoke("capture_take_keyframe", { sessionId, projectId, route });
     },
     async flushPendingFrames() {
       await invoke("capture_flush_pending");
@@ -162,7 +172,7 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async onFrameStatus(cb) {
       return listen<FrameStatusEvent>("capture-frame-status", (ev) => cb(ev.payload));
     },
-    async exportPackage(projectId, _projectName, sessionIds, frameCount, estimatedBytes) {
+    async exportPackage(projectId, _projectName, sessionIds, frameCount, estimatedBytes, photosOnly) {
       try {
         const res = await invoke<{
           packageId: string;
@@ -170,6 +180,7 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
           packageBytes: number;
           frameCount: number;
         }>("capture_export_sessions_v1", {
+          photosOnly,
           projectId,
           sessionIds,
         });
@@ -335,8 +346,8 @@ export function createTauriCaptureBridge(): CapturePlatformBridge {
     async requestArService() {
       return invoke<string>("capture_request_ar_service");
     },
-    async setKeyframeCollection(enabled) {
-      await invoke("capture_set_collection", { enabled });
+    async setKeyframeCollection(enabled, imu) {
+      await invoke("capture_set_collection", { enabled, imu });
     },
     async pollGuidance(flags) {
       return invoke<LiveGuidance | null>("capture_poll_guidance", { flags });
