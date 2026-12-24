@@ -1,0 +1,11 @@
+{
+  "build": {
+    "beforeBuildCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../scripts/prepare_windows_python.ps1 && pnpm build"
+  },
+  "bundle": {
+    "targets": "nsis",
+    "resources": {
+      "tools/python-core-3.15.3-amd64": "tools/python"
+    }
+  }
+}

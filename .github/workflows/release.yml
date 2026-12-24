@@ -238,7 +238,11 @@ jobs:
           fi
           config=$(node -p 'JSON.stringify({ bundle: { createUpdaterArtifacts: true }, plugins: { updater: { pubkey: process.env.TAURI_UPDATER_PUBLIC_KEY.trim() } } })')
           printf '%s\n' "$config" > "$RUNNER_TEMP/studio-release-config.json"
-          pnpm tauri build --bundles "$BUNDLES" --config "$RUNNER_TEMP/studio-release-config.json"
+          configs=(--config "$RUNNER_TEMP/studio-release-config.json")
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            configs+=(--config src-tauri/tauri.windows-release.conf.json)
+          fi
+          pnpm tauri build --bundles "$BUNDLES" "${configs[@]}"
 
       - name: Upload bundle
         uses: actions/upload-artifact@v7

@@ -158,6 +158,12 @@ macOS 默认使用临时签名，首次打开时系统可能要求在「隐私�
 pnpm tauri build
 ```
 
+Windows x64 正式版使用默认 NSIS 安装向导，界面为简体中文。它将官方完整 CPython 发行版随主程序释放到安装目录的 `tools/python/`。脚本可直接由此目录下的 `python.exe` 启动，安装过程无需下载 Python。发布构建首次准备资源时会下载并校验官方压缩包。
+
+```powershell
+pnpm studio:build:windows
+```
+
 完整资源构建通过覆盖配置将 `tools/` 和 `python/` 一并打包。
 
 ```sh

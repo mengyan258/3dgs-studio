@@ -12,6 +12,7 @@
     "tauri": "pnpm --dir apps/studio run tauri",
     "studio:dev": "pnpm --dir apps/studio run tauri dev",
     "studio:build": "pnpm --dir apps/studio run tauri build",
+    "studio:build:windows": "pnpm --dir apps/studio run tauri build --config src-tauri/tauri.windows-release.conf.json",
     "tauri:build:full": "pnpm --dir apps/studio run tauri:build:full"
   }
 }

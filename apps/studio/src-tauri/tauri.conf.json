@@ -40,6 +40,11 @@
     "resources": [
       "python"
     ],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese"]
+      }
+    },
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
